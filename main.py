@@ -230,6 +230,7 @@ def m_browser(series, page):
 
 CHEAP_METHODS = [
     ("rss", m_rss),
+    ("naver", m_naver),
     ("html", m_html),
     ("madara", m_madara),
     ("rss_guess", m_rss_guess),
