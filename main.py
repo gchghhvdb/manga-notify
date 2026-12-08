@@ -21,6 +21,7 @@ GIST_HEADERS = {
     "Accept": "application/vnd.github+json",
 }
 TG_BASE = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}"
+TG_FILE = f"https://api.telegram.org/file/bot{TELEGRAM_TOKEN}"
 
 SITE_HEADERS = {
     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
@@ -55,25 +56,13 @@ def load_state():
     files = r.json()["files"]
 
     if STATE_FILE not in files:
-        return {
-            "series": {},
-            "subscribers": [],
-            "tg_update_offset": None
-        }
+        return {"series": {}, "subscribers": [], "tg_update_offset": None}
 
     state = json.loads(files[STATE_FILE]["content"])
-
-    if "series" not in state:
-        state["series"] = {}
-
-    if "subscribers" not in state:
-        state["subscribers"] = []
-
-    if "tg_update_offset" not in state:
-        state["tg_update_offset"] = None
-
+    state.setdefault("series", {})
+    state.setdefault("subscribers", [])
+    state.setdefault("tg_update_offset", None)
     state["subscribers"] = [str(x) for x in state["subscribers"]]
-
     return state
 
 
@@ -85,7 +74,6 @@ def save_state(state):
             }
         }
     }
-
     r = requests.patch(GIST_API, headers=GIST_HEADERS, json=body, timeout=30)
     r.raise_for_status()
 
@@ -93,274 +81,47 @@ def save_state(state):
 def send_message(chat_id, text):
     r = requests.post(
         f"{TG_BASE}/sendMessage",
-        json={
-            "chat_id": str(chat_id),
-            "text": text,
-            "disable_web_page_preview": False
-        },
+        json={"chat_id": str(chat_id), "text": text},
         timeout=30,
     )
-
     data = r.json()
-
     if not data.get("ok"):
         if data.get("error_code") in (400, 403):
             return "remove"
         return "error"
-
     return "ok"
+
+
+def send_long(chat_id, text):
+    limit = 3500
+    while text:
+        part = text[:limit]
+        text = text[limit:]
+        send_message(chat_id, part)
+        time.sleep(0.2)
 
 
 def broadcast(subscribers, text):
     dead = []
-
     for chat_id in subscribers:
-        result = send_message(chat_id, text)
-
-        if result == "remove":
+        if send_message(chat_id, text) == "remove":
             dead.append(str(chat_id))
-
         time.sleep(0.05)
-
     return dead
 
 
 def slugify(text):
     text = norm(text).lower()
-    text = re.sub(r"[^a-z0-9]+", "-", text)
-    text = text.strip("-")
+    text = re.sub(r"[^a-z0-9]+", "-", text).strip("-")
     return text or "series"
 
 
 def make_key(title, url):
     path = urlparse(url).path.rstrip("/")
     last = path.split("/")[-1] if path else ""
-
     if last and last.lower() not in ("rss", "feed"):
         return slugify(last)
-
     return slugify(title)
-
-
-def infer_kind(url):
-    low = url.lower()
-
-    if "/rss" in low or low.endswith(".xml"):
-        return "rss"
-
-    return "html"
-
-
-def parse_add_command(text):
-    body = text.strip()
-
-    if body.startswith("/add"):
-        body = body[4:].strip()
-
-    if "|" in body:
-        parts = [p.strip() for p in body.split("|") if p.strip()]
-    else:
-        lines = [line.strip() for line in body.splitlines() if line.strip()]
-        parts = lines
-
-    if len(parts) < 2:
-        return None
-
-    title = parts[0]
-    url = parts[1]
-    kind = parts[2].lower() if len(parts) >= 3 else infer_kind(url)
-
-    if kind not in ("rss", "html"):
-        kind = infer_kind(url)
-
-    return title, url, kind
-
-
-def get_updates(offset):
-    params = {
-        "timeout": 0,
-        "limit": 100
-    }
-
-    if offset:
-        params["offset"] = offset
-
-    r = requests.get(
-        f"{TG_BASE}/getUpdates",
-        params=params,
-        timeout=30,
-    )
-
-    data = r.json()
-
-    if not data.get("ok"):
-        return []
-
-    return data.get("result", [])
-
-
-def format_list(series_map):
-    if not series_map:
-        return "Manga list is empty."
-
-    lines = ["Manga list:"]
-
-    for key, item in series_map.items():
-        lines.append("")
-        lines.append(f"key: {key}")
-        lines.append(f"title: {item.get('title', '-')}")
-        lines.append(f"kind: {item.get('kind', 'rss')}")
-        lines.append(f"last: {item.get('last_chapter', '-')}")
-
-    return "\n".join(lines)
-
-
-def process_telegram_commands(state):
-    changed = False
-    series_map = state.get("series", {})
-    subscribers = [str(x) for x in state.get("subscribers", [])]
-    offset = state.get("tg_update_offset")
-
-    updates = get_updates(offset)
-
-    if not updates:
-        return changed
-
-    max_update_id = None
-
-    for update in updates:
-        update_id = update.get("update_id")
-        if update_id is not None:
-            max_update_id = update_id
-
-        message = update.get("message") or update.get("edited_message")
-
-        if not message:
-            continue
-
-        chat = message.get("chat", {})
-        chat_id = str(chat.get("id"))
-        text = message.get("text", "").strip()
-
-        if not text:
-            continue
-
-        command = text.split()[0].split("@")[0].lower()
-
-        if command == "/start":
-            if chat_id not in subscribers:
-                subscribers.append(chat_id)
-                state["subscribers"] = subscribers
-                changed = True
-
-            send_message(
-                chat_id,
-                "You are subscribed.\n\nUse /list to see manga list."
-            )
-
-        elif command == "/stop":
-            if chat_id in subscribers:
-                subscribers = [x for x in subscribers if x != chat_id]
-                state["subscribers"] = subscribers
-                changed = True
-
-            send_message(chat_id, "You are unsubscribed.")
-
-        elif command == "/help":
-            send_message(
-                chat_id,
-                "Commands:\n\n"
-                "/start\n"
-                "/stop\n"
-                "/list\n\n"
-                "Admin only:\n"
-                "/add Title | URL | html\n"
-                "/remove key"
-            )
-
-        elif command == "/list":
-            send_message(chat_id, format_list(series_map))
-
-        elif command == "/add":
-            if chat_id != ADMIN_CHAT_ID:
-                send_message(chat_id, "Not allowed.")
-                continue
-
-            parsed = parse_add_command(text)
-
-            if not parsed:
-                send_message(
-                    chat_id,
-                    "Wrong format.\n\n"
-                    "Use:\n"
-                    "/add Title | URL | html\n\n"
-                    "Example:\n"
-                    "/add Fighting is Too Easy | https://vortexscans.org/series/fighting-is-too-easy | html"
-                )
-                continue
-
-            title, url, kind = parsed
-            key = make_key(title, url)
-
-            series_map[key] = {
-                "title": title,
-                "kind": kind,
-                "url": url,
-                "last_chapter": None,
-                "fail_count": 0
-            }
-
-            if kind == "html":
-                series_map[key]["free_only"] = True
-
-            state["series"] = series_map
-            changed = True
-
-            send_message(
-                chat_id,
-                "Added.\n\n"
-                f"key: {key}\n"
-                f"title: {title}\n"
-                f"kind: {kind}"
-            )
-
-        elif command == "/remove":
-            if chat_id != ADMIN_CHAT_ID:
-                send_message(chat_id, "Not allowed.")
-                continue
-
-            parts = text.split(maxsplit=1)
-
-            if len(parts) < 2:
-                send_message(
-                    chat_id,
-                    "Wrong format.\n\nUse:\n/remove key"
-                )
-                continue
-
-            key = parts[1].strip()
-
-            if key not in series_map:
-                send_message(chat_id, f"Not found: {key}")
-                continue
-
-            title = series_map[key].get("title", key)
-            del series_map[key]
-            state["series"] = series_map
-            changed = True
-
-            send_message(
-                chat_id,
-                "Removed.\n\n"
-                f"key: {key}\n"
-                f"title: {title}"
-            )
-
-    if max_update_id is not None:
-        state["tg_update_offset"] = max_update_id + 1
-        changed = True
-
-    return changed
 
 
 def parse_chapters(html, base_url, free_only=True):
@@ -371,30 +132,16 @@ def parse_chapters(html, base_url, free_only=True):
     for a in soup.find_all("a"):
         href = a.get("href") or ""
         low = href.lower()
-
         if slug and len(slug) >= 4 and slug not in low and "chapter" not in low:
             continue
-
         parent_text = a.parent.get_text(" ", strip=True) if a.parent else ""
         row_text = norm(a.get_text(" ", strip=True) + " " + parent_text)
-
         m = CHAPTER_RE.search(row_text) or CHAPTER_RE.search(href)
-
         if not m:
             continue
-
         num = m.group(1)
         row_html = str(a) + " " + (str(a.parent) if a.parent else "")
-        paid = looks_paid(row_html)
-
-        cands.append(
-            (
-                float(num),
-                num,
-                urljoin(base_url, href),
-                paid
-            )
-        )
+        cands.append((float(num), num, urljoin(base_url, href), looks_paid(row_html)))
 
     if not cands:
         return None
@@ -403,121 +150,357 @@ def parse_chapters(html, base_url, free_only=True):
         cands = [c for c in cands if not c[3]]
 
     best = max(cands, key=lambda x: x[0])
-
-    return {
-        "chapter": f"Chapter {best[1]}",
-        "url": best[2]
-    }
+    return {"chapter": f"Chapter {best[1]}", "url": best[2]}
 
 
-def check_rss(series):
+def m_rss(series):
     feed = feedparser.parse(series["url"])
-
     if not feed.entries:
         return None
-
     latest = feed.entries[0]
-
-    return {
-        "chapter": latest.title,
-        "url": latest.link
-    }
+    return {"chapter": latest.title, "url": latest.link}
 
 
-def check_html(series):
+def m_rss_guess(series):
+    base = series["url"].rstrip("/")
+    for suffix in ("/feed", "/feed/"):
+        feed = feedparser.parse(base + suffix)
+        if feed.entries:
+            latest = feed.entries[0]
+            return {"chapter": latest.title, "url": latest.link}
+    return None
+
+
+def m_html(series):
     from curl_cffi import requests as creq
-
     r = creq.get(
         series["url"],
         headers=SITE_HEADERS,
         impersonate="chrome124",
         timeout=30,
     )
-
     if r.status_code != 200:
         return None
+    return parse_chapters(r.text, series["url"], series.get("free_only", True))
 
-    return parse_chapters(
-        r.text,
-        series["url"],
-        series.get("free_only", True)
+
+def m_madara(series):
+    from curl_cffi import requests as creq
+    base = series["url"].rstrip("/")
+    headers = dict(SITE_HEADERS)
+    headers["X-Requested-With"] = "XMLHttpRequest"
+    r = creq.post(
+        base + "/ajax/chapters/",
+        headers=headers,
+        impersonate="chrome124",
+        timeout=30,
     )
+    if r.status_code != 200 or not r.text.strip():
+        return None
+    return parse_chapters(r.text, series["url"], series.get("free_only", True))
 
 
-CHECKERS = {
-    "rss": check_rss,
-    "html": check_html
-}
+def m_browser(series, page):
+    page.goto(series["url"], wait_until="domcontentloaded", timeout=60000)
+    page.wait_for_timeout(6000)
+    html = page.content()
+    return parse_chapters(html, series["url"], series.get("free_only", True))
 
 
-def check_manga(state):
-    series_map = state.get("series", {})
-    subscribers = [str(x) for x in state.get("subscribers", [])]
-    changed = False
-    report = []
+CHEAP_METHODS = [
+    ("rss", m_rss),
+    ("html", m_html),
+    ("madara", m_madara),
+    ("rss_guess", m_rss_guess),
+]
 
-    for key, series in series_map.items():
-        kind = series.get("kind", "rss")
-        checker = CHECKERS.get(kind, check_rss)
+METHOD_MAP = dict(CHEAP_METHODS)
 
+
+def try_cheap(series):
+    order = list(CHEAP_METHODS)
+    known = series.get("method")
+
+    if known and known in METHOD_MAP:
+        order = [(known, METHOD_MAP[known])] + [x for x in order if x[0] != known]
+    elif "rss" not in series["url"].lower() and "feed" not in series["url"].lower():
+        order = [x for x in order if x[0] != "rss"] + [("rss", m_rss)]
+
+    errors = []
+    for name, func in order:
         try:
-            result = checker(series)
+            result = func(series)
+            if result:
+                return result, name, errors
         except Exception as e:
-            report.append(f"ERROR | {series.get('title', key)} | {e}")
-            result = None
+            errors.append(f"{name}: {str(e)[:60]}")
+    return None, None, errors
 
-        if result is None:
-            series["fail_count"] = series.get("fail_count", 0) + 1
-            report.append(
-                f"FAILED | {series.get('title', key)} | count {series['fail_count']}"
-            )
-            changed = True
+
+def get_updates(offset):
+    params = {"timeout": 0, "limit": 100}
+    if offset:
+        params["offset"] = offset
+    r = requests.get(f"{TG_BASE}/getUpdates", params=params, timeout=30)
+    data = r.json()
+    if not data.get("ok"):
+        return []
+    return data.get("result", [])
+
+
+def download_document(file_id):
+    r = requests.get(f"{TG_BASE}/getFile", params={"file_id": file_id}, timeout=30)
+    data = r.json()
+    if not data.get("ok"):
+        return None
+    path = data["result"]["file_path"]
+    f = requests.get(f"{TG_FILE}/{path}", timeout=60)
+    if f.status_code != 200:
+        return None
+    return f.text
+
+
+def import_json(raw, series_map):
+    data = json.loads(raw)
+
+    if isinstance(data, dict):
+        if "series" in data and isinstance(data["series"], dict):
+            items = list(data["series"].values())
+        else:
+            items = list(data.values())
+    else:
+        items = data
+
+    added = 0
+    skipped = 0
+
+    for item in items:
+        if not isinstance(item, dict):
+            skipped += 1
+            continue
+        title = item.get("title") or item.get("name")
+        url = item.get("url") or item.get("link") or item.get("series_url")
+        if not title or not url:
+            skipped += 1
+            continue
+        key = make_key(title, url)
+        if key in series_map:
+            skipped += 1
+            continue
+        series_map[key] = {
+            "title": str(title),
+            "kind": "auto",
+            "url": str(url),
+            "free_only": True,
+            "last_chapter": None,
+            "fail_count": 0,
+        }
+        added += 1
+
+    return added, skipped
+
+
+def format_list(series_map):
+    if not series_map:
+        return "Manga list is empty."
+    lines = [f"Manga list ({len(series_map)}):"]
+    for key, item in series_map.items():
+        lines.append("")
+        lines.append(f"key: {key}")
+        lines.append(f"title: {item.get('title', '-')}")
+        lines.append(f"method: {item.get('method', 'auto')}")
+        lines.append(f"last: {item.get('last_chapter', '-')}")
+    return "\n".join(lines)
+
+
+def process_telegram_commands(state):
+    changed = False
+    series_map = state["series"]
+    subscribers = [str(x) for x in state["subscribers"]]
+    updates = get_updates(state.get("tg_update_offset"))
+
+    if not updates:
+        return changed
+
+    max_id = None
+
+    for update in updates:
+        if update.get("update_id") is not None:
+            max_id = update["update_id"]
+
+        message = update.get("message") or update.get("edited_message")
+        if not message:
             continue
 
-        series["fail_count"] = 0
+        chat_id = str(message.get("chat", {}).get("id"))
+        document = message.get("document")
 
-        if result["chapter"] != series.get("last_chapter"):
-            text = (
-                "New chapter\n\n"
-                f"{series.get('title', key)}\n"
-                f"{result['chapter']}\n"
-                f"{result['url']}"
-            )
-
-            dead = broadcast(subscribers, text)
-
-            if dead:
-                subscribers = [c for c in subscribers if str(c) not in dead]
-                state["subscribers"] = subscribers
-
-            series["last_chapter"] = result["chapter"]
-            report.append(
-                f"NEW | {series.get('title', key)} | {result['chapter']}"
-            )
+        if document:
+            if chat_id != ADMIN_CHAT_ID:
+                send_message(chat_id, "Not allowed.")
+                continue
+            raw = download_document(document["file_id"])
+            if not raw:
+                send_message(chat_id, "Could not read the file.")
+                continue
+            try:
+                added, skipped = import_json(raw, series_map)
+            except Exception as e:
+                send_message(chat_id, f"Import failed: {str(e)[:200]}")
+                continue
+            state["series"] = series_map
             changed = True
+            send_message(chat_id, f"Import done.\n\nadded: {added}\nskipped: {skipped}")
+            continue
 
-        else:
-            report.append(
-                f"NO CHANGE | {series.get('title', key)}"
+        text = (message.get("text") or "").strip()
+        if not text:
+            continue
+
+        command = text.split()[0].split("@")[0].lower()
+
+        if command == "/start":
+            if chat_id not in subscribers:
+                subscribers.append(chat_id)
+                state["subscribers"] = subscribers
+                changed = True
+            send_message(chat_id, "You are subscribed.\n\nUse /list to see the manga list.")
+
+        elif command == "/stop":
+            if chat_id in subscribers:
+                subscribers = [x for x in subscribers if x != chat_id]
+                state["subscribers"] = subscribers
+                changed = True
+            send_message(chat_id, "You are unsubscribed.")
+
+        elif command == "/help":
+            send_message(
+                chat_id,
+                "Commands:\n\n/start\n/stop\n/list\n\n"
+                "Admin only:\n"
+                "/add Title | URL\n"
+                "/remove key\n\n"
+                "Send a JSON file to import many series at once.",
             )
 
-    if report:
-        send_message(
-            ADMIN_CHAT_ID,
-            "Check report\n\n" + "\n".join(report)
-        )
+        elif command == "/list":
+            send_long(chat_id, format_list(series_map))
+
+        elif command == "/add":
+            if chat_id != ADMIN_CHAT_ID:
+                send_message(chat_id, "Not allowed.")
+                continue
+            body = text[4:].strip()
+            parts = [p.strip() for p in body.split("|") if p.strip()]
+            if len(parts) < 2:
+                send_message(chat_id, "Wrong format.\n\nUse:\n/add Title | URL")
+                continue
+            title, url = parts[0], parts[1]
+            key = make_key(title, url)
+            series_map[key] = {
+                "title": title,
+                "kind": "auto",
+                "url": url,
+                "free_only": True,
+                "last_chapter": None,
+                "fail_count": 0,
+            }
+            state["series"] = series_map
+            changed = True
+            send_message(chat_id, f"Added.\n\nkey: {key}\ntitle: {title}")
+
+        elif command == "/remove":
+            if chat_id != ADMIN_CHAT_ID:
+                send_message(chat_id, "Not allowed.")
+                continue
+            parts = text.split(maxsplit=1)
+            if len(parts) < 2:
+                send_message(chat_id, "Wrong format.\n\nUse:\n/remove key")
+                continue
+            key = parts[1].strip()
+            if key not in series_map:
+                send_message(chat_id, f"Not found: {key}")
+                continue
+            title = series_map[key].get("title", key)
+            del series_map[key]
+            state["series"] = series_map
+            changed = True
+            send_message(chat_id, f"Removed.\n\nkey: {key}\ntitle: {title}")
+
+    if max_id is not None:
+        state["tg_update_offset"] = max_id + 1
+        changed = True
 
     return changed
 
 
+def apply_result(state, key, series, result, method, report):
+    title = series.get("title", key)
+    series["fail_count"] = 0
+    series["method"] = method
+
+    if series.get("last_chapter") is None:
+        series["last_chapter"] = result["chapter"]
+        report.append(f"SEEDED | {title} | {result['chapter']} | {method}")
+        return
+
+    if result["chapter"] != series["last_chapter"]:
+        text = f"New chapter\n\n{title}\n{result['chapter']}\n{result['url']}"
+        dead = broadcast(state["subscribers"], text)
+        if dead:
+            state["subscribers"] = [c for c in state["subscribers"] if c not in dead]
+        series["last_chapter"] = result["chapter"]
+        report.append(f"NEW | {title} | {result['chapter']} | {method}")
+    else:
+        report.append(f"OK | {title} | {method}")
+
+
+def check_manga(state):
+    series_map = state["series"]
+    report = []
+    pending = []
+
+    for key, series in series_map.items():
+        result, method, errors = try_cheap(series)
+        if result:
+            apply_result(state, key, series, result, method, report)
+        else:
+            pending.append((key, series, errors))
+
+    if pending:
+        try:
+            from camoufox.sync_api import Camoufox
+            with Camoufox(headless=True, geoip=True) as browser:
+                page = browser.new_page()
+                for key, series, errors in pending:
+                    title = series.get("title", key)
+                    try:
+                        result = m_browser(series, page)
+                    except Exception as e:
+                        result = None
+                        errors.append(f"browser: {str(e)[:60]}")
+                    if result:
+                        apply_result(state, key, series, result, "browser", report)
+                    else:
+                        series["fail_count"] = series.get("fail_count", 0) + 1
+                        report.append(f"FAILED | {title} | {' / '.join(errors[-2:])}")
+                page.close()
+        except Exception as e:
+            for key, series, errors in pending:
+                series["fail_count"] = series.get("fail_count", 0) + 1
+                report.append(f"FAILED | {series.get('title', key)} | no browser: {str(e)[:60]}")
+
+    if report:
+        send_long(ADMIN_CHAT_ID, "Check report\n\n" + "\n".join(report))
+
+    return True
+
+
 def run():
     state = load_state()
-
-    commands_changed = process_telegram_commands(state)
-    manga_changed = check_manga(state)
-
-    if commands_changed or manga_changed:
-        save_state(state)
+    process_telegram_commands(state)
+    check_manga(state)
+    save_state(state)
 
 
 if __name__ == "__main__":
