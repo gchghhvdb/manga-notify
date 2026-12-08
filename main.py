@@ -184,6 +184,27 @@ def m_html(series):
     return parse_chapters(r.text, series["url"], series.get("free_only", True))
 
 
+def m_naver(series):
+    m = re.search(r"titleId=(\d+)", series["url"])
+    if not m:
+        return None
+    title_id = m.group(1)
+    r = requests.get(
+        f"https://comic.naver.com/api/article/list?titleId={title_id}&page=1",
+        headers={"Accept": "application/json", "Accept-Language": "ko,en;q=0.9"},
+        timeout=30,
+    )
+    if r.status_code != 200:
+        return None
+    articles = r.json().get("articleList", [])
+    for article in articles:
+        if not article.get("charge", True):
+            no = article["no"]
+            ch_url = f"https://m.comic.naver.com/webtoon/detail?titleId={title_id}&no={no}"
+            return {"chapter": f"Chapter {no}", "url": ch_url}
+    return None
+
+
 def m_madara(series):
     from curl_cffi import requests as creq
     base = series["url"].rstrip("/")
