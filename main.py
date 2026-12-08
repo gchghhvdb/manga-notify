@@ -225,11 +225,17 @@ def m_madara(series):
 
 
 def m_browser(series, page):
-    page.goto(series["url"], wait_until="domcontentloaded", timeout=60000)
-    page.wait_for_timeout(6000)
-    html = page.content()
-    return parse_chapters(html, series["url"], series.get("free_only", True))
-
+    title = ""
+    for attempt in range(3):
+        page.goto(series["url"], wait_until="domcontentloaded", timeout=60000)
+        page.wait_for_timeout(6000 + attempt * 7000)
+        title = page.title()
+        result = parse_chapters(
+            page.content(), series["url"], series.get("free_only", True)
+        )
+        if result:
+            return result
+    raise Exception("no chapters, page title: " + title[:40])
 
 CHEAP_METHODS = [
     ("rss", m_rss),
