@@ -117,9 +117,12 @@ def slugify(text):
 
 
 def make_key(title, url):
+    m = re.search(r"title(?:Id|_no)=(\d+)", url)
+    if m:
+        return slugify(title) + "-" + m.group(1)
     path = urlparse(url).path.rstrip("/")
     last = path.split("/")[-1] if path else ""
-    if last and last.lower() not in ("rss", "feed"):
+    if last and last.lower() not in ("rss", "feed", "list", "detail"):
         return slugify(last)
     return slugify(title)
 
