@@ -143,11 +143,13 @@ def tg_post(method, payload):
 
 
 def chapter_buttons(url):
-    return {
-        "inline_keyboard": [
-            [{"text": "📖 مطالعه", "url": url}]
-        ]
-    }
+    rows = [
+        [{"text": "📖 مطالعه", "url": url}]
+    ]
+    if "asura" in urlparse(url).netloc.lower():
+        rows.append([{"text": "📥 دانلود چپتر", "callback_data": "dl:asura"}])
+    return {"inline_keyboard": rows}
+
 
 
 def broadcast_chapter(subscribers, text, poster_file_id=None, url=None):
