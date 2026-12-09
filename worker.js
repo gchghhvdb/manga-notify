@@ -1,0 +1,293 @@
+const ADMIN_ONLY_DOWNLOAD = true;
+const DOWNLOADS_FILE = 'downloads.json';
+
+const BUTTON_MAP = {
+  '📌 آخرین چپترها': '/chapters',
+  '🔔 عضویت': '/start',
+  '🔕 لغو عضویت': '/stop',
+  '❓ راهنما': '/help',
+  '⌨️ پنهان کردن منو': '/hide',
+  '➕ افزودن مانگا': '/addhelp',
+  '➖ حذف مانگا': '/removehelp',
+  '🖼 پوستر': '/posterhelp',
+};
+
+function menuKeyboard(isAdmin) {
+  const rows = [
+    [{ text: '📌 آخرین چپترها' }],
+    [{ text: '🔔 عضویت' }, { text: '🔕 لغو عضویت' }],
+  ];
+  if (isAdmin) {
+    rows.push([{ text: '➕ افزودن مانگا' }, { text: '➖ حذف مانگا' }]);
+    rows.push([{ text: '🖼 پوستر' }]);
+  }
+  rows.push([{ text: '❓ راهنما' }, { text: '⌨️ پنهان کردن منو' }]);
+  return { keyboard: rows, resize_keyboard: true, is_persistent: true };
+}
+
+function slugify(text) {
+  return text.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'series';
+}
+
+function makeKey(title, url) {
+  const m = url.match(/title(?:Id|_no)=(\d+)/);
+  if (m) return slugify(title) + '-' + m[1];
+  try {
+    const path = new URL(url).pathname.replace(/\/$/, '');
+    const last = path.split('/').pop() || '';
+    if (last && !['rss', 'feed', 'list', 'detail'].includes(last.toLowerCase())) {
+      return slugify(last);
+    }
+  } catch (e) {}
+  return slugify(title);
+}
+
+function normalizeCacheKey(url) {
+  try {
+    const u = new URL(url.trim());
+    return u.host.toLowerCase() + u.pathname.replace(/\/+$/, '');
+  } catch (e) {
+    return url.trim();
+  }
+}
+
+async function loadState(env) {
+  const r = await fetch('https://api.github.com/gists/' + env.GIST_ID, {
+    headers: {
+      'Authorization': 'token ' + env.GIST_TOKEN,
+      'Accept': 'application/vnd.github+json',
+      'User-Agent': 'manga-bot',
+    },
+  });
+  const data = await r.json();
+  const files = data.files || {};
+  const file = files['state.json'];
+  if (!file) return { series: {}, subscribers: [] };
+  return JSON.parse(file.content);
+}
+
+async function saveState(env, state) {
+  await fetch('https://api.github.com/gists/' + env.GIST_ID, {
+    method: 'PATCH',
+    headers: {
+      'Authorization': 'token ' + env.GIST_TOKEN,
+      'Accept': 'application/vnd.github+json',
+      'User-Agent': 'manga-bot',
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      files: { 'state.json': { content: JSON.stringify(state, null, 2) } },
+    }),
+  });
+}
+
+async function loadDownloads(env) {
+  const r = await fetch('https://api.github.com/gists/' + env.GIST_ID, {
+    headers: {
+      'Authorization': 'token ' + env.GIST_TOKEN,
+      'Accept': 'application/vnd.github+json',
+      'User-Agent': 'manga-bot',
+    },
+  });
+  const data = await r.json();
+  const files = data.files || {};
+  const file = files[DOWNLOADS_FILE];
+  if (!file) return {};
+  try {
+    return JSON.parse(file.content);
+  } catch (e) {
+    return {};
+  }
+}
+
+async function saveDownloads(env, downloads) {
+  await fetch('https://api.github.com/gists/' + env.GIST_ID, {
+    method: 'PATCH',
+    headers: {
+      'Authorization': 'token ' + env.GIST_TOKEN,
+      'Accept': 'application/vnd.github+json',
+      'User-Agent': 'manga-bot',
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      files: { [DOWNLOADS_FILE]: { content: JSON.stringify(downloads, null, 2) } },
+    }),
+  });
+}
+
+async function sendMessage(env, chatId, text, markup) {
+  const payload = { chat_id: String(chatId), text: text };
+  if (markup) payload.reply_markup = markup;
+  await fetch('https://api.telegram.org/bot' + env.TELEGRAM_TOKEN + '/sendMessage', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+}
+
+async function sendDocumentById(env, chatId, fileId, caption) {
+  const payload = { chat_id: String(chatId), document: fileId };
+  if (caption) payload.caption = caption;
+  await fetch('https://api.telegram.org/bot' + env.TELEGRAM_TOKEN + '/sendDocument', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+}
+
+async function answerCallback(env, callbackId, text, showAlert) {
+  const payload = { callback_query_id: callbackId };
+  if (text) payload.text = text;
+  if (showAlert) payload.show_alert = true;
+  await fetch('https://api.telegram.org/bot' + env.TELEGRAM_TOKEN + '/answerCallbackQuery', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+}
+
+async function sendLong(env, chatId, text) {
+  const limit = 3500;
+  while (text.length > 0) {
+    await sendMessage(env, chatId, text.slice(0, limit));
+    text = text.slice(limit);
+  }
+}
+
+function formatChapters(seriesMap) {
+  const entries = Object.values(seriesMap || {});
+  if (entries.length === 0) return 'No manga in list.';
+  const lines = ['آخرین چپترها (' + entries.length + ')'];
+  for (const item of entries) {
+    lines.push(item.title + '\n' + (item.last_chapter || '-'));
+  }
+  return lines.join('\n\n');
+}
+
+function extractButtonUrl(message) {
+  const rows = (message && message.reply_markup && message.reply_markup.inline_keyboard) || [];
+  for (const row of rows) {
+    for (const btn of row) {
+      if (btn && btn.url) return btn.url;
+    }
+  }
+  return null;
+}
+
+function extractChapterMeta(message) {
+  const raw = (message && (message.caption || message.text)) || '';
+  const lines = raw.split('\n').map(function (s) { return s.trim(); }).filter(Boolean);
+  if (lines.length >= 3 && lines[0].toLowerCase() === 'new chapter') {
+    if (lines[1] !== 'Test Preview') {
+      return { seriesTitle: lines[1], chapterLabel: lines[2] };
+    }
+  }
+  return { seriesTitle: '', chapterLabel: '' };
+}
+
+async function triggerDownloadWorkflow(env, payload) {
+  return await fetch(
+    'https://api.github.com/repos/' + env.GITHUB_REPO + '/actions/workflows/download.yml/dispatches',
+    {
+      method: 'POST',
+      headers: {
+        'Authorization': 'Bearer ' + env.GITHUB_ACTIONS_TOKEN,
+        'Accept': 'application/vnd.github+json',
+        'User-Agent': 'manga-bot',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        ref: 'main',
+        inputs: {
+          chapter_url: payload.url,
+          chat_id: String(payload.chatId),
+          series_title: payload.seriesTitle || '',
+          chapter_label: payload.chapterLabel || '',
+          cache_key: payload.cacheKey || '',
+        },
+      }),
+    }
+  );
+}
+
+async function handleCallback(cb, env) {
+  const data = cb.data || '';
+  if (data !== 'dl:asura') {
+    await answerCallback(env, cb.id);
+    return;
+  }
+
+  const fromId = String((cb.from && cb.from.id) || '');
+  const chatId = String((cb.message && cb.message.chat && cb.message.chat.id) || fromId);
+  const isAdmin = fromId === String(env.ADMIN_CHAT_ID) || chatId === String(env.ADMIN_CHAT_ID);
+
+  if (ADMIN_ONLY_DOWNLOAD && !isAdmin) {
+    await answerCallback(env, cb.id, 'این قابلیت به‌زودی برای همه اعضا فعال می‌شود.', true);
+    return;
+  }
+
+  const url = extractButtonUrl(cb.message);
+  if (!url) {
+    await answerCallback(env, cb.id, 'لینک چپتر پیدا نشد.', true);
+    return;
+  }
+
+  const cacheKey = normalizeCacheKey(url);
+  const downloads = await loadDownloads(env);
+  const entry = downloads[cacheKey];
+  const now = Math.floor(Date.now() / 1000);
+
+  if (entry && entry.status === 'done' && Array.isArray(entry.file_ids) && entry.file_ids.length > 0) {
+    await answerCallback(env, cb.id, '📤 در حال ارسال فایل...');
+    const total = entry.file_ids.length;
+    for (let i = 0; i < total; i++) {
+      const partNote = total > 1 ? ' (پارت ' + (i + 1) + ' از ' + total + ')' : '';
+      const cap = entry.title
+        ? '📥 ' + entry.title + partNote + (entry.pages ? '\n🖼 ' + entry.pages + ' صفحه' : '')
+        : '';
+      await sendDocumentById(env, chatId, entry.file_ids[i], cap);
+    }
+    return;
+  }
+
+  if (entry && entry.status === 'pending' && (now - (entry.updated_at || 0)) < 300) {
+    await answerCallback(env, cb.id, '⏳ این چپتر هم‌اکنون در حال آماده‌سازی است، کمی صبر کن.', true);
+    return;
+  }
+
+  if (!env.GITHUB_ACTIONS_TOKEN || !env.GITHUB_REPO) {
+    await answerCallback(env, cb.id, 'تنظیمات GITHUB_ACTIONS_TOKEN یا GITHUB_REPO کامل نیست.', true);
+    return;
+  }
+
+  await answerCallback(env, cb.id, '⏳ درخواست دانلود ثبت شد');
+  await sendMessage(env, chatId, '⏳ در حال دانلود و بسته‌بندی چپتر...\nحدود ۲۰ تا ۶۰ ثانیه صبر کن.');
+
+  downloads[cacheKey] = { status: 'pending', updated_at: now };
+  await saveDownloads(env, downloads);
+
+  const meta = extractChapterMeta(cb.message);
+  const res = await triggerDownloadWorkflow(env, {
+    url: url,
+    chatId: chatId,
+    seriesTitle: meta.seriesTitle,
+    chapterLabel: meta.chapterLabel,
+    cacheKey: cacheKey,
+  });
+
+  if (!res.ok) {
+    delete downloads[cacheKey];
+    await saveDownloads(env, downloads);
+    await sendMessage(env, chatId, '❌ خطا در شروع دانلود (کد ' + res.status + ')');
+  }
+}
+
+async function processUpdate(update, env) {
+  if (update.callback_query) {
+    await handleCallback(update.callback_query, env);
+    return;
+  }
+
+  const message = update.message || update.edited_message;
+  if (!message) return;
+  const chat = message.chat || {};
