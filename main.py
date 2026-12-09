@@ -145,6 +145,7 @@ def tg_post(method, payload):
 DOWNLOAD_SITES = (
     "asura",
     "omega",
+    "vortex",
 )
 
 
