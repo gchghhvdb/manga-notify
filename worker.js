@@ -289,6 +289,8 @@ async function handleCallback(cb, env) {
   await answerCallback(env, cb.id, '⏳ درخواست دانلود ثبت شد');
   await sendMessage(env, chatId, '⏳ در حال دانلود و بسته‌بندی چپتر...\nحدود ۲۰ تا ۶۰ ثانیه صبر کن.');
 
+    cooldowns[fromId] = now;
+  downloads._cooldowns = cooldowns;
   downloads[cacheKey] = { status: 'pending', updated_at: now };
   await saveDownloads(env, downloads);
 
