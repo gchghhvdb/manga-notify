@@ -532,7 +532,6 @@ def process_telegram_commands(state):
 
     return changed
 
-
 def apply_result(state, key, series, result, method, report):
     title = series.get("title", key)
     series["fail_count"] = 0
@@ -541,45 +540,32 @@ def apply_result(state, key, series, result, method, report):
     if series.get("last_chapter") is None:
         series["last_chapter"] = result["chapter"]
         series["last_url"] = result["url"]
-
-        report.append(
-            f"SEEDED | {title} | {result['chapter']} | {method}"
-        )
+        report.append(f"SEEDED | {title} | {result['chapter']} | {method}")
         return
 
     if result["chapter"] != series["last_chapter"]:
-        text = (
-            f"New chapter\n\n"
-            f"{title}\n"
-            f"{result['chapter']}\n"
-            f"{result['url']}"
-        )
+        text = f"New chapter\n\n{title}\n{result['chapter']}"
 
         dead = broadcast_chapter(
             state["subscribers"],
             text,
-            series.get("poster_file_id")
+            series.get("poster_file_id"),
+            result["url"],
         )
 
         if dead:
             state["subscribers"] = [
-                chat_id
-                for chat_id in state["subscribers"]
-                if str(chat_id) not in dead
+                c for c in state["subscribers"] if str(c) not in dead
             ]
 
         series["last_chapter"] = result["chapter"]
         series["last_url"] = result["url"]
-
-        report.append(
-            f"NEW | {title} | {result['chapter']} | {method}"
-        )
+        report.append(f"NEW | {title} | {result['chapter']} | {method}")
 
     else:
         series["last_url"] = result["url"]
-        report.append(
-            f"OK | {title} | {method}"
-        )
+        report.append(f"OK | {title} | {method}")
+
 
 def check_manga(state):
     series_map = state["series"]
