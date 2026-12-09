@@ -23,7 +23,7 @@ SERIES_TITLE = os.environ.get("SERIES_TITLE", "").strip()
 CHAPTER_LABEL = os.environ.get("CHAPTER_LABEL", "").strip()
 CACHE_KEY = os.environ.get("CACHE_KEY", "").strip()
 
-ADMIN_ONLY = True
+ADMIN_ONLY = False
 
 DOWNLOADS_FILE = "downloads.json"
 MAX_ZIP_BYTES = 45 * 1024 * 1024
