@@ -155,8 +155,12 @@ def chapter_buttons(url):
     ]
     host = urlparse(url).netloc.lower()
     if any(site in host for site in DOWNLOAD_SITES):
-        rows.append([{"text": "📥 دانلود چپتر", "callback_data": "dl:asura"}])
+        rows.append([
+            {"text": "📥 دانلود چپتر", "callback_data": "dl:asura"},
+            {"text": "🔍 سرچ چپتر", "callback_data": "search:ch"},
+        ])
     return {"inline_keyboard": rows}
+
 
 
 
