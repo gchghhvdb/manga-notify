@@ -1,0 +1,80 @@
+name: Download Chapter
+
+on:
+  workflow_dispatch:
+    inputs:
+      chapter_url:
+        description: "Asura chapter URL"
+        required: true
+        type: string
+      chat_id:
+        description: "Telegram chat ID (leave empty for admin)"
+        required: false
+        default: ""
+        type: string
+      series_title:
+        description: "Series title (optional)"
+        required: false
+        default: ""
+        type: string
+      chapter_label:
+        description: "Chapter label (optional)"
+        required: false
+        default: ""
+        type: string
+      cache_key:
+        description: "Cache key (optional)"
+        required: false
+        default: ""
+        type: string
+
+jobs:
+  download:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install fast libraries
+        run: pip install requests curl_cffi beautifulsoup4
+
+      - name: Download chapter (fast)
+        id: fast
+        run: python download.py
+        env:
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          ADMIN_CHAT_ID: ${{ secrets.ADMIN_CHAT_ID }}
+          GIST_ID: ${{ secrets.GIST_ID }}
+          GIST_TOKEN: ${{ secrets.GIST_TOKEN }}
+          CHAPTER_URL: ${{ inputs.chapter_url }}
+          CHAT_ID: ${{ inputs.chat_id }}
+          SERIES_TITLE: ${{ inputs.series_title }}
+          CHAPTER_LABEL: ${{ inputs.chapter_label }}
+          CACHE_KEY: ${{ inputs.cache_key }}
+
+      - name: Install stealth browser (fallback only)
+        if: steps.fast.outputs.need_browser == 'true'
+        run: |
+          pip install "camoufox[geoip]"
+          python -m camoufox fetch
+
+      - name: Download chapter (browser fallback)
+        if: steps.fast.outputs.need_browser == 'true'
+        run: python download.py --browser
+        env:
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          ADMIN_CHAT_ID: ${{ secrets.ADMIN_CHAT_ID }}
+          GIST_ID: ${{ secrets.GIST_ID }}
+          GIST_TOKEN: ${{ secrets.GIST_TOKEN }}
+          CHAPTER_URL: ${{ inputs.chapter_url }}
+          CHAT_ID: ${{ inputs.chat_id }}
+          SERIES_TITLE: ${{ inputs.series_title }}
+          CHAPTER_LABEL: ${{ inputs.chapter_label }}
+          CACHE_KEY: ${{ inputs.cache_key }}
