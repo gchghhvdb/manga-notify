@@ -23,11 +23,10 @@ SERIES_TITLE = os.environ.get("SERIES_TITLE", "").strip()
 CHAPTER_LABEL = os.environ.get("CHAPTER_LABEL", "").strip()
 CACHE_KEY = os.environ.get("CACHE_KEY", "").strip()
 
-# فعلاً فقط برای مدیر فعال است؛ بعداً برای باز کردن روی همه، این را False می‌کنیم
 ADMIN_ONLY = True
 
 DOWNLOADS_FILE = "downloads.json"
-MAX_ZIP_BYTES = 45 * 1024 * 1024  # 45 MB (زیر سقف 50 مگابایت تلگرام)
+MAX_ZIP_BYTES = 45 * 1024 * 1024
 MAX_CACHE_ENTRIES = 300
 
 GIST_API = f"https://api.github.com/gists/{GIST_ID}"
@@ -45,9 +44,11 @@ PAGE_HEADERS = {
 BAD_URL_RE = re.compile(
     r"(?:logo|avatar|icon|favicon|discord|patreon|ko-?fi|paypal|"
     r"banner|thumb|thumbnail|spinner|loading|placeholder|badge|"
-    r"emoji|widget|ads?/|/ads?\.|\.svg(?:\?|$)|\.gif(?:\?|$))",
+    r"emoji|widget|ads?/|/ads?\.|/_next/static/|\.svg(?:\?|$)|\.gif(?:\?|$))",
     re.I,
 )
+
+IMG_EXT_RE = re.compile(r"\.(?:webp|jpe?g|png|avif)(?:\?|$)", re.I)
 
 MIME_EXT = {
     "image/webp": ".webp",
@@ -83,7 +84,6 @@ def load_downloads():
 
 
 def save_downloads(data):
-    # نگهداری حداکثر 300 مورد آخر تا فایل کش همیشه سبک بماند
     if len(data) > MAX_CACHE_ENTRIES:
         items = sorted(
             data.items(),
@@ -136,10 +136,10 @@ def guess_title_from_url(url):
     series_part = ""
     chap_part = ""
     for i, part in enumerate(parts):
-        if part.lower() == "series" and i + 1 < len(parts):
+        if part.lower() in ("series", "comics", "comic", "manga") and i + 1 < len(parts):
             raw = re.sub(r"-[0-9a-f]{6,}$", "", parts[i + 1], flags=re.I)
             series_part = raw.replace("-", " ").title()
-        elif part.lower() == "chapter" and i + 1 < len(parts):
+        elif part.lower() in ("chapter", "ch") and i + 1 < len(parts):
             chap_part = f"Chapter {parts[i + 1]}"
     return series_part or "Manga", chap_part or "Chapter"
 
@@ -154,22 +154,48 @@ def dedupe_keep_order(urls):
     return out
 
 
-def extract_asura_rsc_pages(html):
-    """استخراج دقیق لیست صفحات از دیتای داخلی Next.js سایت Asura (بدون تبلیغ و بنر)"""
+def url_pattern_key(url):
+    """ساخت الگوی مسیر پوشه برای گروه‌بندی صفحات اصلی یک چپتر"""
+    p = urlparse(url)
+    segs = [s for s in p.path.split("/") if s]
+    folder_segs = segs[:-1] if len(segs) > 1 else segs
+    norm_segs = []
+    for s in folder_segs:
+        if s.isdigit() or re.fullmatch(r"[0-9a-f]{8,}", s, re.I):
+            norm_segs.append("*")
+        else:
+            norm_segs.append(s.lower())
+    return (p.netloc.lower(), "/".join(norm_segs))
+
+
+def pick_best_cluster(urls):
+    clusters = {}
+    for u in urls:
+        key = url_pattern_key(u)
+        clusters.setdefault(key, []).append(u)
+    if not clusters:
+        return []
+    best = max(clusters.values(), key=len)
+    return dedupe_keep_order(best)
+
+
+def extract_json_pages(html):
+    """استخراج لیست صفحات از دیتای JSON/Next.js داخل HTML"""
     unescaped = html.replace('\\"', '"').replace("\\/", "/")
 
-    # اولویت ۱: پیدا کردن مستقیم آرایه pages با کلیدهای order و url
+    # اولویت ۱: آرایه pages شامل آبجکت‌های url و order
     for match in re.finditer(r'"pages"\s*:\s*(\[\s*\{.*?\}\s*\])', unescaped, re.S):
-        raw_arr = match.group(1)
         try:
-            arr = json.loads(raw_arr)
+            arr = json.loads(match.group(1))
         except Exception:
             continue
         if not isinstance(arr, list) or len(arr) < 2:
             continue
         valid = [
             item for item in arr
-            if isinstance(item, dict) and isinstance(item.get("url"), str) and item["url"].startswith("http")
+            if isinstance(item, dict)
+            and isinstance(item.get("url"), str)
+            and item["url"].startswith("http")
         ]
         if len(valid) >= 2:
             valid.sort(key=lambda x: float(x.get("order", 0)))
@@ -177,96 +203,150 @@ def extract_asura_rsc_pages(html):
             if len(urls) >= 2:
                 return dedupe_keep_order(urls)
 
-    # اولویت ۲: الگوی تک‌تک آبجکت‌های {order, url} در مسیر storage/media
+    # اولویت ۲: آرایه ساده لینک عکس در کلیدهایی مثل pages یا images
+    for match in re.finditer(r'"(?:pages|images)"\s*:\s*(\[\s*"https?://[^\]]+\])', unescaped, re.S):
+        try:
+            arr = json.loads(match.group(1))
+        except Exception:
+            continue
+        if isinstance(arr, list) and len(arr) >= 3:
+            urls = [u for u in arr if isinstance(u, str) and u.startswith("http") and not BAD_URL_RE.search(u)]
+            if len(urls) >= 3:
+                return dedupe_keep_order(urls)
+
+    # اولویت ۳: آبجکت‌های {order, url} برای هر آدرس عکس معتبر
     pairs = []
     for m in re.finditer(
-        r'\{[^{}]*"order"\s*:\s*(\d+)[^{}]*"url"\s*:\s*"(https?://[^"]+/storage/media/[^"]+)"[^{}]*\}',
+        r'\{[^{}]*"order"\s*:\s*(\d+)[^{}]*"url"\s*:\s*"(https?://[^"]+)"[^{}]*\}',
         unescaped,
     ):
-        pairs.append((int(m.group(1)), m.group(2)))
+        if IMG_EXT_RE.search(m.group(2)) and not BAD_URL_RE.search(m.group(2)):
+            pairs.append((int(m.group(1)), m.group(2)))
     if not pairs:
         for m in re.finditer(
-            r'\{[^{}]*"url"\s*:\s*"(https?://[^"]+/storage/media/[^"]+)"[^{}]*"order"\s*:\s*(\d+)[^{}]*\}',
+            r'\{[^{}]*"url"\s*:\s*"(https?://[^"]+)"[^{}]*"order"\s*:\s*(\d+)[^{}]*\}',
             unescaped,
         ):
-            pairs.append((int(m.group(2)), m.group(1)))
+            if IMG_EXT_RE.search(m.group(1)) and not BAD_URL_RE.search(m.group(1)):
+                pairs.append((int(m.group(2)), m.group(1)))
 
-    if len(pairs) >= 2:
+    if len(pairs) >= 3:
         pairs.sort(key=lambda x: x[0])
-        urls = [u for _, u in pairs if not BAD_URL_RE.search(u)]
-        return dedupe_keep_order(urls)
+        return dedupe_keep_order([u for _, u in pairs])
 
     return []
 
 
 def extract_dom_images(html, base_url):
-    """روش جایگزین: استخراج از تگ‌های img داخل کادر اصلی صفحه"""
+    """استخراج عکس‌های چپتر از تگ‌های img بدون محدودیت به مسیر خاص"""
     soup = BeautifulSoup(html, "html.parser")
+    for tag in soup.find_all(["header", "footer", "nav", "aside", "script", "style"]):
+        tag.decompose()
 
-    # اولویت ۱: تگ‌هایی که در Asura برچسب alt="chapter page ..." دارند
     alt_pages = []
-    for img in soup.find_all("img"):
-        alt = (img.get("alt") or "").lower()
-        src = img.get("src") or img.get("data-src") or img.get("data-lazy-src") or ""
-        if "chapter page" in alt and src:
-            full = urljoin(base_url, src.strip())
-            if full.startswith("http") and not BAD_URL_RE.search(full):
-                alt_pages.append(full)
-    if len(alt_pages) >= 2:
-        return dedupe_keep_order(alt_pages)
+    plain_imgs = []
 
-    # اولویت ۲: عکس‌های مسیر /storage/media/ (بزرگ‌ترین خوشه پوشه مشترک)
-    clusters = {}
     for img in soup.find_all("img"):
-        src = img.get("src") or img.get("data-src") or img.get("data-lazy-src") or ""
+        # کاور مانگاهای پیشنهادی و تبلیغات معمولاً داخل لینک <a> هستند
+        if img.find_parent("a"):
+            continue
+        src = (
+            img.get("src")
+            or img.get("data-src")
+            or img.get("data-lazy-src")
+            or img.get("data-original")
+            or ""
+        ).strip()
         if not src or src.startswith("data:"):
             continue
-        full = urljoin(base_url, src.strip())
+        full = urljoin(base_url, src)
         if not full.startswith("http") or BAD_URL_RE.search(full):
             continue
-        p = urlparse(full)
-        if "/storage/media/" not in p.path.lower():
-            continue
-        # حذف مسیرهای کوتاه کاور/پوستر و گروه‌بندی بر اساس پوشه مشترک
-        segs = [s for s in p.path.split("/") if s]
-        prefix = (p.netloc.lower(), "/".join(segs[:3]))
-        clusters.setdefault(prefix, []).append(full)
 
-    if clusters:
-        best = max(clusters.values(), key=len)
-        if len(best) >= 2:
-            return dedupe_keep_order(best)
+        alt = (img.get("alt") or "").lower()
+        if "chapter" in alt or "page" in alt:
+            alt_pages.append(full)
+        plain_imgs.append(full)
+
+    if len(alt_pages) >= 3:
+        return dedupe_keep_order(alt_pages)
+
+    if len(plain_imgs) >= 3:
+        best = pick_best_cluster(plain_imgs)
+        if len(best) >= 3:
+            return best
+        return dedupe_keep_order(plain_imgs)
 
     return []
 
 
 def fetch_html_fast(url):
     r = creq.get(url, headers=PAGE_HEADERS, impersonate="chrome124", timeout=30)
+    print(f"[fast] status={r.status_code}, len={len(r.text)}")
     if r.status_code != 200:
         return None
+    soup = BeautifulSoup(r.text[:4000], "html.parser")
+    title = soup.title.get_text(strip=True) if soup.title else "(no title)"
+    print(f"[fast] title={title[:80]}")
     return r.text
 
 
-def fetch_html_browser(url):
+def fetch_browser_data(url):
     from camoufox.sync_api import Camoufox
 
     with Camoufox(headless=True, geoip=True) as browser:
         page = browser.new_page()
         page.goto(url, wait_until="domcontentloaded", timeout=60000)
         page.wait_for_timeout(6000)
-        # اسکرول کوتاه برای لود شدن عکس‌های Lazy-Load
-        for _ in range(6):
-            page.evaluate("window.scrollBy(0, 1500)")
-            page.wait_for_timeout(400)
+
+        for _ in range(10):
+            page.evaluate("window.scrollBy(0, 1800)")
+            page.wait_for_timeout(450)
+        page.wait_for_timeout(2000)
+
+        title = page.title()
+        js_info = page.evaluate(
+            """() => {
+                const allImgs = Array.from(document.querySelectorAll('img'));
+                const wide = [];
+                const samples = [];
+                for (const img of allImgs) {
+                    const src = img.currentSrc || img.src || img.getAttribute('data-src') || '';
+                    if (samples.length < 8 && src) {
+                        samples.push({src: src.slice(0, 120), w: img.naturalWidth, h: img.naturalHeight, inA: !!img.closest('a')});
+                    }
+                    if (!src || src.startsWith('data:')) continue;
+                    if (img.closest('a, header, footer, nav, aside')) continue;
+                    if (img.naturalWidth >= 450 && img.naturalHeight >= 80) {
+                        wide.push(src);
+                    }
+                }
+                return { total: allImgs.length, wide, samples };
+            }"""
+        )
+
         html = page.content()
+        cookies = {c["name"]: c["value"] for c in page.context.cookies()}
         page.close()
-        return html
+
+        print(f"[browser] title={title[:80]}")
+        print(f"[browser] total_imgs={js_info['total']}, wide_imgs={len(js_info['wide'])}")
+        for s in js_info["samples"][:5]:
+            print(f"[browser] sample: w={s['w']} h={s['h']} inA={s['inA']} url={s['src']}")
+
+        wide_clean = [u for u in js_info["wide"] if not BAD_URL_RE.search(u)]
+        return html, dedupe_keep_order(wide_clean), cookies
 
 
-def download_all_images(img_urls, referer):
+def download_all_images(img_urls, referer, cookies=None):
     session = creq.Session(impersonate="chrome124")
+    if cookies:
+        session.cookies.update(cookies)
+
+    parsed_ref = urlparse(referer)
     headers = {
         "Referer": referer,
+        "Origin": f"{parsed_ref.scheme}://{parsed_ref.netloc}",
         "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
         "Accept-Language": "en-US,en;q=0.9",
     }
@@ -339,7 +419,6 @@ def main():
     cache_key = CACHE_KEY or normalize_cache_key(CHAPTER_URL)
     downloads = load_downloads()
 
-    # اگر قبلاً کش شده بود، مستقیم همان فایل را بفرست
     cached = downloads.get(cache_key)
     if isinstance(cached, dict) and cached.get("status") == "done" and cached.get("file_ids"):
         for fid in cached["file_ids"]:
@@ -350,25 +429,37 @@ def main():
             )
         return
 
-    html = fetch_html_browser(CHAPTER_URL) if use_browser else fetch_html_fast(CHAPTER_URL)
+    cookies = None
     img_urls = []
-    if html:
-        img_urls = extract_asura_rsc_pages(html) or extract_dom_images(html, CHAPTER_URL)
+
+    if use_browser:
+        html, wide_imgs, cookies = fetch_browser_data(CHAPTER_URL)
+        if len(wide_imgs) >= 3:
+            img_urls = wide_imgs
+        elif html:
+            img_urls = extract_json_pages(html) or extract_dom_images(html, CHAPTER_URL)
+    else:
+        html = fetch_html_fast(CHAPTER_URL)
+        if html:
+            img_urls = extract_json_pages(html) or extract_dom_images(html, CHAPTER_URL)
+            if not img_urls:
+                soup = BeautifulSoup(html, "html.parser")
+                all_imgs = [img.get("src") or img.get("data-src") or "" for img in soup.find_all("img")]
+                print(f"[fast] total_imgs={len(all_imgs)}, samples={all_imgs[:5]}")
 
     if len(img_urls) < 2:
         if not use_browser:
             print("Fast method did not find enough images; triggering browser fallback.")
             set_github_output("need_browser", "true")
             return
-        # اگر مرورگر هم نتوانست، قفل را پاک کن و خبر بده
         if cache_key in downloads and downloads[cache_key].get("status") == "pending":
             del downloads[cache_key]
             save_downloads(downloads)
         send_message(CHAT_ID, "❌ نتوانستم صفحات این چپتر را استخراج کنم.")
         sys.exit(1)
 
-    print(f"Found {len(img_urls)} chapter pages.")
-    images = download_all_images(img_urls, CHAPTER_URL)
+    print(f"Found {len(img_urls)} chapter pages. First: {img_urls[0][:100]}")
+    images = download_all_images(img_urls, CHAPTER_URL, cookies=cookies)
     if len(images) < 2:
         if cache_key in downloads and downloads[cache_key].get("status") == "pending":
             del downloads[cache_key]
