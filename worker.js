@@ -1,5 +1,7 @@
 const ADMIN_ONLY_DOWNLOAD = False;
 const DOWNLOADS_FILE = 'downloads.json';
+const USER_COOLDOWN_SEC = 120; // فاصله مجاز بین دو دانلود تازه برای هر کاربر (ثانیه)
+const MAX_CONCURRENT_DOWNLOADS = 2; // حداکثر تعداد دانلود همزمان در کل ربات
 
 const BUTTON_MAP = {
   '📌 آخرین چپترها': '/chapters',
