@@ -1,4 +1,4 @@
-const ADMIN_ONLY_DOWNLOAD = False;
+const ADMIN_ONLY_DOWNLOAD = false;
 const DOWNLOADS_FILE = 'downloads.json';
 const USER_COOLDOWN_SEC = 120; // فاصله مجاز بین دو دانلود تازه برای هر کاربر (ثانیه)
 const MAX_CONCURRENT_DOWNLOADS = 2; // حداکثر تعداد دانلود همزمان در کل ربات
@@ -257,7 +257,7 @@ async function handleCallback(cb, env) {
     return;
   }
 
-    // محدودیت زمانی برای هر کاربر (مدیر مستثنی است)
+  // محدودیت زمانی برای هر کاربر (مدیر مستثنی است)
   const cooldowns = (downloads._cooldowns && typeof downloads._cooldowns === 'object') ? downloads._cooldowns : {};
   if (!isAdmin) {
     const lastReq = cooldowns[fromId] || 0;
@@ -280,7 +280,6 @@ async function handleCallback(cb, env) {
     return;
   }
 
-  
   if (!env.GITHUB_ACTIONS_TOKEN || !env.GITHUB_REPO) {
     await answerCallback(env, cb.id, 'تنظیمات GITHUB_ACTIONS_TOKEN یا GITHUB_REPO کامل نیست.', true);
     return;
@@ -289,7 +288,7 @@ async function handleCallback(cb, env) {
   await answerCallback(env, cb.id, '⏳ درخواست دانلود ثبت شد');
   await sendMessage(env, chatId, '⏳ در حال دانلود و بسته‌بندی چپتر...\nحدود ۲۰ تا ۶۰ ثانیه صبر کن.');
 
-    cooldowns[fromId] = now;
+  cooldowns[fromId] = now;
   downloads._cooldowns = cooldowns;
   downloads[cacheKey] = { status: 'pending', updated_at: now };
   await saveDownloads(env, downloads);
