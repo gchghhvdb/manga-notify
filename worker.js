@@ -1,4 +1,4 @@
-const ADMIN_ONLY_DOWNLOAD = true;
+const ADMIN_ONLY_DOWNLOAD = False;
 const DOWNLOADS_FILE = 'downloads.json';
 
 const BUTTON_MAP = {
