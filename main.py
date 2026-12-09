@@ -144,9 +144,7 @@ def tg_post(method, payload):
 
 DOWNLOAD_SITES = (
     "asura",
-    # هر سایت جدیدی که با /testdl جواب داد، فقط اسمش رو این پایین اضافه کن:
-    # "flamecomics",
-    # "rizzfables",
+    "omega",
 )
 
 
@@ -158,6 +156,7 @@ def chapter_buttons(url):
     if any(site in host for site in DOWNLOAD_SITES):
         rows.append([{"text": "📥 دانلود چپتر", "callback_data": "dl:asura"}])
     return {"inline_keyboard": rows}
+
 
 
 
