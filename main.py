@@ -521,8 +521,10 @@ def check_manga(state):
                 series["fail_count"] = series.get("fail_count", 0) + 1
                 report.append(f"FAILED | {series.get('title', key)} | no browser: {str(e)[:60]}")
 
-    if report:
-        send_long(ADMIN_CHAT_ID, "Check report\n\n" + "\n".join(report))
+    important = [line for line in report if not line.startswith("OK | ")]
+
+    if important:
+        send_long(ADMIN_CHAT_ID, "Check report\n\n" + "\n".join(important))
 
     return True
 
