@@ -257,6 +257,30 @@ async function handleCallback(cb, env) {
     return;
   }
 
+    // محدودیت زمانی برای هر کاربر (مدیر مستثنی است)
+  const cooldowns = (downloads._cooldowns && typeof downloads._cooldowns === 'object') ? downloads._cooldowns : {};
+  if (!isAdmin) {
+    const lastReq = cooldowns[fromId] || 0;
+    const waitLeft = USER_COOLDOWN_SEC - (now - lastReq);
+    if (waitLeft > 0) {
+      await answerCallback(env, cb.id, '⏳ لطفاً ' + waitLeft + ' ثانیه صبر کن و دوباره امتحان کن.', true);
+      return;
+    }
+  }
+
+  // محدودیت تعداد دانلود همزمان کل ربات
+  let activeCount = 0;
+  for (const [k, v] of Object.entries(downloads)) {
+    if (k !== '_cooldowns' && v && v.status === 'pending' && (now - (v.updated_at || 0)) < 300) {
+      activeCount++;
+    }
+  }
+  if (!isAdmin && activeCount >= MAX_CONCURRENT_DOWNLOADS) {
+    await answerCallback(env, cb.id, '⏳ ربات الان در حال دانلود چپترهای دیگه است. ۱ دقیقه دیگه دوباره بزن.', true);
+    return;
+  }
+
+  
   if (!env.GITHUB_ACTIONS_TOKEN || !env.GITHUB_REPO) {
     await answerCallback(env, cb.id, 'تنظیمات GITHUB_ACTIONS_TOKEN یا GITHUB_REPO کامل نیست.', true);
     return;
