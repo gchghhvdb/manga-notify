@@ -92,6 +92,27 @@ def send_message(chat_id, text):
     return "ok"
 
 
+def send_photo(chat_id, photo_file_id, caption):
+    r = requests.post(
+        f"{TG_BASE}/sendPhoto",
+        json={
+            "chat_id": str(chat_id),
+            "photo": photo_file_id,
+            "caption": caption,
+        },
+        timeout=30,
+    )
+
+    data = r.json()
+
+    if not data.get("ok"):
+        if data.get("error_code") in (400, 403):
+            return "remove"
+        return "error"
+
+    return "ok"
+
+
 def send_long(chat_id, text):
     limit = 3500
     while text:
@@ -107,6 +128,26 @@ def broadcast(subscribers, text):
         if send_message(chat_id, text) == "remove":
             dead.append(str(chat_id))
         time.sleep(0.05)
+    return dead
+
+
+def broadcast_chapter(subscribers, text, poster_file_id=None):
+    dead = []
+
+    for chat_id in subscribers:
+        if poster_file_id:
+            result = send_photo(chat_id, poster_file_id, text)
+
+            if result == "error":
+                result = send_message(chat_id, text)
+        else:
+            result = send_message(chat_id, text)
+
+        if result == "remove":
+            dead.append(str(chat_id))
+
+        time.sleep(0.05)
+
     return dead
 
 
@@ -472,19 +513,46 @@ def apply_result(state, key, series, result, method, report):
 
     if series.get("last_chapter") is None:
         series["last_chapter"] = result["chapter"]
-        report.append(f"SEEDED | {title} | {result['chapter']} | {method}")
+        series["last_url"] = result["url"]
+
+        report.append(
+            f"SEEDED | {title} | {result['chapter']} | {method}"
+        )
         return
 
     if result["chapter"] != series["last_chapter"]:
-        text = f"New chapter\n\n{title}\n{result['chapter']}\n{result['url']}"
-        dead = broadcast(state["subscribers"], text)
-        if dead:
-            state["subscribers"] = [c for c in state["subscribers"] if c not in dead]
-        series["last_chapter"] = result["chapter"]
-        report.append(f"NEW | {title} | {result['chapter']} | {method}")
-    else:
-        report.append(f"OK | {title} | {method}")
+        text = (
+            f"New chapter\n\n"
+            f"{title}\n"
+            f"{result['chapter']}\n"
+            f"{result['url']}"
+        )
 
+        dead = broadcast_chapter(
+            state["subscribers"],
+            text,
+            series.get("poster_file_id")
+        )
+
+        if dead:
+            state["subscribers"] = [
+                chat_id
+                for chat_id in state["subscribers"]
+                if str(chat_id) not in dead
+            ]
+
+        series["last_chapter"] = result["chapter"]
+        series["last_url"] = result["url"]
+
+        report.append(
+            f"NEW | {title} | {result['chapter']} | {method}"
+        )
+
+    else:
+        series["last_url"] = result["url"]
+        report.append(
+            f"OK | {title} | {method}"
+        )
 
 def check_manga(state):
     series_map = state["series"]
