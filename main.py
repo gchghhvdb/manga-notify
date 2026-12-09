@@ -131,17 +131,44 @@ def broadcast(subscribers, text):
     return dead
 
 
-def broadcast_chapter(subscribers, text, poster_file_id=None):
+def tg_post(method, payload):
+    r = requests.post(f"{TG_BASE}/{method}", json=payload, timeout=30)
+    data = r.json()
+    if data.get("ok"):
+        return "ok"
+    desc = str(data.get("description", "")).lower()
+    if data.get("error_code") == 403 or "chat not found" in desc:
+        return "remove"
+    return "error"
+
+
+def chapter_buttons(url):
+    return {
+        "inline_keyboard": [
+            [{"text": "📖 مطالعه", "url": url}]
+        ]
+    }
+
+
+def broadcast_chapter(subscribers, text, poster_file_id=None, url=None):
     dead = []
+    markup = chapter_buttons(url) if url else None
 
     for chat_id in subscribers:
-        if poster_file_id:
-            result = send_photo(chat_id, poster_file_id, text)
+        payload = {"chat_id": str(chat_id)}
+        if markup:
+            payload["reply_markup"] = markup
 
-            if result == "error":
-                result = send_message(chat_id, text)
-        else:
-            result = send_message(chat_id, text)
+        result = "error"
+
+        if poster_file_id:
+            result = tg_post(
+                "sendPhoto",
+                {**payload, "photo": poster_file_id, "caption": text},
+            )
+
+        if result == "error":
+            result = tg_post("sendMessage", {**payload, "text": text})
 
         if result == "remove":
             dead.append(str(chat_id))
