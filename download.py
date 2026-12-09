@@ -59,6 +59,10 @@ MIME_EXT = {
 }
 
 
+def is_valid_image_url(url):
+    return bool(IMG_EXT_RE.search(url) or "/uploads/series/" in url)
+
+
 def set_github_output(name, value):
     out_path = os.environ.get("GITHUB_OUTPUT")
     if out_path:
@@ -209,9 +213,9 @@ def extract_json_pages(html):
             arr = json.loads(match.group(1))
         except Exception:
             continue
-        if isinstance(arr, list) and len(arr) >= 3:
+        if isinstance(arr, list) and len(arr) >= 2:
             urls = [u for u in arr if isinstance(u, str) and u.startswith("http") and not BAD_URL_RE.search(u)]
-            if len(urls) >= 3:
+            if len(urls) >= 2:
                 return dedupe_keep_order(urls)
 
     # اولویت ۳: آبجکت‌های {order, url} برای هر آدرس عکس معتبر
@@ -220,17 +224,17 @@ def extract_json_pages(html):
         r'\{[^{}]*"order"\s*:\s*(\d+)[^{}]*"url"\s*:\s*"(https?://[^"]+)"[^{}]*\}',
         unescaped,
     ):
-        if IMG_EXT_RE.search(m.group(2)) and not BAD_URL_RE.search(m.group(2)):
+        if is_valid_image_url(m.group(2)) and not BAD_URL_RE.search(m.group(2)):
             pairs.append((int(m.group(1)), m.group(2)))
     if not pairs:
         for m in re.finditer(
             r'\{[^{}]*"url"\s*:\s*"(https?://[^"]+)"[^{}]*"order"\s*:\s*(\d+)[^{}]*\}',
             unescaped,
         ):
-            if IMG_EXT_RE.search(m.group(1)) and not BAD_URL_RE.search(m.group(1)):
+            if is_valid_image_url(m.group(1)) and not BAD_URL_RE.search(m.group(1)):
                 pairs.append((int(m.group(2)), m.group(1)))
 
-    if len(pairs) >= 3:
+    if len(pairs) >= 2:
         pairs.sort(key=lambda x: x[0])
         return dedupe_keep_order([u for _, u in pairs])
 
@@ -268,12 +272,12 @@ def extract_dom_images(html, base_url):
             alt_pages.append(full)
         plain_imgs.append(full)
 
-    if len(alt_pages) >= 3:
+    if len(alt_pages) >= 2:
         return dedupe_keep_order(alt_pages)
 
-    if len(plain_imgs) >= 3:
+    if len(plain_imgs) >= 2:
         best = pick_best_cluster(plain_imgs)
-        if len(best) >= 3:
+        if len(best) >= 2:
             return best
         return dedupe_keep_order(plain_imgs)
 
@@ -299,9 +303,17 @@ def fetch_browser_data(url):
         page.goto(url, wait_until="domcontentloaded", timeout=60000)
         page.wait_for_timeout(6000)
 
-        for _ in range(10):
-            page.evaluate("window.scrollBy(0, 1800)")
+        # اسکرول کامل تا انتهای صفحه برای لود شدن نوارهای بلند (مثل Omega Scans)
+        for _ in range(30):
+            at_bottom = page.evaluate(
+                """() => {
+                    window.scrollBy(0, 3500);
+                    return (window.scrollY + window.innerHeight) >= (document.body.scrollHeight - 200);
+                }"""
+            )
             page.wait_for_timeout(450)
+            if at_bottom:
+                break
         page.wait_for_timeout(2000)
 
         title = page.title()
@@ -334,8 +346,12 @@ def fetch_browser_data(url):
         for s in js_info["samples"][:5]:
             print(f"[browser] sample: w={s['w']} h={s['h']} inA={s['inA']} url={s['src']}")
 
-        wide_clean = [u for u in js_info["wide"] if not BAD_URL_RE.search(u)]
-        return html, dedupe_keep_order(wide_clean), cookies
+        wide_clean = dedupe_keep_order([u for u in js_info["wide"] if not BAD_URL_RE.search(u)])
+        if len(wide_clean) >= 2:
+            best = pick_best_cluster(wide_clean)
+            if len(best) >= 2:
+                wide_clean = best
+        return html, wide_clean, cookies
 
 
 def download_all_images(img_urls, referer, cookies=None):
@@ -434,7 +450,7 @@ def main():
 
     if use_browser:
         html, wide_imgs, cookies = fetch_browser_data(CHAPTER_URL)
-        if len(wide_imgs) >= 3:
+        if len(wide_imgs) >= 2:
             img_urls = wide_imgs
         elif html:
             img_urls = extract_json_pages(html) or extract_dom_images(html, CHAPTER_URL)
