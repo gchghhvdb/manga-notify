@@ -291,3 +291,156 @@ async function processUpdate(update, env) {
   const message = update.message || update.edited_message;
   if (!message) return;
   const chat = message.chat || {};
+  const chatId = String(chat.id);
+  const isAdmin = chatId === String(env.ADMIN_CHAT_ID);
+
+  const photos = message.photo || [];
+  const posterId = photos.length > 0 ? photos[photos.length - 1].file_id : null;
+
+  let text = (message.text || message.caption || '').trim();
+  if (!text) {
+    if (posterId && isAdmin) {
+      await sendMessage(env, chatId, 'To save a poster, send the photo with this caption:\n\n/poster key');
+    }
+    return;
+  }
+  text = BUTTON_MAP[text] || text;
+  const command = text.split(/[\s@]/)[0].toLowerCase();
+
+  if (command === '/testdl') {
+    if (!isAdmin) { await sendMessage(env, chatId, 'Not allowed.'); return; }
+    const url = text.slice(7).trim();
+    if (!url || !url.startsWith('http')) {
+      await sendMessage(env, chatId, 'Format:\n/testdl URL');
+      return;
+    }
+    await sendMessage(env, chatId, 'New chapter\n\nTest Preview\nChapter', {
+      inline_keyboard: [
+        [{ text: '📖 مطالعه', url: url }],
+        [{ text: '📥 دانلود چپتر', callback_data: 'dl:asura' }],
+      ],
+    });
+    return;
+  }
+
+  const state = await loadState(env);
+  let subscribers = (state.subscribers || []).map(String);
+  const seriesMap = state.series || {};
+  let changed = false;
+
+  if (command === '/start') {
+    if (!subscribers.includes(chatId)) {
+      subscribers.push(chatId);
+      state.subscribers = subscribers;
+      changed = true;
+    }
+    await sendMessage(env, chatId, 'You are subscribed.', menuKeyboard(isAdmin));
+  } else if (command === '/menu') {
+    await sendMessage(env, chatId, 'Menu is ready.', menuKeyboard(isAdmin));
+  } else if (command === '/hide') {
+    await sendMessage(env, chatId, 'Menu hidden. Send /menu to show it again.', { remove_keyboard: true });
+  } else if (command === '/stop') {
+    if (subscribers.includes(chatId)) {
+      subscribers = subscribers.filter(function (x) { return x !== chatId; });
+      state.subscribers = subscribers;
+      changed = true;
+    }
+    await sendMessage(env, chatId, 'You are unsubscribed.');
+  } else if (command === '/chapters' || command === '/list') {
+    await sendLong(env, chatId, formatChapters(seriesMap));
+  } else if (command === '/help') {
+    let helpText = 'Commands:\n\n/menu\n/start\n/stop\n/chapters';
+    if (isAdmin) helpText += '\n\nAdmin only:\n/add Title | URL\n/remove key\n/poster key (send as photo caption)';
+    await sendMessage(env, chatId, helpText);
+  } else if (command === '/addhelp') {
+    if (!isAdmin) { await sendMessage(env, chatId, 'Not allowed.'); return; }
+    await sendMessage(env, chatId, 'To add a manga:\n\n/add Title | URL\n\nTo add with poster, send a photo with that text as caption.');
+  } else if (command === '/removehelp') {
+    if (!isAdmin) { await sendMessage(env, chatId, 'Not allowed.'); return; }
+    const keys = Object.keys(seriesMap).join('\n') || '(empty)';
+    await sendLong(env, chatId, 'To remove:\n\n/remove key\n\nKeys:\n\n' + keys);
+  } else if (command === '/posterhelp') {
+    if (!isAdmin) { await sendMessage(env, chatId, 'Not allowed.'); return; }
+    const lines = Object.keys(seriesMap).map(function (k) {
+      const item = seriesMap[k];
+      const icon = item.poster_file_id ? '✅ ' : '⬜ ';
+      return icon + item.title + '\nkey: ' + k;
+    });
+    await sendLong(env, chatId, 'To set a poster, send a photo with this caption:\n\n/poster key\n\n✅ has poster\n⬜ no poster\n\n' + (lines.join('\n\n') || '(empty)'));
+  } else if (command === '/poster') {
+    if (!isAdmin) { await sendMessage(env, chatId, 'Not allowed.'); return; }
+    if (!posterId) {
+      await sendMessage(env, chatId, 'Send a photo with this caption:\n\n/poster key');
+      return;
+    }
+    const parts = text.split(/\s+/);
+    if (parts.length < 2) {
+      await sendMessage(env, chatId, 'Wrong format. Caption must be: /poster key');
+      return;
+    }
+    const key = parts[1].trim();
+    if (!seriesMap[key]) {
+      await sendMessage(env, chatId, 'Not found: ' + key);
+      return;
+    }
+    seriesMap[key].poster_file_id = posterId;
+    state.series = seriesMap;
+    changed = true;
+    await sendMessage(env, chatId, 'Poster saved.\n\nkey: ' + key + '\ntitle: ' + seriesMap[key].title);
+  } else if (command === '/add') {
+    if (!isAdmin) { await sendMessage(env, chatId, 'Not allowed.'); return; }
+    const parts = text.slice(4).split('|').map(function (p) { return p.trim(); }).filter(Boolean);
+    if (parts.length < 2) {
+      await sendMessage(env, chatId, 'Wrong format. Use: /add Title | URL');
+      return;
+    }
+    const title = parts[0];
+    const url = parts[1];
+    const key = makeKey(title, url);
+    const old = seriesMap[key] || {};
+    seriesMap[key] = { title: title, kind: 'auto', url: url, free_only: true, last_chapter: null, fail_count: 0 };
+    const poster = posterId || old.poster_file_id;
+    if (poster) seriesMap[key].poster_file_id = poster;
+    state.series = seriesMap;
+    changed = true;
+    await sendMessage(env, chatId, (posterId ? 'Added with poster.' : 'Added.') + '\n\nkey: ' + key + '\ntitle: ' + title);
+  } else if (command === '/remove') {
+    if (!isAdmin) { await sendMessage(env, chatId, 'Not allowed.'); return; }
+    const parts = text.split(/\s+/);
+    if (parts.length < 2) {
+      await sendMessage(env, chatId, 'Wrong format. Use: /remove key');
+      return;
+    }
+    const key = parts[1].trim();
+    if (!seriesMap[key]) {
+      await sendMessage(env, chatId, 'Not found: ' + key);
+      return;
+    }
+    const title = seriesMap[key].title || key;
+    delete seriesMap[key];
+    state.series = seriesMap;
+    changed = true;
+    await sendMessage(env, chatId, 'Removed.\n\nkey: ' + key + '\ntitle: ' + title);
+  }
+
+  if (changed) await saveState(env, state);
+}
+
+export default {
+  async fetch(request, env) {
+    if (request.method !== 'POST') return new Response('OK', { status: 200 });
+
+    const token = request.headers.get('X-Telegram-Bot-Api-Secret-Token');
+    if (token !== env.WEBHOOK_SECRET) {
+      return new Response('Forbidden', { status: 403 });
+    }
+
+    try {
+      const body = await request.json();
+      await processUpdate(body, env);
+    } catch (e) {
+      console.error(e);
+    }
+    return new Response('OK', { status: 200 });
+  },
+};
