@@ -53,6 +53,25 @@ function normalizeCacheKey(url) {
   }
 }
 
+function normalizeDigits(str) {
+  return String(str || '')
+    .replace(/[۰-۹]/g, function (d) { return String(d.charCodeAt(0) - 1776); })
+    .replace(/[٠-٩]/g, function (d) { return String(d.charCodeAt(0) - 1632); });
+}
+
+function buildChapterUrl(baseUrl, chNum) {
+  const cleanNum = String(chNum).trim();
+  const re1 = /(chapter|ch|ep)([-_/])(\d+(?:[.-]\d+)?)/i;
+  if (re1.test(baseUrl)) {
+    return baseUrl.replace(re1, '$1$2' + cleanNum);
+  }
+  const re2 = /\/(\d+(?:[.-]\d+)?)(\/?)(?=($|[?#]))/;
+  if (re2.test(baseUrl)) {
+    return baseUrl.replace(re2, '/' + cleanNum + '$2');
+  }
+  return null;
+}
+
 async function loadState(env) {
   const r = await fetch('https://api.github.com/gists/' + env.GIST_ID, {
     headers: {
@@ -214,14 +233,41 @@ async function triggerDownloadWorkflow(env, payload) {
 
 async function handleCallback(cb, env) {
   const data = cb.data || '';
+  const fromId = String((cb.from && cb.from.id) || '');
+  const chatId = String((cb.message && cb.message.chat && cb.message.chat.id) || fromId);
+  const isAdmin = fromId === String(env.ADMIN_CHAT_ID) || chatId === String(env.ADMIN_CHAT_ID);
+
+  // دکمه سرچ چپتر
+  if (data === 'search:ch') {
+    const url = extractButtonUrl(cb.message);
+    if (!url) {
+      await answerCallback(env, cb.id, 'لینک این مانهوا پیدا نشد.', true);
+      return;
+    }
+    const meta = extractChapterMeta(cb.message);
+    const title = meta.seriesTitle || 'این مانهوا';
+    const downloads = await loadDownloads(env);
+    const searchMap = (downloads._search && typeof downloads._search === 'object') ? downloads._search : {};
+    searchMap[chatId] = {
+      url: url,
+      title: title,
+      updated_at: Math.floor(Date.now() / 1000),
+    };
+    downloads._search = searchMap;
+    await saveDownloads(env, downloads);
+    await answerCallback(env, cb.id, 'شماره چپتر رو بفرست');
+    await sendMessage(
+      env,
+      chatId,
+      '🔍 شماره چپتر مورد نظرت برای «' + title + '» رو بفرست (مثلاً 25 یا 12.5):\n\nبرای لغو، /cancel بفرست.'
+    );
+    return;
+  }
+
   if (data !== 'dl:asura') {
     await answerCallback(env, cb.id);
     return;
   }
-
-  const fromId = String((cb.from && cb.from.id) || '');
-  const chatId = String((cb.message && cb.message.chat && cb.message.chat.id) || fromId);
-  const isAdmin = fromId === String(env.ADMIN_CHAT_ID) || chatId === String(env.ADMIN_CHAT_ID);
 
   if (ADMIN_ONLY_DOWNLOAD && !isAdmin) {
     await answerCallback(env, cb.id, 'این قابلیت به‌زودی برای همه اعضا فعال می‌شود.', true);
@@ -271,7 +317,7 @@ async function handleCallback(cb, env) {
   // محدودیت تعداد دانلود همزمان کل ربات
   let activeCount = 0;
   for (const [k, v] of Object.entries(downloads)) {
-    if (k !== '_cooldowns' && v && v.status === 'pending' && (now - (v.updated_at || 0)) < 300) {
+    if (!k.startsWith('_') && v && v.status === 'pending' && (now - (v.updated_at || 0)) < 300) {
       activeCount++;
     }
   }
@@ -334,6 +380,49 @@ async function processUpdate(update, env) {
   text = BUTTON_MAP[text] || text;
   const command = text.split(/[\s@]/)[0].toLowerCase();
 
+  // لغو حالت سرچ چپتر
+  if (command === '/cancel') {
+    const downloads = await loadDownloads(env);
+    if (downloads._search && downloads._search[chatId]) {
+      delete downloads._search[chatId];
+      await saveDownloads(env, downloads);
+    }
+    await sendMessage(env, chatId, '✅ سرچ چپتر لغو شد.');
+    return;
+  }
+
+  // دریافت شماره چپتر پس از کلیک روی دکمه سرچ چپتر
+  if (!text.startsWith('/')) {
+    const norm = normalizeDigits(text).trim();
+    const numMatch = norm.match(/^(?:(?:chapter|ch|چپتر)\s*)?(\d+(?:[.-]\d+)?)$/i);
+    if (numMatch) {
+      const downloads = await loadDownloads(env);
+      const pending = downloads._search && downloads._search[chatId];
+      const now = Math.floor(Date.now() / 1000);
+      if (pending && (now - (pending.updated_at || 0)) < 600) {
+        const chNum = numMatch[1];
+        const newUrl = buildChapterUrl(pending.url, chNum);
+        delete downloads._search[chatId];
+        await saveDownloads(env, downloads);
+
+        if (!newUrl) {
+          await sendMessage(env, chatId, '❌ ساختار لینک این سایت برای سرچ خودکار چپتر پشتیبانی نمی‌شود.');
+          return;
+        }
+        await sendMessage(env, chatId, 'New chapter\n\n' + pending.title + '\nChapter ' + chNum, {
+          inline_keyboard: [
+            [{ text: '📖 مطالعه', url: newUrl }],
+            [
+              { text: '📥 دانلود چپتر', callback_data: 'dl:asura' },
+              { text: '🔍 سرچ چپتر', callback_data: 'search:ch' },
+            ],
+          ],
+        });
+        return;
+      }
+    }
+  }
+
   if (command === '/testdl') {
     if (!isAdmin) { await sendMessage(env, chatId, 'Not allowed.'); return; }
     const url = text.slice(7).trim();
@@ -344,7 +433,10 @@ async function processUpdate(update, env) {
     await sendMessage(env, chatId, 'New chapter\n\nTest Preview\nChapter', {
       inline_keyboard: [
         [{ text: '📖 مطالعه', url: url }],
-        [{ text: '📥 دانلود چپتر', callback_data: 'dl:asura' }],
+        [
+          { text: '📥 دانلود چپتر', callback_data: 'dl:asura' },
+          { text: '🔍 سرچ چپتر', callback_data: 'search:ch' },
+        ],
       ],
     });
     return;
