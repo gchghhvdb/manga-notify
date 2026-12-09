@@ -44,7 +44,7 @@ PAGE_HEADERS = {
 BAD_URL_RE = re.compile(
     r"(?:logo|avatar|icon|favicon|discord|patreon|ko-?fi|paypal|"
     r"banner|thumb|thumbnail|spinner|loading|placeholder|badge|"
-    r"emoji|widget|/ads?\|/ads?\.|/_next/static/|\.svg(?:\?|$)|\.gif(?:\?|$))",
+    r"emoji|widget|/ads?/|/ads?\.|/_next/static/|\.svg(?:\?|$)|\.gif(?:\?|$))",
     re.I,
 )
 
