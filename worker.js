@@ -2,6 +2,7 @@ const ADMIN_ONLY_DOWNLOAD = false;
 const DOWNLOADS_FILE = 'downloads.json';
 const USER_COOLDOWN_SEC = 120;
 const MAX_CONCURRENT_DOWNLOADS = 2;
+const CHAPTERS_PER_PAGE = 8;
 
 const STITCH_BUTTON_MARKUP = {
   inline_keyboard: [
@@ -43,7 +44,6 @@ function mainMenuKeyboard(isAdmin) {
   }
   return { keyboard: rows, resize_keyboard: true, is_persistent: false };
 }
-
 
 function adminMenuKeyboard() {
   const rows = [
@@ -103,6 +103,66 @@ function buildChapterUrl(baseUrl, chNum) {
     return baseUrl.replace(re2, '/' + cleanNum + '$2');
   }
   return null;
+}
+
+function buildChaptersPage(seriesMap, page) {
+  const entries = Object.values(seriesMap || {});
+  if (entries.length === 0) {
+    return { text: 'هنوز مانگایی در لیست نیست.', markup: null };
+  }
+
+  // مرتب‌سازی از جدیدترین چپتر به قدیمی‌ترین
+  const sorted = entries
+    .map(function (item, idx) {
+      return {
+        item: item,
+        idx: idx,
+        ts: Number(item.updated_at || item.last_updated || 0),
+      };
+    })
+    .sort(function (a, b) {
+      if (b.ts !== a.ts) return b.ts - a.ts;
+      return b.idx - a.idx;
+    })
+    .map(function (x) { return x.item; });
+
+  const totalPages = Math.max(1, Math.ceil(sorted.length / CHAPTERS_PER_PAGE));
+  const curPage = Math.min(Math.max(1, page || 1), totalPages);
+  const start = (curPage - 1) * CHAPTERS_PER_PAGE;
+  const slice = sorted.slice(start, start + CHAPTERS_PER_PAGE);
+
+  const keyboard = [];
+  for (const item of slice) {
+    const title = String(item.title || 'Manga').trim();
+    const chap = String(item.last_chapter || '-').trim();
+    const shortTitle = title.length > 26 ? title.slice(0, 25) + '…' : title;
+    const shortChap = chap.length > 18 ? chap.slice(0, 17) + '…' : chap;
+    const label = shortTitle + '  •  ' + shortChap;
+    const targetUrl = item.last_url || item.url;
+    if (targetUrl && targetUrl.startsWith('http')) {
+      keyboard.push([{ text: label, url: targetUrl }]);
+    } else {
+      keyboard.push([{ text: label, callback_data: 'noop' }]);
+    }
+  }
+
+  if (totalPages > 1) {
+    const navRow = [];
+    if (curPage > 1) {
+      navRow.push({ text: '◀️ قبلی', callback_data: 'chp:' + (curPage - 1) });
+    }
+    navRow.push({ text: curPage + ' / ' + totalPages, callback_data: 'noop' });
+    if (curPage < totalPages) {
+      navRow.push({ text: 'بعدی ▶️', callback_data: 'chp:' + (curPage + 1) });
+    }
+    keyboard.push(navRow);
+  }
+
+  const text =
+    '📌 آخرین چپترها (' + sorted.length + ' مورد)\n' +
+    'صفحه ' + curPage + ' از ' + totalPages + ' • مرتب‌شده از جدیدترین';
+
+  return { text: text, markup: { inline_keyboard: keyboard } };
 }
 
 async function loadState(env) {
@@ -185,6 +245,16 @@ async function sendMessage(env, chatId, text, markup) {
   }
 }
 
+async function editMessageText(env, chatId, messageId, text, markup) {
+  const payload = { chat_id: String(chatId), message_id: messageId, text: text };
+  if (markup) payload.reply_markup = markup;
+  await fetch('https://api.telegram.org/bot' + env.TELEGRAM_TOKEN + '/editMessageText', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+}
+
 async function deleteMessage(env, chatId, messageId) {
   if (!messageId) return;
   try {
@@ -236,16 +306,6 @@ async function sendLong(env, chatId, text) {
     await sendMessage(env, chatId, text.slice(0, limit));
     text = text.slice(limit);
   }
-}
-
-function formatChapters(seriesMap) {
-  const entries = Object.values(seriesMap || {});
-  if (entries.length === 0) return 'No manga in list.';
-  const lines = ['آخرین چپترها (' + entries.length + ')'];
-  for (const item of entries) {
-    lines.push(item.title + '\n' + (item.last_chapter || '-'));
-  }
-  return lines.join('\n\n');
 }
 
 function extractButtonUrl(message) {
@@ -303,6 +363,23 @@ async function handleCallback(cb, env) {
   const chatId = String((cb.message && cb.message.chat && cb.message.chat.id) || fromId);
   const messageId = cb.message && cb.message.message_id;
   const isAdmin = fromId === String(env.ADMIN_CHAT_ID) || chatId === String(env.ADMIN_CHAT_ID);
+
+  if (data === 'noop') {
+    await answerCallback(env, cb.id);
+    return;
+  }
+
+  // ورق زدن صفحات آخرین چپترها
+  if (data.startsWith('chp:')) {
+    const page = parseInt(data.slice(4), 10) || 1;
+    const state = await loadState(env);
+    const view = buildChaptersPage(state.series || {}, page);
+    if (messageId) {
+      await editMessageText(env, chatId, messageId, view.text, view.markup);
+    }
+    await answerCallback(env, cb.id);
+    return;
+  }
 
   if (data === 'stitch:menu') {
     if (messageId) {
@@ -669,7 +746,8 @@ async function processUpdate(update, env) {
     }
     await sendMessage(env, chatId, 'You are unsubscribed.');
   } else if (command === '/chapters' || command === '/list') {
-    await sendLong(env, chatId, formatChapters(seriesMap));
+    const view = buildChaptersPage(seriesMap, 1);
+    await sendMessage(env, chatId, view.text, view.markup);
   } else if (command === '/help') {
     let helpText = 'Commands:\n\n/menu\n/start\n/stop\n/chapters';
     if (isAdmin) helpText += '\n\nAdmin only:\n/admin\n/add Title | URL\n/remove key\n/poster key (send as photo caption)\n/testdl URL';
@@ -720,7 +798,15 @@ async function processUpdate(update, env) {
     const url = parts[1];
     const key = makeKey(title, url);
     const old = seriesMap[key] || {};
-    seriesMap[key] = { title: title, kind: 'auto', url: url, free_only: true, last_chapter: null, fail_count: 0 };
+    seriesMap[key] = {
+      title: title,
+      kind: 'auto',
+      url: url,
+      free_only: true,
+      last_chapter: null,
+      fail_count: 0,
+      updated_at: Math.floor(Date.now() / 1000),
+    };
     const poster = posterId || old.poster_file_id;
     if (poster) seriesMap[key].poster_file_id = poster;
     state.series = seriesMap;
