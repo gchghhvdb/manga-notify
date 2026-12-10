@@ -19,7 +19,6 @@ const DOWNLOAD_SITES = [
   'kingofshojo',
   'gomuraw',
   'naver.com',
-  'mangafire',
 ];
 
 let cachedBotUsername = null;
