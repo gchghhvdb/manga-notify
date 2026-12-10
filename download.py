@@ -10,7 +10,7 @@ import hashlib
 import zipfile
 import tempfile
 from pathlib import Path
-from urllib.parse import urlparse, urljoin, parse_qs
+from urllib.parse import urlparse, urljoin, parse_qs, quote
 
 import requests
 from PIL import Image
@@ -568,7 +568,6 @@ def extract_mangafire_on_page(page, url, captured):
         pass
     page.wait_for_timeout(2000)
 
-    # تلاش برای فعال کردن حالت Long Strip در MangaFire
     try:
         switched = page.evaluate(
             """() => {
@@ -652,7 +651,6 @@ def extract_mangafire_on_page(page, url, captured):
 
     collect_visible_pages()
 
-    # اگر سایت در حالت تک‌صفحه باقی مانده بود، با کلید جهت‌نما صفحه‌به‌صفحه جلو می‌رویم
     if len(images) <= 1:
         print("[mangafire] single-page fallback mode...")
         same_streak = 0
@@ -795,6 +793,33 @@ def fetch_browser_on_page(page, url):
                     time.sleep(0.5)
             print(f"[browser] collected {len(browser_images)}/{len(target_urls)} images.")
 
+            if "hivetoon" in parsed_ref.netloc.lower() and len(browser_images) < 2:
+                try:
+                    print("[browser][hivetoon] opening storage host directly for clearance...")
+                    safe_goto(page, target_urls[0], timeout=45000)
+                    page.wait_for_timeout(6000)
+                    browser_images = []
+                    for idx, img_url in enumerate(target_urls, start=1):
+                        try:
+                            resp = page.context.request.get(
+                                img_url,
+                                headers={"Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8"},
+                                timeout=30000,
+                            )
+                            if resp.status == 200:
+                                body = resp.body()
+                                if len(body) >= 3000 and not body[:20].lstrip().lower().startswith((b"<!doctype", b"<html")):
+                                    ctype = (resp.headers.get("content-type") or "").split(";")[0].strip().lower()
+                                    ext = MIME_EXT.get(ctype) or Path(urlparse(img_url).path).suffix.lower() or ".jpg"
+                                    if ext not in (".jpg", ".jpeg", ".png", ".webp", ".avif"):
+                                        ext = ".jpg"
+                                    browser_images.append((f"{idx:03d}{ext}", body))
+                        except Exception:
+                            pass
+                    print(f"[browser][hivetoon] after clearance: {len(browser_images)}/{len(target_urls)}")
+                except Exception as e:
+                    print(f"[browser][hivetoon] clearance error: {e}")
+
         return html, target_urls, cookies, browser_images
     finally:
         try:
@@ -813,7 +838,123 @@ def fetch_browser_data(url):
         return result
 
 
+def download_hivetoon_images(img_urls, referer, cookies=None):
+    session = creq.Session(impersonate="chrome124")
+    if cookies:
+        session.cookies.update(cookies)
+
+    base_accept = "image/avif,image/webp,image/apng,image/*,*/*;q=0.8"
+    header_variants = [
+        (
+            "no-ref",
+            {
+                "Accept": base_accept,
+                "Accept-Language": "en-US,en;q=0.9",
+            },
+        ),
+        (
+            "org-ref",
+            {
+                "Referer": "https://hivetoons.org/",
+                "Accept": base_accept,
+                "Accept-Language": "en-US,en;q=0.9",
+                "Sec-Fetch-Dest": "image",
+                "Sec-Fetch-Mode": "no-cors",
+                "Sec-Fetch-Site": "cross-site",
+            },
+        ),
+        (
+            "com-ref",
+            {
+                "Referer": "https://hivetoon.com/",
+                "Accept": base_accept,
+                "Accept-Language": "en-US,en;q=0.9",
+            },
+        ),
+        (
+            "hivecomic-ref",
+            {
+                "Referer": "https://hivecomic.com/",
+                "Accept": base_accept,
+                "Accept-Language": "en-US,en;q=0.9",
+            },
+        ),
+    ]
+
+    probe_url = img_urls[0]
+    chosen_mode = None
+    chosen_headers = None
+
+    for name, hdrs in header_variants:
+        try:
+            r = session.get(probe_url, headers=hdrs, timeout=20)
+            ctype = (r.headers.get("content-type") or "").split(";")[0].strip().lower()
+            if r.status_code == 200 and len(r.content) >= 3000 and (
+                ctype.startswith("image/")
+                or not r.content[:20].lstrip().lower().startswith((b"<!doctype", b"<html"))
+            ):
+                chosen_mode = "direct"
+                chosen_headers = hdrs
+                print(f"[hivetoon] direct mode worked: {name}")
+                break
+            srv = r.headers.get("server", "")
+            cf = r.headers.get("cf-mitigated", "")
+            print(f"[hivetoon] probe {name} -> status={r.status_code} server={srv} cf={cf}")
+        except Exception as e:
+            print(f"[hivetoon] probe {name} error: {str(e)[:60]}")
+
+    if not chosen_mode:
+        try:
+            wsrv_probe = f"https://wsrv.nl/?url={quote(probe_url, safe='')}&q=95"
+            r = requests.get(wsrv_probe, headers={"Accept": "image/*,*/*;q=0.8"}, timeout=25)
+            ctype = (r.headers.get("content-type") or "").split(";")[0].strip().lower()
+            if r.status_code == 200 and len(r.content) >= 3000 and ctype.startswith("image/"):
+                chosen_mode = "wsrv"
+                print("[hivetoon] wsrv proxy mode worked.")
+            else:
+                print(f"[hivetoon] wsrv probe failed: status={r.status_code} body={r.text[:100]}")
+        except Exception as e:
+            print(f"[hivetoon] wsrv probe error: {str(e)[:60]}")
+
+    if not chosen_mode:
+        return []
+
+    downloaded = []
+    for idx, url in enumerate(img_urls, start=1):
+        content = None
+        ext = ".jpg"
+        for attempt in range(2):
+            try:
+                if chosen_mode == "direct":
+                    r = session.get(url, headers=chosen_headers, timeout=25)
+                else:
+                    wsrv_url = f"https://wsrv.nl/?url={quote(url, safe='')}&q=95"
+                    r = requests.get(wsrv_url, headers={"Accept": "image/*,*/*;q=0.8"}, timeout=30)
+                if r.status_code == 200 and len(r.content) >= 3000:
+                    ctype = (r.headers.get("content-type") or "").split(";")[0].strip().lower()
+                    if ctype.startswith("image/") or not r.content[:20].lstrip().lower().startswith((b"<!doctype", b"<html")):
+                        content = r.content
+                        ext = MIME_EXT.get(ctype) or Path(urlparse(url).path).suffix.lower() or ".jpg"
+                        if ext not in (".jpg", ".jpeg", ".png", ".webp", ".avif"):
+                            ext = ".jpg"
+                        break
+            except Exception:
+                pass
+            time.sleep(0.5)
+
+        if content:
+            downloaded.append((f"{idx:03d}{ext}", content))
+
+    return downloaded
+
+
 def download_all_images(img_urls, referer, cookies=None):
+    if img_urls and (
+        "hivetoon" in urlparse(referer).netloc.lower()
+        or "hivetoon" in img_urls[0].lower()
+    ):
+        return download_hivetoon_images(img_urls, referer, cookies=cookies)
+
     session = creq.Session(impersonate="chrome124")
     if cookies:
         session.cookies.update(cookies)
