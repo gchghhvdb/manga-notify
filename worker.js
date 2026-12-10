@@ -293,6 +293,57 @@ function buildRemovePage(seriesMap, page) {
   };
 }
 
+function buildPosterPage(seriesMap, page) {
+  const entries = Object.entries(seriesMap || {});
+  if (entries.length === 0) {
+    return { text: 'هنوز مانگایی در لیست نیست.', markup: null };
+  }
+
+  const sorted = entries.sort(function (a, b) {
+    const tA = String((a[1] && a[1].title) || a[0]).toLowerCase();
+    const tB = String((b[1] && b[1].title) || b[0]).toLowerCase();
+    return tA.localeCompare(tB);
+  });
+
+  const totalPages = Math.max(1, Math.ceil(sorted.length / CHAPTERS_PER_PAGE));
+  const curPage = Math.min(Math.max(1, page || 1), totalPages);
+  const start = (curPage - 1) * CHAPTERS_PER_PAGE;
+  const slice = sorted.slice(start, start + CHAPTERS_PER_PAGE);
+
+  const lines = [
+    '🖼 <b>تنظیم پوستر (' + sorted.length + ' مورد)</b>',
+    'صفحه ' + curPage + ' از ' + totalPages + ' • عکس را با این کپشن بفرستید (✅ دارد | ⬜ ندارد):',
+    '',
+  ];
+
+  slice.forEach(function (pair, i) {
+    const key = pair[0];
+    const item = pair[1] || {};
+    const num = start + i + 1;
+    const icon = item.poster_file_id ? '✅ ' : '⬜ ';
+    const title = escapeHtml(item.title || key);
+    lines.push('<b>' + num + '. ' + icon + title + '</b>\n└ <code>/poster ' + escapeHtml(key) + '</code>');
+  });
+
+  const keyboard = [];
+  if (totalPages > 1) {
+    const navRow = [];
+    if (curPage > 1) {
+      navRow.push({ text: '◀️ قبلی', callback_data: 'postp:' + (curPage - 1) });
+    }
+    navRow.push({ text: curPage + ' / ' + totalPages, callback_data: 'noop' });
+    if (curPage < totalPages) {
+      navRow.push({ text: 'بعدی ▶️', callback_data: 'postp:' + (curPage + 1) });
+    }
+    keyboard.push(navRow);
+  }
+
+  return {
+    text: lines.join('\n'),
+    markup: keyboard.length ? { inline_keyboard: keyboard } : null,
+  };
+}
+
 async function loadState(env) {
   const r = await fetch('https://api.github.com/gists/' + env.GIST_ID, {
     headers: {
@@ -626,7 +677,21 @@ async function handleCallback(cb, env) {
     return;
   }
 
-  // انتخاب کار از نتایج جستجو
+  if (data.startsWith('postp:')) {
+    if (!isAdmin) {
+      await answerCallback(env, cb.id, 'Not allowed.', true);
+      return;
+    }
+    const page = parseInt(data.slice(6), 10) || 1;
+    const state = await loadState(env);
+    const view = buildPosterPage(state.series || {}, page);
+    if (messageId) {
+      await editMessageText(env, chatId, messageId, view.text, view.markup, 'HTML');
+    }
+    await answerCallback(env, cb.id);
+    return;
+  }
+
   if (data.startsWith('wk:')) {
     const subKey = data.slice(3);
     const state = await loadState(env);
@@ -652,7 +717,6 @@ async function handleCallback(cb, env) {
     return;
   }
 
-  // چسباندن فایل زیپ فوروارد شده (بدون ذخیره در کش)
   if (data === 'fstitch:cancel') {
     await deleteMessage(env, chatId, messageId);
     await answerCallback(env, cb.id, 'لغو شد');
@@ -710,7 +774,6 @@ async function handleCallback(cb, env) {
     return;
   }
 
-  // دکمه‌های دانلود گروهی
   if (data === 'batch:stmenu') {
     if (messageId) {
       await editMessageReplyMarkup(env, chatId, messageId, BATCH_WIDTH_MARKUP);
@@ -751,7 +814,6 @@ async function handleCallback(cb, env) {
     return;
   }
 
-  // دکمه‌های چسباندن تکی
   if (data === 'stitch:menu') {
     if (messageId) {
       await editMessageReplyMarkup(env, chatId, messageId, STITCH_WIDTH_MARKUP);
@@ -1018,7 +1080,6 @@ async function processUpdate(update, env) {
   const chatId = String(chat.id);
   const isAdmin = chatId === String(env.ADMIN_CHAT_ID);
 
-  // دریافت فایل زیپ (فوروارد یا ارسال مستقیم) برای چسباندن بدون کش
   if (message.document) {
     const doc = message.document;
     const fname = String(doc.file_name || '').toLowerCase();
@@ -1260,12 +1321,8 @@ async function processUpdate(update, env) {
     await sendMessage(env, chatId, view.text, view.markup, 'HTML');
   } else if (command === '/posterhelp') {
     if (!isAdmin) { await sendMessage(env, chatId, 'Not allowed.'); return; }
-    const lines = Object.keys(seriesMap).map(function (k) {
-      const item = seriesMap[k];
-      const icon = item.poster_file_id ? '✅ ' : '⬜ ';
-      return icon + item.title + '\nkey: ' + k;
-    });
-    await sendLong(env, chatId, 'To set a poster, send a photo with this caption:\n\n/poster key\n\n✅ has poster\n⬜ no poster\n\n' + (lines.join('\n\n') || '(empty)'));
+    const view = buildPosterPage(seriesMap, 1);
+    await sendMessage(env, chatId, view.text, view.markup, 'HTML');
   } else if (command === '/poster') {
     if (!isAdmin) { await sendMessage(env, chatId, 'Not allowed.'); return; }
     if (!posterId) {
