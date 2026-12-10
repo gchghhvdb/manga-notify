@@ -171,6 +171,12 @@ DOWNLOAD_SITES = (
     "omega",
     "vortex",
     "templetoons",
+    "naver",
+    "thunderscans",
+    "rawkuma",
+    "asterscans",
+    "kingofshojo",
+    "gomuraw",
 )
 
 
