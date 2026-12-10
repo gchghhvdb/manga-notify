@@ -5,10 +5,12 @@ import sys
 import json
 import math
 import time
+import base64
+import hashlib
 import zipfile
 import tempfile
 from pathlib import Path
-from urllib.parse import urlparse, urljoin
+from urllib.parse import urlparse, urljoin, parse_qs
 
 import requests
 from PIL import Image
@@ -60,11 +62,25 @@ PAGE_HEADERS = {
 BAD_URL_RE = re.compile(
     r"(?:logo|avatar|icon|favicon|discord|patreon|ko-?fi|paypal|"
     r"banner|thumb|thumbnail|spinner|loading|placeholder|badge|"
-    r"emoji|widget|/ads?/|/ads?\.|/_next/static/|\.svg(?:\?|$)|\.gif(?:\?|$))",
+    r"emoji|widget|/ads?/|/ads?\.|/_next/static/|blank\.|pixel\.|"
+    r"\.svg(?:\?|$)|\.gif(?:\?|$))",
     re.I,
 )
 
 IMG_EXT_RE = re.compile(r"\.(?:webp|jpe?g|png|avif)(?:\?|$)", re.I)
+
+READER_SELECTORS = [
+    "#readerarea",
+    ".reading-content",
+    "#toonLayer",
+    ".toon_view_lst",
+    ".wt_viewer",
+    ".chapter-content",
+    "#chapter-content",
+    ".container-chapter-reader",
+    ".vung-doc",
+    ".read-content",
+]
 
 MIME_EXT = {
     "image/webp": ".webp",
@@ -76,7 +92,19 @@ MIME_EXT = {
 
 
 def is_valid_image_url(url):
-    return bool(IMG_EXT_RE.search(url) or "/uploads/series/" in url)
+    return bool(
+        IMG_EXT_RE.search(url)
+        or "/uploads/series/" in url
+        or "image-comic.pstatic.net" in url
+    )
+
+
+def is_browser_required_url(url):
+    try:
+        host = urlparse(url).netloc.lower()
+        return "mangafire" in host
+    except Exception:
+        return False
 
 
 def set_github_output(name, value):
@@ -88,11 +116,28 @@ def set_github_output(name, value):
 
 def normalize_cache_key(url):
     p = urlparse(url.strip())
-    return f"{p.netloc.lower()}{p.path.rstrip('/')}"
+    base = f"{p.netloc.lower()}{p.path.rstrip('/')}"
+    if "naver.com" in p.netloc.lower() and p.query:
+        qs = parse_qs(p.query)
+        tid = (qs.get("titleId") or [""])[0]
+        no = (qs.get("no") or [""])[0]
+        if tid or no:
+            return f"{base}?titleId={tid}&no={no}"
+    return base
 
 
 def build_chapter_url(base_url, ch_num):
     clean_num = str(ch_num).strip()
+    if "rawkuma" in base_url.lower():
+        return None
+    if "naver.com" in base_url.lower() and re.search(r"([?&]no=)(\d+)", base_url, re.I):
+        return re.sub(
+            r"([?&]no=)(\d+)",
+            lambda m: f"{m.group(1)}{clean_num}",
+            base_url,
+            count=1,
+            flags=re.I,
+        )
     if re.search(r"(chapter|ch|ep)([-_/])(\d+(?:[.-]\d+)?)", base_url, re.I):
         return re.sub(
             r"(chapter|ch|ep)([-_/])(\d+(?:[.-]\d+)?)",
@@ -207,12 +252,18 @@ def clean_filename(text):
 
 
 def guess_title_from_url(url):
-    parts = [p for p in urlparse(url).path.split("/") if p]
+    p = urlparse(url)
+    if "naver.com" in p.netloc.lower():
+        qs = parse_qs(p.query)
+        no = (qs.get("no") or [""])[0]
+        return "Webtoon", (f"Chapter {no}" if no else "Chapter")
+
+    parts = [seg for seg in p.path.split("/") if seg]
     series_part = ""
     chap_part = ""
     for i, part in enumerate(parts):
         low = part.lower()
-        if low in ("series", "comics", "comic", "manga") and i + 1 < len(parts):
+        if low in ("series", "comics", "comic", "manga", "title") and i + 1 < len(parts):
             raw = re.sub(r"-[0-9a-f]{6,}$", "", parts[i + 1], flags=re.I)
             series_part = raw.replace("-", " ").title()
         elif low in ("chapter", "ch", "ep") and i + 1 < len(parts):
@@ -256,6 +307,40 @@ def pick_best_cluster(urls):
         return []
     best = max(clusters.values(), key=len)
     return dedupe_keep_order(best)
+
+
+def extract_naver_images(html, base_url):
+    soup = BeautifulSoup(html, "html.parser")
+    containers = soup.select("#toonLayer, .toon_view_lst, .wt_viewer")
+    roots = containers if containers else [soup]
+    urls = []
+    for root in roots:
+        for img in root.find_all("img"):
+            for attr in ("data-src", "data-lazy-src", "data-original", "src"):
+                val = (img.get(attr) or "").strip()
+                if not val or val.startswith("data:"):
+                    continue
+                full = urljoin(base_url, val)
+                low = full.lower()
+                if (
+                    ("image-comic.pstatic.net" in low or "webtoon-phinf.pstatic.net" in low)
+                    and not BAD_URL_RE.search(full)
+                    and not any(x in low for x in ("inst_thumbnail", "title_", "/bg_", "mobile_banner"))
+                ):
+                    urls.append(full)
+                    break
+
+    if len(urls) < 2:
+        for m in re.finditer(
+            r"https?://image-comic\.pstatic\.net/webtoon/\d+/\d+/[^\"'\s<>]+\.(?:jpe?g|png|webp)",
+            html,
+            re.I,
+        ):
+            u = m.group(0)
+            if not BAD_URL_RE.search(u):
+                urls.append(u)
+
+    return dedupe_keep_order(urls)
 
 
 def extract_json_pages(html):
@@ -312,10 +397,41 @@ def extract_json_pages(html):
     return []
 
 
+def pick_img_src(img, base_url):
+    for attr in ("data-src", "data-lazy-src", "data-original", "data-src-url", "src"):
+        raw = (img.get(attr) or "").strip()
+        if not raw or raw.startswith("data:"):
+            continue
+        full = urljoin(base_url, raw)
+        if full.startswith("http") and not BAD_URL_RE.search(full):
+            return full
+    return ""
+
+
 def extract_dom_images(html, base_url):
+    if "naver.com" in urlparse(base_url).netloc.lower():
+        naver_imgs = extract_naver_images(html, base_url)
+        if len(naver_imgs) >= 2:
+            return naver_imgs
+
     soup = BeautifulSoup(html, "html.parser")
     for tag in soup.find_all(["header", "footer", "nav", "aside", "script", "style"]):
         tag.decompose()
+
+    for selector in READER_SELECTORS:
+        box = soup.select_one(selector)
+        if not box:
+            continue
+        box_imgs = []
+        for img in box.find_all("img"):
+            if img.find_parent("a"):
+                continue
+            full = pick_img_src(img, base_url)
+            if full:
+                box_imgs.append(full)
+        box_imgs = dedupe_keep_order(box_imgs)
+        if len(box_imgs) >= 2:
+            return box_imgs
 
     alt_pages = []
     plain_imgs = []
@@ -323,17 +439,8 @@ def extract_dom_images(html, base_url):
     for img in soup.find_all("img"):
         if img.find_parent("a"):
             continue
-        src = (
-            img.get("src")
-            or img.get("data-src")
-            or img.get("data-lazy-src")
-            or img.get("data-original")
-            or ""
-        ).strip()
-        if not src or src.startswith("data:"):
-            continue
-        full = urljoin(base_url, src)
-        if not full.startswith("http") or BAD_URL_RE.search(full):
+        full = pick_img_src(img, base_url)
+        if not full:
             continue
 
         alt = (img.get("alt") or "").lower()
@@ -354,8 +461,11 @@ def extract_dom_images(html, base_url):
 
 
 def fetch_html_fast(url):
+    headers = dict(PAGE_HEADERS)
+    if "naver.com" in urlparse(url).netloc.lower():
+        headers["Referer"] = "https://m.comic.naver.com/"
     try:
-        r = creq.get(url, headers=PAGE_HEADERS, impersonate="chrome124", timeout=30)
+        r = creq.get(url, headers=headers, impersonate="chrome124", timeout=30)
     except Exception as e:
         print(f"[fast] error: {e}")
         return None
@@ -366,6 +476,217 @@ def fetch_html_fast(url):
     title = soup.title.get_text(strip=True) if soup.title else "(no title)"
     print(f"[fast] title={title[:80]}")
     return r.text
+
+
+def safe_goto(page, url, timeout=60000):
+    try:
+        page.goto(url, wait_until="domcontentloaded", timeout=timeout)
+    except Exception as e:
+        if "NS_BINDING_ABORTED" in str(e):
+            print("[browser] NS_BINDING_ABORTED during redirect; waiting...")
+            page.wait_for_timeout(4000)
+        else:
+            raise
+
+
+def capture_locator_image(page, loc, captured, req_headers):
+    try:
+        info = loc.evaluate(
+            """(el) => {
+                const tag = el.tagName.toLowerCase();
+                if (tag === 'canvas') {
+                    if (el.width < 250 || el.height < 250) return { kind: 'skip' };
+                    try {
+                        return { kind: 'dataurl', data: el.toDataURL('image/jpeg', 0.92) };
+                    } catch (e) {
+                        return { kind: 'screenshot' };
+                    }
+                }
+                if (tag === 'img') {
+                    if (!el.complete || el.naturalWidth < 250 || el.naturalHeight < 150) return { kind: 'skip' };
+                    return { kind: 'img', src: el.currentSrc || el.src || '' };
+                }
+                return { kind: 'skip' };
+            }"""
+        )
+    except Exception:
+        return None
+
+    kind = info.get("kind")
+    if kind == "dataurl":
+        data_url = info.get("data", "")
+        if "," in data_url:
+            raw = base64.b64decode(data_url.split(",", 1)[1])
+            if len(raw) >= 3000:
+                return ".jpg", raw
+
+    if kind == "screenshot":
+        try:
+            raw = loc.screenshot(type="jpeg", quality=92)
+            if len(raw) >= 3000:
+                return ".jpg", raw
+        except Exception:
+            return None
+
+    if kind == "img":
+        src = info.get("src", "")
+        if src in captured:
+            ctype, body = captured[src]
+            ext = MIME_EXT.get(ctype) or Path(urlparse(src).path).suffix.lower() or ".jpg"
+            if ext not in (".jpg", ".jpeg", ".png", ".webp", ".avif"):
+                ext = ".jpg"
+            return ext, body
+        if src.startswith("http"):
+            try:
+                resp = page.context.request.get(src, headers=req_headers, timeout=25000)
+                if resp.status == 200:
+                    body = resp.body()
+                    if len(body) >= 3000 and not body[:20].lstrip().lower().startswith((b"<!doctype", b"<html")):
+                        ctype = (resp.headers.get("content-type") or "").split(";")[0].strip().lower()
+                        ext = MIME_EXT.get(ctype) or Path(urlparse(src).path).suffix.lower() or ".jpg"
+                        if ext not in (".jpg", ".jpeg", ".png", ".webp", ".avif"):
+                            ext = ".jpg"
+                        return ext, body
+            except Exception:
+                pass
+        try:
+            raw = loc.screenshot(type="jpeg", quality=92)
+            if len(raw) >= 3000:
+                return ".jpg", raw
+        except Exception:
+            pass
+
+    return None
+
+
+def extract_mangafire_on_page(page, url, captured):
+    safe_goto(page, url, timeout=60000)
+    page.wait_for_timeout(5000)
+    try:
+        page.wait_for_selector("canvas, .pages img, .page img, main img", timeout=20000)
+    except Exception:
+        pass
+    page.wait_for_timeout(2000)
+
+    # تلاش برای فعال کردن حالت Long Strip در MangaFire
+    try:
+        switched = page.evaluate(
+            """() => {
+                const selectors = [
+                    '[data-value="longstrip"]',
+                    '[data-name="longstrip"]',
+                    '[data-type="longstrip"]',
+                ];
+                for (const s of selectors) {
+                    const el = document.querySelector(s);
+                    if (el) { el.click(); return true; }
+                }
+                const btns = Array.from(document.querySelectorAll('button, a, li, div[role="button"]'));
+                for (const b of btns) {
+                    const txt = (b.innerText || '').trim().toLowerCase();
+                    if (txt === 'long strip' || txt === 'vertical') {
+                        b.click();
+                        return true;
+                    }
+                }
+                return false;
+            }"""
+        )
+        if switched:
+            print("[mangafire] switched to longstrip mode.")
+            page.wait_for_timeout(2500)
+    except Exception:
+        pass
+
+    cur_url = page.url or url
+    parsed_ref = urlparse(cur_url)
+    req_headers = {
+        "Referer": cur_url,
+        "Origin": f"{parsed_ref.scheme}://{parsed_ref.netloc}",
+        "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+    }
+
+    images = []
+    seen_hashes = set()
+
+    def collect_visible_pages():
+        page_boxes = page.locator(".pages .page, .reader .page, main .page")
+        count = page_boxes.count()
+        if count >= 2:
+            targets = [(page_boxes.nth(i), True) for i in range(min(count, 160))]
+        else:
+            media = page.locator("canvas, .pages img, main img")
+            mcount = media.count()
+            targets = [(media.nth(i), False) for i in range(min(mcount, 160))]
+
+        for loc, is_box in targets:
+            try:
+                loc.evaluate("el => el.scrollIntoView({ behavior: 'instant', block: 'center' })")
+            except Exception:
+                continue
+
+            res = None
+            for _ in range(10):
+                target_loc = loc
+                if is_box:
+                    c_loc = loc.locator("canvas").first
+                    i_loc = loc.locator("img").first
+                    if c_loc.count() > 0:
+                        target_loc = c_loc
+                    elif i_loc.count() > 0:
+                        target_loc = i_loc
+                    else:
+                        page.wait_for_timeout(400)
+                        continue
+                res = capture_locator_image(page, target_loc, captured, req_headers)
+                if res:
+                    break
+                page.wait_for_timeout(450)
+
+            if res:
+                ext, raw = res
+                digest = hashlib.md5(raw).hexdigest()
+                if digest not in seen_hashes:
+                    seen_hashes.add(digest)
+                    images.append((f"{len(images) + 1:03d}{ext}", raw))
+
+    collect_visible_pages()
+
+    # اگر سایت در حالت تک‌صفحه باقی مانده بود، با کلید جهت‌نما صفحه‌به‌صفحه جلو می‌رویم
+    if len(images) <= 1:
+        print("[mangafire] single-page fallback mode...")
+        same_streak = 0
+        for _ in range(120):
+            page.keyboard.press("ArrowRight")
+            page.wait_for_timeout(1400)
+            found_new = False
+            media = page.locator("canvas, .pages img, main img")
+            for i in range(min(media.count(), 10)):
+                loc = media.nth(i)
+                try:
+                    if not loc.is_visible():
+                        continue
+                except Exception:
+                    continue
+                res = capture_locator_image(page, loc, captured, req_headers)
+                if res:
+                    ext, raw = res
+                    digest = hashlib.md5(raw).hexdigest()
+                    if digest not in seen_hashes:
+                        seen_hashes.add(digest)
+                        images.append((f"{len(images) + 1:03d}{ext}", raw))
+                        found_new = True
+            if found_new:
+                same_streak = 0
+            else:
+                same_streak += 1
+                if same_streak >= 3:
+                    break
+
+    print(f"[mangafire] collected {len(images)} rendered pages.")
+    html = page.content()
+    cookies = {c["name"]: c["value"] for c in page.context.cookies()}
+    return html, [], cookies, images
 
 
 def fetch_browser_on_page(page, url):
@@ -384,7 +705,10 @@ def fetch_browser_on_page(page, url):
 
     page.on("response", handle_response)
     try:
-        page.goto(url, wait_until="domcontentloaded", timeout=60000)
+        if is_browser_required_url(url):
+            return extract_mangafire_on_page(page, url, captured)
+
+        safe_goto(page, url, timeout=60000)
         page.wait_for_timeout(6000)
 
         for _ in range(30):
@@ -433,9 +757,11 @@ def fetch_browser_on_page(page, url):
             parsed_ref = urlparse(url)
             req_headers = {
                 "Referer": url,
-                "Origin": f"{parsed_ref.scheme}://{parsed_ref.netloc}",
                 "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
             }
+            if "naver.com" not in parsed_ref.netloc.lower():
+                req_headers["Origin"] = f"{parsed_ref.scheme}://{parsed_ref.netloc}"
+
             for idx, img_url in enumerate(target_urls, start=1):
                 if img_url in captured:
                     ctype, body = captured[img_url]
@@ -488,10 +814,11 @@ def download_all_images(img_urls, referer, cookies=None):
     parsed_ref = urlparse(referer)
     headers = {
         "Referer": referer,
-        "Origin": f"{parsed_ref.scheme}://{parsed_ref.netloc}",
         "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
         "Accept-Language": "en-US,en;q=0.9",
     }
+    if "naver.com" not in parsed_ref.netloc.lower():
+        headers["Origin"] = f"{parsed_ref.scheme}://{parsed_ref.netloc}"
 
     downloaded = []
     for idx, url in enumerate(img_urls, start=1):
@@ -640,6 +967,8 @@ def build_zip_parts(images, base_name, tmp_dir):
 
 def deliver_and_cache(downloads, ch_url, item_cache_key, title, chap, images, is_stitch, target_width):
     base_name = clean_filename(f"{title}_{chap}")
+    skip_cache = (item_cache_key == "__nocache__")
+
     if is_stitch:
         stitched_imgs, final_w, _ = stitch_images_balanced(images, target_width=target_width)
         w_tag = f"{final_w}px" if target_width > 0 else "orig"
@@ -657,14 +986,15 @@ def deliver_and_cache(downloads, ch_url, item_cache_key, title, chap, images, is
                 fid = send_document(CHAT_ID, zpath, caption)
                 file_ids.append(fid)
 
-        downloads[item_cache_key] = {
-            "status": "done",
-            "file_ids": file_ids,
-            "pages": len(stitched_imgs),
-            "title": f"{title} - {chap} (چسبیده {final_w}px)",
-            "updated_at": int(time.time()),
-        }
-        save_downloads(downloads)
+        if not skip_cache:
+            downloads[item_cache_key] = {
+                "status": "done",
+                "file_ids": file_ids,
+                "pages": len(stitched_imgs),
+                "title": f"{title} - {chap} (چسبیده {final_w}px)",
+                "updated_at": int(time.time()),
+            }
+            save_downloads(downloads)
         return
 
     file_ids = []
@@ -677,15 +1007,16 @@ def deliver_and_cache(downloads, ch_url, item_cache_key, title, chap, images, is
             fid = send_document(CHAT_ID, zpath, caption, reply_markup=STITCH_MARKUP)
             file_ids.append(fid)
 
-    downloads[item_cache_key] = {
-        "status": "done",
-        "url": ch_url,
-        "file_ids": file_ids,
-        "pages": len(images),
-        "title": f"{title} - {chap}",
-        "updated_at": int(time.time()),
-    }
-    save_downloads(downloads)
+    if not skip_cache:
+        downloads[item_cache_key] = {
+            "status": "done",
+            "url": ch_url,
+            "file_ids": file_ids,
+            "pages": len(images),
+            "title": f"{title} - {chap}",
+            "updated_at": int(time.time()),
+        }
+        save_downloads(downloads)
 
 
 def send_cached_entry(entry, is_stitch):
@@ -742,7 +1073,7 @@ def run_batch(use_browser, is_stitch, target_width):
                 if isinstance(raw_cached, dict) and raw_cached.get("status") == "done" and raw_cached.get("file_ids"):
                     images = fetch_images_from_telegram(raw_cached["file_ids"])
 
-            if not images:
+            if not images and not is_browser_required_url(ch_url):
                 html = fetch_html_fast(ch_url)
                 if html:
                     img_urls = extract_json_pages(html) or extract_dom_images(html, ch_url)
@@ -767,7 +1098,6 @@ def run_batch(use_browser, is_stitch, target_width):
         delete_messages(CHAT_ID, CLEANUP_MSG_IDS)
         return
 
-    # مرورگر (فقط یک‌بار باز می‌شود برای تمام چپترهای باقی‌مانده)
     todo = []
     for ch_num in ch_list:
         ch_url = build_chapter_url(CHAPTER_URL, str(ch_num))
@@ -827,17 +1157,19 @@ def main():
         sys.exit(1)
 
     cache_key = CACHE_KEY or normalize_cache_key(CHAPTER_URL)
-    downloads = load_downloads()
+    skip_cache = (cache_key == "__nocache__")
+    downloads = {} if skip_cache else load_downloads()
 
-    cached = downloads.get(cache_key)
-    if isinstance(cached, dict) and cached.get("status") == "done" and cached.get("file_ids"):
-        send_cached_entry(cached, is_stitch)
-        delete_messages(CHAT_ID, CLEANUP_MSG_IDS)
-        return
+    if not skip_cache:
+        cached = downloads.get(cache_key)
+        if isinstance(cached, dict) and cached.get("status") == "done" and cached.get("file_ids"):
+            send_cached_entry(cached, is_stitch)
+            delete_messages(CHAT_ID, CLEANUP_MSG_IDS)
+            return
 
     images = None
 
-    if is_stitch and SOURCE_CACHE_KEY:
+    if is_stitch and SOURCE_CACHE_KEY and not skip_cache:
         src_entry = downloads.get(SOURCE_CACHE_KEY)
         if isinstance(src_entry, dict) and src_entry.get("file_ids"):
             print(f"[stitch] trying Telegram ZIP from {SOURCE_CACHE_KEY}...")
@@ -853,11 +1185,16 @@ def main():
 
     if not images:
         if not CHAPTER_URL.startswith("http"):
-            if cache_key in downloads and downloads[cache_key].get("status") == "pending":
+            if not skip_cache and cache_key in downloads and downloads[cache_key].get("status") == "pending":
                 del downloads[cache_key]
                 save_downloads(downloads)
             send_message(CHAT_ID, "❌ فایل اصلی بالای ۲۰ مگابایت است و لینک چپتر در کش ثبت نشده. لطفاً یک‌بار دیگر «دانلود چپتر» را بزن.")
             sys.exit(1)
+
+        if not use_browser and is_browser_required_url(CHAPTER_URL):
+            print("Site requires browser rendering; triggering browser fallback.")
+            set_github_output("need_browser", "true")
+            return
 
         cookies = None
         img_urls = []
@@ -875,7 +1212,7 @@ def main():
                 print("Fast method did not find enough images; triggering browser fallback.")
                 set_github_output("need_browser", "true")
                 return
-            if cache_key in downloads and downloads[cache_key].get("status") == "pending":
+            if not skip_cache and cache_key in downloads and downloads[cache_key].get("status") == "pending":
                 del downloads[cache_key]
                 save_downloads(downloads)
             send_message(CHAT_ID, "❌ نتوانستم صفحات این چپتر را استخراج کنم.")
@@ -888,7 +1225,7 @@ def main():
             images = download_all_images(img_urls, CHAPTER_URL, cookies=cookies)
 
         if len(images) < 2:
-            if cache_key in downloads and downloads[cache_key].get("status") == "pending":
+            if not skip_cache and cache_key in downloads and downloads[cache_key].get("status") == "pending":
                 del downloads[cache_key]
                 save_downloads(downloads)
             send_message(CHAT_ID, "❌ دانلود تصاویر چپتر ناموفق بود.")
