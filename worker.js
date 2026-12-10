@@ -41,7 +41,7 @@ function mainMenuKeyboard(isAdmin) {
   if (isAdmin) {
     rows.push([{ text: '🛠 پنل مدیریت', style: 'primary' }]);
   }
-  return { keyboard: rows, resize_keyboard: true, is_persistent: true };
+  return { keyboard: rows, resize_keyboard: true, is_persistent: false };
 }
 
 
@@ -57,7 +57,7 @@ function adminMenuKeyboard() {
     ],
     [{ text: '🏠 منوی اصلی' }],
   ];
-  return { keyboard: rows, resize_keyboard: true, is_persistent: true };
+  return { keyboard: rows, resize_keyboard: true, is_persistent: false };
 }
 
 function slugify(text) {
