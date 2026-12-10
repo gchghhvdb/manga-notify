@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       chapter_url:
-        description: "Asura chapter URL"
+        description: "Chapter URL"
         required: true
         type: string
       chat_id:
@@ -27,6 +27,16 @@ on:
         required: false
         default: ""
         type: string
+      stitch_width:
+        description: "Stitch target width (empty=raw, 0=original, 800/1000/1200)"
+        required: false
+        default: ""
+        type: string
+      source_cache_key:
+        description: "Source raw cache key for stitching from Telegram"
+        required: false
+        default: ""
+        type: string
 
 jobs:
   download:
@@ -43,7 +53,7 @@ jobs:
           python-version: "3.12"
 
       - name: Install fast libraries
-        run: pip install requests curl_cffi beautifulsoup4
+        run: pip install requests curl_cffi beautifulsoup4 Pillow
 
       - name: Download chapter (fast)
         id: fast
@@ -58,6 +68,8 @@ jobs:
           SERIES_TITLE: ${{ inputs.series_title }}
           CHAPTER_LABEL: ${{ inputs.chapter_label }}
           CACHE_KEY: ${{ inputs.cache_key }}
+          STITCH_WIDTH: ${{ inputs.stitch_width }}
+          SOURCE_CACHE_KEY: ${{ inputs.source_cache_key }}
 
       - name: Install stealth browser (fallback only)
         if: steps.fast.outputs.need_browser == 'true'
@@ -78,3 +90,5 @@ jobs:
           SERIES_TITLE: ${{ inputs.series_title }}
           CHAPTER_LABEL: ${{ inputs.chapter_label }}
           CACHE_KEY: ${{ inputs.cache_key }}
+          STITCH_WIDTH: ${{ inputs.stitch_width }}
+          SOURCE_CACHE_KEY: ${{ inputs.source_cache_key }}
