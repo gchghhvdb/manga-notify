@@ -42,11 +42,16 @@ on:
         required: false
         default: ""
         type: string
+      chapter_range:
+        description: "Optional batch range like 1-10"
+        required: false
+        default: ""
+        type: string
 
 jobs:
   download:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
 
     steps:
       - name: Checkout
@@ -76,6 +81,7 @@ jobs:
           STITCH_WIDTH: ${{ inputs.stitch_width }}
           SOURCE_CACHE_KEY: ${{ inputs.source_cache_key }}
           CLEANUP_MSG_IDS: ${{ inputs.cleanup_msg_ids }}
+          CHAPTER_RANGE: ${{ inputs.chapter_range }}
 
       - name: Install stealth browser (fallback only)
         if: steps.fast.outputs.need_browser == 'true'
@@ -99,3 +105,4 @@ jobs:
           STITCH_WIDTH: ${{ inputs.stitch_width }}
           SOURCE_CACHE_KEY: ${{ inputs.source_cache_key }}
           CLEANUP_MSG_IDS: ${{ inputs.cleanup_msg_ids }}
+          CHAPTER_RANGE: ${{ inputs.chapter_range }}
