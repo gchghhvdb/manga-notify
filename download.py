@@ -27,6 +27,7 @@ CHAPTER_LABEL = os.environ.get("CHAPTER_LABEL", "").strip()
 CACHE_KEY = os.environ.get("CACHE_KEY", "").strip()
 STITCH_WIDTH = os.environ.get("STITCH_WIDTH", "").strip()
 SOURCE_CACHE_KEY = os.environ.get("SOURCE_CACHE_KEY", "").strip()
+CLEANUP_MSG_IDS = os.environ.get("CLEANUP_MSG_IDS", "").strip()
 
 ADMIN_ONLY = False
 
@@ -136,6 +137,23 @@ def send_message(chat_id, text):
         json={"chat_id": str(chat_id), "text": text},
         timeout=30,
     )
+
+
+def delete_messages(chat_id, msg_ids_str):
+    if not msg_ids_str:
+        return
+    for raw in msg_ids_str.split(","):
+        mid = raw.strip()
+        if not mid.isdigit():
+            continue
+        try:
+            requests.post(
+                f"{TG_BASE}/deleteMessage",
+                json={"chat_id": str(chat_id), "message_id": int(mid)},
+                timeout=15,
+            )
+        except Exception:
+            pass
 
 
 def send_document(chat_id, file_path, caption, reply_markup=None):
@@ -603,6 +621,7 @@ def main():
             if not is_stitch:
                 payload["reply_markup"] = STITCH_MARKUP
             requests.post(f"{TG_BASE}/sendDocument", json=payload, timeout=30)
+        delete_messages(CHAT_ID, CLEANUP_MSG_IDS)
         return
 
     images = None
@@ -687,6 +706,8 @@ def main():
                 fid = send_document(CHAT_ID, zpath, caption)
                 file_ids.append(fid)
 
+        delete_messages(CHAT_ID, CLEANUP_MSG_IDS)
+
         downloads[cache_key] = {
             "status": "done",
             "file_ids": file_ids,
@@ -707,6 +728,8 @@ def main():
             caption = f"📥 {title}\n{chap}{part_note}\n🖼 {len(images)} صفحه"
             fid = send_document(CHAT_ID, zpath, caption, reply_markup=STITCH_MARKUP)
             file_ids.append(fid)
+
+    delete_messages(CHAT_ID, CLEANUP_MSG_IDS)
 
     downloads[cache_key] = {
         "status": "done",
