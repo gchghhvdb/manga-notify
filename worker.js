@@ -1,8 +1,13 @@
 const ADMIN_ONLY_DOWNLOAD = false;
 const DOWNLOADS_FILE = 'downloads.json';
 const USER_COOLDOWN_SEC = 120;
+const BATCH_COOLDOWN_SEC = 300;
 const MAX_CONCURRENT_DOWNLOADS = 2;
+const MAX_BATCH_USER = 5;
+const MAX_BATCH_ADMIN = 10;
 const CHAPTERS_PER_PAGE = 8;
+
+const DOWNLOAD_SITES = ['asura', 'omega', 'vortex', 'templetoons'];
 
 const STITCH_BUTTON_MARKUP = {
   inline_keyboard: [
@@ -22,8 +27,21 @@ const STITCH_WIDTH_MARKUP = {
   ],
 };
 
+const BATCH_WIDTH_MARKUP = {
+  inline_keyboard: [
+    [{ text: '✨ عرض اصلی (پیشنهادی)', callback_data: 'batch:w:0' }],
+    [
+      { text: '800px', callback_data: 'batch:w:800' },
+      { text: '1000px', callback_data: 'batch:w:1000' },
+      { text: '1200px', callback_data: 'batch:w:1200' },
+    ],
+    [{ text: '🔙 بازگشت', callback_data: 'batch:back' }],
+  ],
+};
+
 const BUTTON_MAP = {
   '📌 آخرین چپترها': '/chapters',
+  '🔍 جستجو در کارها': '/searchwork',
   '❓ راهنما': '/help',
   '⌨️ پنهان کردن منو': '/hide',
   '🛠 پنل مدیریت': '/admin',
@@ -36,7 +54,10 @@ const BUTTON_MAP = {
 
 function mainMenuKeyboard(isAdmin) {
   const rows = [
-    [{ text: '📌 آخرین چپترها', style: 'primary' }],
+    [
+      { text: '📌 آخرین چپترها', style: 'primary' },
+      { text: '🔍 جستجو در کارها', style: 'primary' },
+    ],
     [{ text: '❓ راهنما' }],
   ];
   if (isAdmin) {
@@ -58,6 +79,37 @@ function adminMenuKeyboard() {
     [{ text: '🏠 منوی اصلی' }],
   ];
   return { keyboard: rows, resize_keyboard: true, is_persistent: false };
+}
+
+function batchChoiceMarkup(start, end) {
+  const label = start + ' تا ' + end;
+  return {
+    inline_keyboard: [
+      [{ text: '📥 دانلود خام (' + label + ')', callback_data: 'batch:raw' }],
+      [{ text: '✂️ دانلود + چسباندن متوازن (' + label + ')', callback_data: 'batch:stmenu' }],
+      [{ text: '❌ لغو', callback_data: 'batch:cancel' }],
+    ],
+  };
+}
+
+function isDownloadableUrl(url) {
+  try {
+    const host = new URL(url).hostname.toLowerCase();
+    return DOWNLOAD_SITES.some(function (s) { return host.includes(s); });
+  } catch (e) {
+    return false;
+  }
+}
+
+function chapterButtons(url) {
+  const rows = [[{ text: '📖 مطالعه', url: url }]];
+  if (isDownloadableUrl(url)) {
+    rows.push([
+      { text: '📥 دانلود چپتر', callback_data: 'dl:asura' },
+      { text: '🔍 سرچ چپتر', callback_data: 'search:ch' },
+    ]);
+  }
+  return { inline_keyboard: rows };
 }
 
 function slugify(text) {
@@ -256,6 +308,23 @@ async function sendMessage(env, chatId, text, markup, parseMode) {
   }
 }
 
+async function sendPhoto(env, chatId, photoId, caption, markup) {
+  const payload = { chat_id: String(chatId), photo: photoId };
+  if (caption) payload.caption = caption;
+  if (markup) payload.reply_markup = markup;
+  const r = await fetch('https://api.telegram.org/bot' + env.TELEGRAM_TOKEN + '/sendPhoto', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  try {
+    const d = await r.json();
+    return d && d.ok ? d.result : null;
+  } catch (e) {
+    return null;
+  }
+}
+
 async function editMessageText(env, chatId, messageId, text, markup, parseMode) {
   const payload = { chat_id: String(chatId), message_id: messageId, text: text, disable_web_page_preview: true };
   if (markup) payload.reply_markup = markup;
@@ -333,7 +402,7 @@ function extractButtonUrl(message) {
 function extractChapterMeta(message) {
   const raw = (message && (message.caption || message.text)) || '';
   const lines = raw.split('\n').map(function (s) { return s.trim(); }).filter(Boolean);
-  if (lines.length >= 3 && lines[0].toLowerCase() === 'new chapter') {
+  if (lines.length >= 3 && (lines[0].toLowerCase() === 'new chapter' || lines[0].startsWith('📚'))) {
     if (lines[1] !== 'Test Preview') {
       return { seriesTitle: lines[1], chapterLabel: lines[2] };
     }
@@ -363,10 +432,93 @@ async function triggerDownloadWorkflow(env, payload) {
           stitch_width: payload.stitchWidth !== undefined ? String(payload.stitchWidth) : '',
           source_cache_key: payload.sourceCacheKey || '',
           cleanup_msg_ids: payload.cleanupMsgIds || '',
+          chapter_range: payload.chapterRange || '',
         },
       }),
     }
   );
+}
+
+async function startBatchDownload(cb, env, chatId, fromId, messageId, isAdmin, stitchWidth) {
+  if (ADMIN_ONLY_DOWNLOAD && !isAdmin) {
+    await answerCallback(env, cb.id, 'این قابلیت فعلاً فقط برای مدیر فعال است.', true);
+    return;
+  }
+
+  const downloads = await loadDownloads(env);
+  const batch = downloads._batch && downloads._batch[chatId];
+  const now = Math.floor(Date.now() / 1000);
+
+  if (!batch || (now - (batch.updated_at || 0)) > 600) {
+    await answerCallback(env, cb.id, 'زمان این درخواست تمام شده. دوباره سرچ چپتر رو بزن.', true);
+    return;
+  }
+
+  const cooldowns = (downloads._batch_cooldowns && typeof downloads._batch_cooldowns === 'object') ? downloads._batch_cooldowns : {};
+  if (!isAdmin) {
+    const lastReq = cooldowns[fromId] || 0;
+    const waitLeft = BATCH_COOLDOWN_SEC - (now - lastReq);
+    if (waitLeft > 0) {
+      await answerCallback(env, cb.id, '⏳ برای دانلود گروهی بعدی باید ' + waitLeft + ' ثانیه صبر کنی.', true);
+      return;
+    }
+  }
+
+  let activeCount = 0;
+  for (const [k, v] of Object.entries(downloads)) {
+    if (!k.startsWith('_') && v && v.status === 'pending' && (now - (v.updated_at || 0)) < 600) {
+      activeCount++;
+    }
+  }
+  if (!isAdmin && activeCount >= MAX_CONCURRENT_DOWNLOADS) {
+    await answerCallback(env, cb.id, '⏳ ربات الان شلوغه. ۱ دقیقه دیگه دوباره امتحان کن.', true);
+    return;
+  }
+
+  const rangeStr = batch.start + '-' + batch.end;
+  const isStitch = stitchWidth !== '';
+  const batchKey = normalizeCacheKey(batch.url) + '::batch:' + rangeStr + (isStitch ? ':' + stitchWidth : '');
+
+  if (downloads[batchKey] && downloads[batchKey].status === 'pending' && (now - (downloads[batchKey].updated_at || 0)) < 600) {
+    await answerCallback(env, cb.id, '⏳ این بازه هم‌اکنون در حال دانلود است.', true);
+    return;
+  }
+
+  const modeLabel = isStitch
+    ? ('چسبیده ' + (stitchWidth === '0' ? 'عرض اصلی' : stitchWidth + 'px'))
+    : 'خام';
+
+  await answerCallback(env, cb.id, '⏳ دانلود گروهی ثبت شد');
+  await deleteMessage(env, chatId, messageId);
+  const statusMsg = await sendMessage(
+    env,
+    chatId,
+    '⏳ در حال آماده‌سازی چپترهای ' + batch.start + ' تا ' + batch.end + ' (' + modeLabel + ')...\nهر چپتر به محض آماده شدن ارسال می‌شود.'
+  );
+
+  delete downloads._batch[chatId];
+  cooldowns[fromId] = now;
+  downloads._batch_cooldowns = cooldowns;
+  downloads[batchKey] = { status: 'pending', updated_at: now };
+  await saveDownloads(env, downloads);
+
+  const res = await triggerDownloadWorkflow(env, {
+    url: batch.url,
+    chatId: chatId,
+    seriesTitle: batch.title,
+    chapterLabel: '',
+    cacheKey: batchKey,
+    stitchWidth: stitchWidth,
+    chapterRange: rangeStr,
+    cleanupMsgIds: statusMsg && statusMsg.message_id ? String(statusMsg.message_id) : '',
+  });
+
+  if (!res.ok) {
+    delete downloads[batchKey];
+    await saveDownloads(env, downloads);
+    await deleteMessage(env, chatId, statusMsg && statusMsg.message_id);
+    await sendMessage(env, chatId, '❌ خطا در شروع دانلود گروهی (کد ' + res.status + ')');
+  }
 }
 
 async function handleCallback(cb, env) {
@@ -392,6 +544,74 @@ async function handleCallback(cb, env) {
     return;
   }
 
+  // انتخاب کار از نتایج جستجو
+  if (data.startsWith('wk:')) {
+    const subKey = data.slice(3);
+    const state = await loadState(env);
+    const seriesMap = state.series || {};
+    let item = seriesMap[subKey];
+    if (!item) {
+      const foundKey = Object.keys(seriesMap).find(function (k) { return k.startsWith(subKey); });
+      if (foundKey) item = seriesMap[foundKey];
+    }
+    if (!item) {
+      await answerCallback(env, cb.id, 'این کار پیدا نشد.', true);
+      return;
+    }
+    await answerCallback(env, cb.id);
+    const targetUrl = item.last_url || item.url;
+    const cardText = '📚 مشخصات کار\n\n' + (item.title || 'Manga') + '\n' + (item.last_chapter || 'Chapter');
+    const markup = targetUrl && targetUrl.startsWith('http') ? chapterButtons(targetUrl) : null;
+    if (item.poster_file_id) {
+      const sent = await sendPhoto(env, chatId, item.poster_file_id, cardText, markup);
+      if (sent) return;
+    }
+    await sendMessage(env, chatId, cardText, markup);
+    return;
+  }
+
+  // دکمه‌های دانلود گروهی
+  if (data === 'batch:stmenu') {
+    if (messageId) {
+      await editMessageReplyMarkup(env, chatId, messageId, BATCH_WIDTH_MARKUP);
+    }
+    await answerCallback(env, cb.id, 'عرض خروجی رو انتخاب کن');
+    return;
+  }
+
+  if (data === 'batch:back') {
+    const downloads = await loadDownloads(env);
+    const batch = downloads._batch && downloads._batch[chatId];
+    if (messageId && batch) {
+      await editMessageReplyMarkup(env, chatId, messageId, batchChoiceMarkup(batch.start, batch.end));
+    }
+    await answerCallback(env, cb.id);
+    return;
+  }
+
+  if (data === 'batch:cancel') {
+    const downloads = await loadDownloads(env);
+    if (downloads._batch && downloads._batch[chatId]) {
+      delete downloads._batch[chatId];
+      await saveDownloads(env, downloads);
+    }
+    await deleteMessage(env, chatId, messageId);
+    await answerCallback(env, cb.id, 'لغو شد');
+    return;
+  }
+
+  if (data === 'batch:raw') {
+    await startBatchDownload(cb, env, chatId, fromId, messageId, isAdmin, '');
+    return;
+  }
+
+  if (data.startsWith('batch:w:')) {
+    const width = data.split(':')[2] || '0';
+    await startBatchDownload(cb, env, chatId, fromId, messageId, isAdmin, width);
+    return;
+  }
+
+  // دکمه‌های چسباندن تکی
   if (data === 'stitch:menu') {
     if (messageId) {
       await editMessageReplyMarkup(env, chatId, messageId, STITCH_WIDTH_MARKUP);
@@ -538,12 +758,19 @@ async function handleCallback(cb, env) {
       updated_at: Math.floor(Date.now() / 1000),
     };
     downloads._search = searchMap;
+    if (downloads._worksearch && downloads._worksearch[chatId]) {
+      delete downloads._worksearch[chatId];
+    }
     await saveDownloads(env, downloads);
-    await answerCallback(env, cb.id, 'شماره چپتر رو بفرست');
+    await answerCallback(env, cb.id, 'شماره یا بازه چپتر رو بفرست');
+    const maxBatch = isAdmin ? MAX_BATCH_ADMIN : MAX_BATCH_USER;
     await sendMessage(
       env,
       chatId,
-      '🔍 شماره چپتر مورد نظرت برای «' + title + '» رو بفرست (مثلاً 25 یا 12.5):\n\nبرای لغو، /cancel بفرست.'
+      '🔍 شماره چپتر مورد نظرت برای «' + title + '» رو بفرست:\n' +
+      '• تکی: مثلاً 25 یا 12.5\n' +
+      '• گروهی (حداکثر ' + maxBatch + ' چپتر): مثلاً 1-5 یا 10 تا 14\n\n' +
+      'برای لغو، /cancel بفرست.'
     );
     return;
   }
@@ -666,24 +893,82 @@ async function processUpdate(update, env) {
 
   if (command === '/cancel') {
     const downloads = await loadDownloads(env);
-    if (downloads._search && downloads._search[chatId]) {
-      delete downloads._search[chatId];
-      await saveDownloads(env, downloads);
-    }
-    await sendMessage(env, chatId, '✅ سرچ چپتر لغو شد.');
+    let dirty = false;
+    if (downloads._search && downloads._search[chatId]) { delete downloads._search[chatId]; dirty = true; }
+    if (downloads._worksearch && downloads._worksearch[chatId]) { delete downloads._worksearch[chatId]; dirty = true; }
+    if (downloads._batch && downloads._batch[chatId]) { delete downloads._batch[chatId]; dirty = true; }
+    if (dirty) await saveDownloads(env, downloads);
+    await sendMessage(env, chatId, '✅ عملیات لغو شد.');
     return;
   }
 
+  if (command === '/searchwork') {
+    const downloads = await loadDownloads(env);
+    const ws = (downloads._worksearch && typeof downloads._worksearch === 'object') ? downloads._worksearch : {};
+    ws[chatId] = { updated_at: Math.floor(Date.now() / 1000) };
+    downloads._worksearch = ws;
+    if (downloads._search && downloads._search[chatId]) delete downloads._search[chatId];
+    await saveDownloads(env, downloads);
+    await sendMessage(env, chatId, '🔍 اسم (یا بخشی از اسم) کار مورد نظرت رو بفرست:\n\nبرای لغو، /cancel بفرست.');
+    return;
+  }
+
+  // پردازش ورودی‌های متنی (سرچ چپتر تکی/گروهی یا جستجو در کارها)
   if (!text.startsWith('/')) {
-    const norm = normalizeDigits(text).trim();
-    const numMatch = norm.match(/^(?:(?:chapter|ch|چپتر)\s*)?(\d+(?:[.-]\d+)?)$/i);
-    if (numMatch) {
-      const downloads = await loadDownloads(env);
-      const pending = downloads._search && downloads._search[chatId];
-      const now = Math.floor(Date.now() / 1000);
-      if (pending && (now - (pending.updated_at || 0)) < 600) {
+    const downloads = await loadDownloads(env);
+    const now = Math.floor(Date.now() / 1000);
+
+    // ۱. اگر منتظر شماره یا بازه چپتر هستیم
+    const pendingCh = downloads._search && downloads._search[chatId];
+    if (pendingCh && (now - (pendingCh.updated_at || 0)) < 600) {
+      const norm = normalizeDigits(text).trim();
+
+      // بازه گروهی مثل 1-10 یا 1 تا 10
+      const rangeMatch = norm.match(/^(\d+)\s*(?:-|–|—|تا|to)\s*(\d+)$/i);
+      if (rangeMatch) {
+        let start = parseInt(rangeMatch[1], 10);
+        let end = parseInt(rangeMatch[2], 10);
+        if (start > end) { const tmp = start; start = end; end = tmp; }
+        const count = end - start + 1;
+        const maxBatch = isAdmin ? MAX_BATCH_ADMIN : MAX_BATCH_USER;
+
+        if (count > maxBatch) {
+          await sendMessage(env, chatId, '❌ حداکثر تعداد دانلود همزمان ' + maxBatch + ' چپتر است. لطفاً بازه کوچک‌تری بفرست.');
+          return;
+        }
+        if (!buildChapterUrl(pendingCh.url, start)) {
+          delete downloads._search[chatId];
+          await saveDownloads(env, downloads);
+          await sendMessage(env, chatId, '❌ ساختار لینک این سایت برای دانلود خودکار چپترها پشتیبانی نمی‌شود.');
+          return;
+        }
+
+        delete downloads._search[chatId];
+        const batchMap = (downloads._batch && typeof downloads._batch === 'object') ? downloads._batch : {};
+        batchMap[chatId] = {
+          url: pendingCh.url,
+          title: pendingCh.title,
+          start: start,
+          end: end,
+          updated_at: now,
+        };
+        downloads._batch = batchMap;
+        await saveDownloads(env, downloads);
+
+        await sendMessage(
+          env,
+          chatId,
+          '📚 ' + pendingCh.title + '\nچپترهای ' + start + ' تا ' + end + ' (' + count + ' چپتر)\n\nحالت دانلود رو انتخاب کن:',
+          batchChoiceMarkup(start, end)
+        );
+        return;
+      }
+
+      // چپتر تکی
+      const numMatch = norm.match(/^(?:(?:chapter|ch|چپتر)\s*)?(\d+(?:[.-]\d+)?)$/i);
+      if (numMatch) {
         const chNum = numMatch[1];
-        const newUrl = buildChapterUrl(pending.url, chNum);
+        const newUrl = buildChapterUrl(pendingCh.url, chNum);
         delete downloads._search[chatId];
         await saveDownloads(env, downloads);
 
@@ -691,17 +976,47 @@ async function processUpdate(update, env) {
           await sendMessage(env, chatId, '❌ ساختار لینک این سایت برای سرچ خودکار چپتر پشتیبانی نمی‌شود.');
           return;
         }
-        await sendMessage(env, chatId, 'New chapter\n\n' + pending.title + '\nChapter ' + chNum, {
-          inline_keyboard: [
-            [{ text: '📖 مطالعه', url: newUrl }],
-            [
-              { text: '📥 دانلود چپتر', callback_data: 'dl:asura' },
-              { text: '🔍 سرچ چپتر', callback_data: 'search:ch' },
-            ],
-          ],
-        });
+        await sendMessage(env, chatId, '📚 مشخصات کار\n\n' + pendingCh.title + '\nChapter ' + chNum, chapterButtons(newUrl));
         return;
       }
+    }
+
+    // ۲. اگر منتظر اسم کار برای جستجو هستیم
+    const pendingWork = downloads._worksearch && downloads._worksearch[chatId];
+    if (pendingWork && (now - (pendingWork.updated_at || 0)) < 600) {
+      const q = text.toLowerCase();
+      const state = await loadState(env);
+      const seriesMap = state.series || {};
+      const matches = [];
+      for (const [k, item] of Object.entries(seriesMap)) {
+        const titleStr = String(item.title || '').toLowerCase();
+        if (titleStr.includes(q) || k.toLowerCase().includes(q)) {
+          matches.push({ key: k, item: item });
+        }
+      }
+
+      if (matches.length === 0) {
+        await sendMessage(env, chatId, '❌ کاری با عبارت «' + text + '» پیدا نشد.\nیه کلمه دیگه بفرست یا /cancel بزن.');
+        return;
+      }
+
+      delete downloads._worksearch[chatId];
+      await saveDownloads(env, downloads);
+
+      const shown = matches.slice(0, 15);
+      const kb = shown.map(function (m) {
+        const t = String(m.item.title || m.key);
+        const c = String(m.item.last_chapter || '-');
+        const shortT = t.length > 26 ? t.slice(0, 25) + '…' : t;
+        const shortC = c.length > 16 ? c.slice(0, 15) + '…' : c;
+        return [{ text: shortT + '  •  ' + shortC, callback_data: 'wk:' + m.key.slice(0, 58) }];
+      });
+
+      const note = matches.length > 15 ? '\n(۱۵ نتیجه اول نمایش داده شد؛ برای دقیق‌تر شدن، کلمه کامل‌تری بفرست)' : '';
+      await sendMessage(env, chatId, '🔍 نتایج جستجو برای «' + text + '» (' + matches.length + ' مورد):' + note, {
+        inline_keyboard: kb,
+      });
+      return;
     }
   }
 
@@ -760,7 +1075,7 @@ async function processUpdate(update, env) {
     const view = buildChaptersPage(seriesMap, 1);
     await sendMessage(env, chatId, view.text, view.markup, 'HTML');
   } else if (command === '/help') {
-    let helpText = 'Commands:\n\n/menu\n/start\n/stop\n/chapters';
+    let helpText = 'Commands:\n\n/menu\n/start\n/stop\n/chapters\n/searchwork';
     if (isAdmin) helpText += '\n\nAdmin only:\n/admin\n/add Title | URL\n/remove key\n/poster key (send as photo caption)\n/testdl URL';
     await sendMessage(env, chatId, helpText);
   } else if (command === '/addhelp') {
