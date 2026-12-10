@@ -186,11 +186,21 @@ def chapter_buttons(url):
     ]
     host = urlparse(url).netloc.lower()
     if any(site in host for site in DOWNLOAD_SITES):
+        if "rawkuma" in host:
+            rows.append([
+                {"text": "📥 دانلود چپتر", "callback_data": "dl:asura"},
+            ])
+        else:
+            rows.append([
+                {"text": "📥 دانلود چپتر", "callback_data": "dl:asura"},
+                {"text": "🔍 سرچ چپتر", "callback_data": "search:ch"},
+            ])
+    else:
         rows.append([
-            {"text": "📥 دانلود چپتر", "callback_data": "dl:asura"},
-            {"text": "🔍 سرچ چپتر", "callback_data": "search:ch"},
+            {"text": "📩 درخواست آپلود به ادمین", "callback_data": "req:start"},
         ])
     return {"inline_keyboard": rows}
+
 
 
 def broadcast_chapter(subscribers, text, poster_file_id=None, url=None):
