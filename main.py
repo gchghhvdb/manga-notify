@@ -146,6 +146,7 @@ DOWNLOAD_SITES = (
     "asura",
     "omega",
     "vortex",
+    "templetoons",
 )
 
 
