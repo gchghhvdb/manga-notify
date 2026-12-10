@@ -12,7 +12,6 @@ const DOWNLOAD_SITES = [
   'omega',
   'vortex',
   'templetoons',
-  'hivetoons',
   'thunderscans',
   'rawkuma',
   'asterscans',
