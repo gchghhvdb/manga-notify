@@ -36,13 +36,14 @@ const BUTTON_MAP = {
 function mainMenuKeyboard(isAdmin) {
   const rows = [
     [{ text: '📌 آخرین چپترها', style: 'primary' }],
-    [{ text: '❓ راهنما' }, { text: '⌨️ پنهان کردن منو' }],
+    [{ text: '❓ راهنما' }],
   ];
   if (isAdmin) {
     rows.push([{ text: '🛠 پنل مدیریت', style: 'primary' }]);
   }
   return { keyboard: rows, resize_keyboard: true, is_persistent: true };
 }
+
 
 function adminMenuKeyboard() {
   const rows = [
