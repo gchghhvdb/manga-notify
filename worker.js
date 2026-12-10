@@ -562,4 +562,23 @@ export default {
     }
     return new Response('OK', { status: 200 });
   },
+
+  async scheduled(event, env, ctx) {
+    if (!env.GITHUB_ACTIONS_TOKEN || !env.GITHUB_REPO) return;
+    ctx.waitUntil(
+      fetch(
+        'https://api.github.com/repos/' + env.GITHUB_REPO + '/actions/workflows/check.yml/dispatches',
+        {
+          method: 'POST',
+          headers: {
+            'Authorization': 'Bearer ' + env.GITHUB_ACTIONS_TOKEN,
+            'Accept': 'application/vnd.github+json',
+            'User-Agent': 'manga-bot',
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ ref: 'main' }),
+        }
+      )
+    );
+  },
 };
