@@ -41,6 +41,30 @@ PAID_RE = re.compile(
 
 OPEN_RE = re.compile(r"[\w-]*(?:unlock|lock[\w-]*open)[\w-]*", re.I)
 
+THUNDER_PAID_RE = re.compile(
+    r"(?<![a-z])(?:lock(?:ed)?|coins?|premium|paywall|early[\s_-]*access|"
+    r"vip|paid)(?![a-z])"
+    r"|data-price\s*=\s*[\"'][1-9]"
+    r"|fa-lock|fa-coins?|bi-lock|bi-coin|lucide-lock|"
+    r"\U0001F512|\U0001FA99|\U0001F4B0|\U0001F48E|\U0001F451",
+    re.I,
+)
+
+THUNDER_OPEN_RE = re.compile(r"[\w-]*(?:unlocked|lock[\w-]*open)[\w-]*", re.I)
+THUNDER_HREF_RE = re.compile(r'\bhref\s*=\s*["\'][^"\']*["\']', re.I)
+THUNDER_DATE_RE = re.compile(
+    r"(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|"
+    r"jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|"
+    r"dec(?:ember)?)\s+\d{1,2},?\s+\d{2,4}"
+    r"|\b\d{1,2}\s+(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|"
+    r"jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|"
+    r"dec(?:ember)?),?\s+\d{2,4}\b"
+    r"|\b\d{4}[-/.]\d{1,2}[-/.]\d{1,2}\b"
+    r"|\b\d{1,2}[-/.]\d{1,2}[-/.]\d{2,4}\b"
+    r"|\b\d+\s+(?:sec(?:ond)?s?|min(?:ute)?s?|hours?|days?|weeks?|months?|years?)\s+ago\b",
+    re.I,
+)
+
 
 def norm(s):
     return unicodedata.normalize("NFKC", str(s or ""))
@@ -208,7 +232,86 @@ def make_key(title, url):
     return slugify(title)
 
 
+def parse_thunderscans_chapters(html, base_url, free_only=True):
+    soup = BeautifulSoup(norm(html), "html.parser")
+    container = (
+        soup.select_one("#chapterlist")
+        or soup.select_one(".eplister")
+        or soup.select_one("ul.clstyle")
+    )
+    if not container:
+        return None
+
+    cands = []
+    for li in container.find_all("li"):
+        a = None
+        for link in li.find_all("a"):
+            cls = " ".join(link.get("class") or []).lower()
+            if "dload" in cls:
+                continue
+            a = link
+            break
+        if not a:
+            continue
+
+        href = (a.get("href") or "").strip()
+        num = None
+        data_num = (li.get("data-num") or "").strip()
+        if data_num and re.fullmatch(r"[0-9]{1,5}(?:\.[0-9]+)?", data_num):
+            num = data_num
+
+        chap_el = li.select_one(".chapternum")
+        chap_text = (
+            norm(chap_el.get_text(" ", strip=True))
+            if chap_el
+            else norm(a.get_text(" ", strip=True))
+        )
+        if not num:
+            m = CHAPTER_RE.search(chap_text) or CHAPTER_RE.search(href)
+            if not m:
+                continue
+            num = m.group(1)
+
+        li_html_no_href = THUNDER_HREF_RE.sub("", str(li))
+        paid = bool(
+            THUNDER_PAID_RE.search(THUNDER_OPEN_RE.sub(" ", li_html_no_href))
+        )
+
+        if not paid and (
+            not href or href == "#" or href.lower().startswith("javascript:")
+        ):
+            paid = True
+
+        if not paid:
+            raw_text = norm(li.get_text(" ", strip=True))
+            for dt_el in li.select(".chapterdate, .dt, time"):
+                dt_txt = norm(dt_el.get_text(" ", strip=True))
+                if dt_txt:
+                    raw_text = raw_text.replace(dt_txt, " ")
+            raw_text = THUNDER_DATE_RE.sub(" ", raw_text)
+            raw_text = CHAPTER_RE.sub(" ", raw_text, count=1).strip()
+            if re.fullmatch(r"[0-9]{1,4}", raw_text) and int(raw_text) > 0:
+                paid = True
+
+        full_url = urljoin(base_url, href) if href and href != "#" else base_url
+        cands.append((float(num), num, full_url, paid))
+
+    if not cands:
+        return None
+
+    if free_only and any(not c[3] for c in cands):
+        cands = [c for c in cands if not c[3]]
+
+    best = max(cands, key=lambda x: x[0])
+    return {"chapter": f"Chapter {best[1]}", "url": best[2]}
+
+
 def parse_chapters(html, base_url, free_only=True):
+    if "thunderscans" in urlparse(base_url).netloc.lower():
+        res = parse_thunderscans_chapters(html, base_url, free_only=free_only)
+        if res:
+            return res
+
     soup = BeautifulSoup(norm(html), "html.parser")
     slug = urlparse(base_url).path.rstrip("/").split("/")[-1].lower()
     cands = []
