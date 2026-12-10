@@ -1,7 +1,7 @@
 const ADMIN_ONLY_DOWNLOAD = false;
 const DOWNLOADS_FILE = 'downloads.json';
-const USER_COOLDOWN_SEC = 120; // فاصله مجاز بین دو دانلود تازه برای هر کاربر (ثانیه)
-const MAX_CONCURRENT_DOWNLOADS = 2; // حداکثر تعداد دانلود همزمان در کل ربات
+const USER_COOLDOWN_SEC = 120;
+const MAX_CONCURRENT_DOWNLOADS = 2;
 
 const STITCH_BUTTON_MARKUP = {
   inline_keyboard: [
@@ -23,25 +23,39 @@ const STITCH_WIDTH_MARKUP = {
 
 const BUTTON_MAP = {
   '📌 آخرین چپترها': '/chapters',
-  '🔔 عضویت': '/start',
-  '🔕 لغو عضویت': '/stop',
   '❓ راهنما': '/help',
   '⌨️ پنهان کردن منو': '/hide',
+  '🛠 پنل مدیریت': '/admin',
+  '🏠 منوی اصلی': '/menu',
   '➕ افزودن مانگا': '/addhelp',
   '➖ حذف مانگا': '/removehelp',
-  '🖼 پوستر': '/posterhelp',
+  '🖼 تنظیم پوستر': '/posterhelp',
+  '📥 دانلود با لینک': '/testdlhelp',
 };
 
-function menuKeyboard(isAdmin) {
+function mainMenuKeyboard(isAdmin) {
   const rows = [
-    [{ text: '📌 آخرین چپترها' }],
-    [{ text: '🔔 عضویت' }, { text: '🔕 لغو عضویت' }],
+    [{ text: '📌 آخرین چپترها', style: 'primary' }],
+    [{ text: '❓ راهنما' }, { text: '⌨️ پنهان کردن منو' }],
   ];
   if (isAdmin) {
-    rows.push([{ text: '➕ افزودن مانگا' }, { text: '➖ حذف مانگا' }]);
-    rows.push([{ text: '🖼 پوستر' }]);
+    rows.push([{ text: '🛠 پنل مدیریت', style: 'primary' }]);
   }
-  rows.push([{ text: '❓ راهنما' }, { text: '⌨️ پنهان کردن منو' }]);
+  return { keyboard: rows, resize_keyboard: true, is_persistent: true };
+}
+
+function adminMenuKeyboard() {
+  const rows = [
+    [
+      { text: '➕ افزودن مانگا', style: 'success' },
+      { text: '➖ حذف مانگا', style: 'danger' },
+    ],
+    [
+      { text: '🖼 تنظیم پوستر', style: 'primary' },
+      { text: '📥 دانلود با لینک', style: 'primary' },
+    ],
+    [{ text: '🏠 منوی اصلی' }],
+  ];
   return { keyboard: rows, resize_keyboard: true, is_persistent: true };
 }
 
@@ -289,7 +303,6 @@ async function handleCallback(cb, env) {
   const messageId = cb.message && cb.message.message_id;
   const isAdmin = fromId === String(env.ADMIN_CHAT_ID) || chatId === String(env.ADMIN_CHAT_ID);
 
-  // باز کردن منوی انتخاب عرض برای چسباندن
   if (data === 'stitch:menu') {
     if (messageId) {
       await editMessageReplyMarkup(env, chatId, messageId, STITCH_WIDTH_MARKUP);
@@ -298,7 +311,6 @@ async function handleCallback(cb, env) {
     return;
   }
 
-  // بازگشت به دکمه اصلی زیر فایل زیپ
   if (data === 'stitch:back') {
     if (messageId) {
       await editMessageReplyMarkup(env, chatId, messageId, STITCH_BUTTON_MARKUP);
@@ -307,7 +319,6 @@ async function handleCallback(cb, env) {
     return;
   }
 
-  // اجرای چسباندن با عرض انتخابی
   if (data.startsWith('stitch:w:')) {
     if (ADMIN_ONLY_DOWNLOAD && !isAdmin) {
       await answerCallback(env, cb.id, 'این قابلیت فعلاً فقط برای مدیر فعال است.', true);
@@ -422,7 +433,6 @@ async function handleCallback(cb, env) {
     return;
   }
 
-  // دکمه سرچ چپتر
   if (data === 'search:ch') {
     const url = extractButtonUrl(cb.message);
     if (!url) {
@@ -606,6 +616,12 @@ async function processUpdate(update, env) {
     }
   }
 
+  if (command === '/testdlhelp') {
+    if (!isAdmin) { await sendMessage(env, chatId, 'Not allowed.'); return; }
+    await sendMessage(env, chatId, 'برای دانلود مستقیم هر چپتر، لینک آن را با این فرمت بفرست:\n\n/testdl URL');
+    return;
+  }
+
   if (command === '/testdl') {
     if (!isAdmin) { await sendMessage(env, chatId, 'Not allowed.'); return; }
     const url = text.slice(7).trim();
@@ -636,9 +652,12 @@ async function processUpdate(update, env) {
       state.subscribers = subscribers;
       changed = true;
     }
-    await sendMessage(env, chatId, 'You are subscribed.', menuKeyboard(isAdmin));
+    await sendMessage(env, chatId, '🏠 منوی اصلی\n\nچه کاری انجام بدهیم؟', mainMenuKeyboard(isAdmin));
   } else if (command === '/menu') {
-    await sendMessage(env, chatId, 'Menu is ready.', menuKeyboard(isAdmin));
+    await sendMessage(env, chatId, '🏠 منوی اصلی\n\nچه کاری انجام بدهیم؟', mainMenuKeyboard(isAdmin));
+  } else if (command === '/admin') {
+    if (!isAdmin) { await sendMessage(env, chatId, 'Not allowed.'); return; }
+    await sendMessage(env, chatId, '🛠 پنل مدیریت\n\nگزینه مورد نظرت رو انتخاب کن:', adminMenuKeyboard());
   } else if (command === '/hide') {
     await sendMessage(env, chatId, 'Menu hidden. Send /menu to show it again.', { remove_keyboard: true });
   } else if (command === '/stop') {
@@ -652,7 +671,7 @@ async function processUpdate(update, env) {
     await sendLong(env, chatId, formatChapters(seriesMap));
   } else if (command === '/help') {
     let helpText = 'Commands:\n\n/menu\n/start\n/stop\n/chapters';
-    if (isAdmin) helpText += '\n\nAdmin only:\n/add Title | URL\n/remove key\n/poster key (send as photo caption)';
+    if (isAdmin) helpText += '\n\nAdmin only:\n/admin\n/add Title | URL\n/remove key\n/poster key (send as photo caption)\n/testdl URL';
     await sendMessage(env, chatId, helpText);
   } else if (command === '/addhelp') {
     if (!isAdmin) { await sendMessage(env, chatId, 'Not allowed.'); return; }
