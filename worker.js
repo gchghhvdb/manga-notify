@@ -132,6 +132,20 @@ function slugify(text) {
   return text.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'series';
 }
 
+function safeKeySlice(key) {
+  const s = String(key || '');
+  const enc = new TextEncoder();
+  let out = '';
+  let bytes = 0;
+  for (const ch of s) {
+    const b = enc.encode(ch).length;
+    if (bytes + b > 58) break;
+    out += ch;
+    bytes += b;
+  }
+  return out;
+}
+
 function makeKey(title, url) {
   const m = url.match(/title(?:Id|_no)=(\d+)/);
   if (m) return slugify(title) + '-' + m[1];
@@ -182,14 +196,16 @@ function escapeHtml(str) {
 }
 
 function buildChaptersPage(seriesMap, page) {
-  const entries = Object.values(seriesMap || {});
+  const entries = Object.entries(seriesMap || {});
   if (entries.length === 0) {
     return { text: 'هنوز مانگایی در لیست نیست.', markup: null };
   }
 
   const sorted = entries
-    .map(function (item, idx) {
+    .map(function (pair, idx) {
+      const item = pair[1] || {};
       return {
+        key: pair[0],
         item: item,
         idx: idx,
         ts: Number(item.updated_at || item.last_updated || 0),
@@ -198,8 +214,7 @@ function buildChaptersPage(seriesMap, page) {
     .sort(function (a, b) {
       if (b.ts !== a.ts) return b.ts - a.ts;
       return b.idx - a.idx;
-    })
-    .map(function (x) { return x.item; });
+    });
 
   const totalPages = Math.max(1, Math.ceil(sorted.length / CHAPTERS_PER_PAGE));
   const curPage = Math.min(Math.max(1, page || 1), totalPages);
@@ -208,23 +223,24 @@ function buildChaptersPage(seriesMap, page) {
 
   const lines = [
     '📌 <b>آخرین چپترها (' + sorted.length + ' مورد)</b>',
-    'صفحه ' + curPage + ' از ' + totalPages,
-    '',
+    'صفحه ' + curPage + ' از ' + totalPages + ' • برای مشاهده پوستر و دانلود روی نام اثر بزنید:',
   ];
 
-  slice.forEach(function (item, i) {
+  const keyboard = [];
+  slice.forEach(function (entry, i) {
     const num = start + i + 1;
-    const title = escapeHtml(item.title || 'Manga');
-    const chap = escapeHtml(item.last_chapter || '-');
-    const targetUrl = item.last_url || item.url;
-    if (targetUrl && targetUrl.startsWith('http')) {
-      lines.push('<b>' + num + '. <a href="' + escapeHtml(targetUrl) + '">' + title + '</a></b>\n└ ' + chap);
-    } else {
-      lines.push('<b>' + num + '. ' + title + '</b>\n└ ' + chap);
-    }
+    const t = String(entry.item.title || entry.key);
+    const c = String(entry.item.last_chapter || '-');
+    const shortT = t.length > 24 ? t.slice(0, 23) + '…' : t;
+    const shortC = c.length > 15 ? c.slice(0, 14) + '…' : c;
+    keyboard.push([
+      {
+        text: num + '. ' + shortT + '  •  ' + shortC,
+        callback_data: 'wk:' + safeKeySlice(entry.key),
+      },
+    ]);
   });
 
-  const keyboard = [];
   if (totalPages > 1) {
     const navRow = [];
     if (curPage > 1) {
@@ -239,7 +255,7 @@ function buildChaptersPage(seriesMap, page) {
 
   return {
     text: lines.join('\n'),
-    markup: keyboard.length ? { inline_keyboard: keyboard } : null,
+    markup: { inline_keyboard: keyboard },
   };
 }
 
@@ -1307,7 +1323,7 @@ async function processUpdate(update, env) {
         const c = String(m.item.last_chapter || '-');
         const shortT = t.length > 26 ? t.slice(0, 25) + '…' : t;
         const shortC = c.length > 16 ? c.slice(0, 15) + '…' : c;
-        return [{ text: shortT + '  •  ' + shortC, callback_data: 'wk:' + m.key.slice(0, 58) }];
+        return [{ text: shortT + '  •  ' + shortC, callback_data: 'wk:' + safeKeySlice(m.key) }];
       });
 
       const note = matches.length > 15 ? '\n(۱۵ نتیجه اول نمایش داده شد؛ برای دقیق‌تر شدن، کلمه کامل‌تری بفرست)' : '';
