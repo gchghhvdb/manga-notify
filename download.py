@@ -700,6 +700,9 @@ def fetch_browser_on_page(page, url):
                     body = resp.body()
                     if len(body) >= 3000 and not body[:20].lstrip().lower().startswith((b"<!doctype", b"<html")):
                         captured[resp.url] = (ctype, body)
+                        req_url = getattr(resp.request, "url", None)
+                        if req_url and req_url != resp.url:
+                            captured[req_url] = (ctype, body)
         except Exception:
             pass
 
@@ -773,7 +776,11 @@ def fetch_browser_on_page(page, url):
 
                 for attempt in range(2):
                     try:
-                        resp = page.context.request.get(img_url, headers=req_headers, timeout=30000)
+                        hdrs = req_headers if attempt == 0 else {
+                            "Referer": url,
+                            "Accept": req_headers["Accept"],
+                        }
+                        resp = page.context.request.get(img_url, headers=hdrs, timeout=30000)
                         if resp.status == 200:
                             body = resp.body()
                             if len(body) >= 3000 and not body[:20].lstrip().lower().startswith((b"<!doctype", b"<html")):
@@ -824,9 +831,16 @@ def download_all_images(img_urls, referer, cookies=None):
     for idx, url in enumerate(img_urls, start=1):
         content = None
         ext = ".webp"
+        last_status = None
         for attempt in range(3):
             try:
-                r = session.get(url, headers=headers, timeout=30)
+                hdrs = headers if attempt < 2 else {
+                    "Referer": f"{parsed_ref.scheme}://{parsed_ref.netloc}/",
+                    "Accept": headers["Accept"],
+                    "Accept-Language": headers["Accept-Language"],
+                }
+                r = session.get(url, headers=hdrs, timeout=30)
+                last_status = r.status_code
                 if r.status_code == 200 and len(r.content) >= 3000:
                     ctype = (r.headers.get("content-type") or "").split(";")[0].strip().lower()
                     if ctype.startswith("image/") or not r.content[:20].lstrip().lower().startswith((b"<!doctype", b"<html")):
@@ -835,12 +849,19 @@ def download_all_images(img_urls, referer, cookies=None):
                         if ext not in (".jpg", ".jpeg", ".png", ".webp", ".avif"):
                             ext = ".jpg"
                         break
-            except Exception:
-                pass
-            time.sleep(1 + attempt)
+            except Exception as e:
+                last_status = str(e)[:40]
+            if attempt < 2:
+                time.sleep(1 + attempt)
 
         if content:
             downloaded.append((f"{idx:03d}{ext}", content))
+        else:
+            if idx <= 3:
+                print(f"[dl] img {idx} failed (status={last_status}): {url[:90]}")
+            if idx >= 3 and len(downloaded) == 0:
+                print("[dl] first 3 images failed; stopping fast download early.")
+                break
 
     return downloaded
 
@@ -1225,6 +1246,10 @@ def main():
             images = download_all_images(img_urls, CHAPTER_URL, cookies=cookies)
 
         if len(images) < 2:
+            if not use_browser:
+                print("Fast image download failed; triggering browser fallback.")
+                set_github_output("need_browser", "true")
+                return
             if not skip_cache and cache_key in downloads and downloads[cache_key].get("status") == "pending":
                 del downloads[cache_key]
                 save_downloads(downloads)
