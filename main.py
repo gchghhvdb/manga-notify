@@ -163,10 +163,6 @@ def chapter_buttons(url):
     return {"inline_keyboard": rows}
 
 
-
-
-
-
 def broadcast_chapter(subscribers, text, poster_file_id=None, url=None):
     dead = []
     markup = chapter_buttons(url) if url else None
@@ -321,6 +317,7 @@ def m_browser(series, page):
         if result:
             return result
     raise Exception("no chapters, page title: " + title[:40])
+
 
 CHEAP_METHODS = [
     ("rss", m_rss),
@@ -549,6 +546,7 @@ def process_telegram_commands(state):
 
     return changed
 
+
 def apply_result(state, key, series, result, method, report):
     title = series.get("title", key)
     series["fail_count"] = 0
@@ -557,6 +555,7 @@ def apply_result(state, key, series, result, method, report):
     if series.get("last_chapter") is None:
         series["last_chapter"] = result["chapter"]
         series["last_url"] = result["url"]
+        series["updated_at"] = int(time.time())
         report.append(f"SEEDED | {title} | {result['chapter']} | {method}")
         return
 
@@ -577,6 +576,7 @@ def apply_result(state, key, series, result, method, report):
 
         series["last_chapter"] = result["chapter"]
         series["last_url"] = result["url"]
+        series["updated_at"] = int(time.time())
         report.append(f"NEW | {title} | {result['chapter']} | {method}")
 
     else:
