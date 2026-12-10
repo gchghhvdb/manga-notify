@@ -318,9 +318,15 @@ async function handleCallback(cb, env) {
       }
     }
 
+    const docUniqueId = (cb.message && cb.message.document && cb.message.document.file_unique_id) || docId;
     if (!srcKey || !srcEntry) {
-      await answerCallback(env, cb.id, 'اطلاعات این چپتر در کش پیدا نشد. یک‌بار دیگر دانلود چپتر را بزن.', true);
-      return;
+      const capLine = ((cb.message && cb.message.caption) || '').split('\n')[0].replace(/^📥\s*/, '').trim();
+      const fileName = ((cb.message && cb.message.document && cb.message.document.file_name) || 'Manga').replace(/\.zip$/i, '').replace(/_/g, ' ');
+      srcKey = 'tgfile:' + docUniqueId;
+      srcEntry = {
+        url: 'tgfile:' + docId,
+        title: capLine || fileName,
+      };
     }
 
     const stitchKey = srcKey + '::stitch:' + width;
