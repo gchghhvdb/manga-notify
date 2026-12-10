@@ -1,7 +1,9 @@
+import io
 import os
 import re
 import sys
 import json
+import math
 import time
 import zipfile
 import tempfile
@@ -9,6 +11,7 @@ from pathlib import Path
 from urllib.parse import urlparse, urljoin
 
 import requests
+from PIL import Image
 from bs4 import BeautifulSoup
 from curl_cffi import requests as creq
 
@@ -22,12 +25,16 @@ CHAT_ID = (os.environ.get("CHAT_ID") or ADMIN_CHAT_ID).strip()
 SERIES_TITLE = os.environ.get("SERIES_TITLE", "").strip()
 CHAPTER_LABEL = os.environ.get("CHAPTER_LABEL", "").strip()
 CACHE_KEY = os.environ.get("CACHE_KEY", "").strip()
+STITCH_WIDTH = os.environ.get("STITCH_WIDTH", "").strip()
+SOURCE_CACHE_KEY = os.environ.get("SOURCE_CACHE_KEY", "").strip()
 
 ADMIN_ONLY = False
 
 DOWNLOADS_FILE = "downloads.json"
 MAX_ZIP_BYTES = 45 * 1024 * 1024
 MAX_CACHE_ENTRIES = 300
+STITCH_TARGET_HEIGHT = 10000
+STITCH_JPEG_QUALITY = 92
 
 GIST_API = f"https://api.github.com/gists/{GIST_ID}"
 GIST_HEADERS = {
@@ -35,6 +42,13 @@ GIST_HEADERS = {
     "Accept": "application/vnd.github+json",
 }
 TG_BASE = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}"
+TG_FILE_BASE = f"https://api.telegram.org/file/bot{TELEGRAM_TOKEN}"
+
+STITCH_MARKUP = {
+    "inline_keyboard": [
+        [{"text": "✂️ چسباندن متوازن (10000px)", "callback_data": "stitch:menu"}]
+    ]
+}
 
 PAGE_HEADERS = {
     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
@@ -75,6 +89,10 @@ def normalize_cache_key(url):
     return f"{p.netloc.lower()}{p.path.rstrip('/')}"
 
 
+def natural_sort_key(text):
+    return [int(t) if t.isdigit() else t.lower() for t in re.split(r"(\d+)", text)]
+
+
 def load_downloads():
     r = requests.get(GIST_API, headers=GIST_HEADERS, timeout=30)
     r.raise_for_status()
@@ -89,12 +107,17 @@ def load_downloads():
 
 def save_downloads(data):
     if len(data) > MAX_CACHE_ENTRIES:
-        items = sorted(
-            data.items(),
+        meta = {k: v for k, v in data.items() if k.startswith("_")}
+        regular = [
+            (k, v) for k, v in data.items()
+            if not k.startswith("_")
+        ]
+        regular.sort(
             key=lambda kv: kv[1].get("updated_at", 0) if isinstance(kv[1], dict) else 0,
             reverse=True,
         )
-        data = dict(items[:MAX_CACHE_ENTRIES])
+        data = dict(regular[:MAX_CACHE_ENTRIES])
+        data.update(meta)
 
     body = {
         "files": {
@@ -115,11 +138,14 @@ def send_message(chat_id, text):
     )
 
 
-def send_document(chat_id, file_path, caption):
+def send_document(chat_id, file_path, caption, reply_markup=None):
+    form_data = {"chat_id": str(chat_id), "caption": caption}
+    if reply_markup:
+        form_data["reply_markup"] = json.dumps(reply_markup, ensure_ascii=False)
     with open(file_path, "rb") as f:
         r = requests.post(
             f"{TG_BASE}/sendDocument",
-            data={"chat_id": str(chat_id), "caption": caption},
+            data=form_data,
             files={"document": (file_path.name, f, "application/zip")},
             timeout=180,
         )
@@ -159,7 +185,6 @@ def dedupe_keep_order(urls):
 
 
 def url_pattern_key(url):
-    """ساخت الگوی مسیر پوشه برای گروه‌بندی صفحات اصلی یک چپتر"""
     p = urlparse(url)
     segs = [s for s in p.path.split("/") if s]
     folder_segs = segs[:-1] if len(segs) > 1 else segs
@@ -184,10 +209,8 @@ def pick_best_cluster(urls):
 
 
 def extract_json_pages(html):
-    """استخراج لیست صفحات از دیتای JSON/Next.js داخل HTML"""
     unescaped = html.replace('\\"', '"').replace("\\/", "/")
 
-    # اولویت ۱: آرایه pages شامل آبجکت‌های url و order
     for match in re.finditer(r'"pages"\s*:\s*(\[\s*\{.*?\}\s*\])', unescaped, re.S):
         try:
             arr = json.loads(match.group(1))
@@ -207,7 +230,6 @@ def extract_json_pages(html):
             if len(urls) >= 2:
                 return dedupe_keep_order(urls)
 
-    # اولویت ۲: آرایه ساده لینک عکس در کلیدهایی مثل pages یا images
     for match in re.finditer(r'"(?:pages|images)"\s*:\s*(\[\s*"https?://[^\]]+\])', unescaped, re.S):
         try:
             arr = json.loads(match.group(1))
@@ -218,7 +240,6 @@ def extract_json_pages(html):
             if len(urls) >= 2:
                 return dedupe_keep_order(urls)
 
-    # اولویت ۳: آبجکت‌های {order, url} برای هر آدرس عکس معتبر
     pairs = []
     for m in re.finditer(
         r'\{[^{}]*"order"\s*:\s*(\d+)[^{}]*"url"\s*:\s*"(https?://[^"]+)"[^{}]*\}',
@@ -242,7 +263,6 @@ def extract_json_pages(html):
 
 
 def extract_dom_images(html, base_url):
-    """استخراج عکس‌های چپتر از تگ‌های img بدون محدودیت به مسیر خاص"""
     soup = BeautifulSoup(html, "html.parser")
     for tag in soup.find_all(["header", "footer", "nav", "aside", "script", "style"]):
         tag.decompose()
@@ -251,7 +271,6 @@ def extract_dom_images(html, base_url):
     plain_imgs = []
 
     for img in soup.find_all("img"):
-        # کاور مانگاهای پیشنهادی و تبلیغات معمولاً داخل لینک <a> هستند
         if img.find_parent("a"):
             continue
         src = (
@@ -303,7 +322,6 @@ def fetch_browser_data(url):
         page.goto(url, wait_until="domcontentloaded", timeout=60000)
         page.wait_for_timeout(6000)
 
-        # اسکرول کامل تا انتهای صفحه برای لود شدن نوارهای بلند (مثل Omega Scans)
         for _ in range(30):
             at_bottom = page.evaluate(
                 """() => {
@@ -321,19 +339,15 @@ def fetch_browser_data(url):
             """() => {
                 const allImgs = Array.from(document.querySelectorAll('img'));
                 const wide = [];
-                const samples = [];
                 for (const img of allImgs) {
                     const src = img.currentSrc || img.src || img.getAttribute('data-src') || '';
-                    if (samples.length < 8 && src) {
-                        samples.push({src: src.slice(0, 120), w: img.naturalWidth, h: img.naturalHeight, inA: !!img.closest('a')});
-                    }
                     if (!src || src.startsWith('data:')) continue;
                     if (img.closest('a, header, footer, nav, aside')) continue;
                     if (img.naturalWidth >= 450 && img.naturalHeight >= 80) {
                         wide.push(src);
                     }
                 }
-                return { total: allImgs.length, wide, samples };
+                return { total: allImgs.length, wide };
             }"""
         )
 
@@ -341,11 +355,7 @@ def fetch_browser_data(url):
         cookies = {c["name"]: c["value"] for c in page.context.cookies()}
         page.close()
 
-        print(f"[browser] title={title[:80]}")
-        print(f"[browser] total_imgs={js_info['total']}, wide_imgs={len(js_info['wide'])}")
-        for s in js_info["samples"][:5]:
-            print(f"[browser] sample: w={s['w']} h={s['h']} inA={s['inA']} url={s['src']}")
-
+        print(f"[browser] title={title[:80]}, total_imgs={js_info['total']}, wide_imgs={len(js_info['wide'])}")
         wide_clean = dedupe_keep_order([u for u in js_info["wide"] if not BAD_URL_RE.search(u)])
         if len(wide_clean) >= 2:
             best = pick_best_cluster(wide_clean)
@@ -392,6 +402,99 @@ def download_all_images(img_urls, referer, cookies=None):
     return downloaded
 
 
+def fetch_images_from_telegram(file_ids):
+    """دانلود مستقیم فایل زیپ از تلگرام (برای فایل‌های زیر ۲۰ مگابایت)"""
+    images = []
+    for fid in file_ids:
+        r = requests.get(f"{TG_BASE}/getFile", params={"file_id": fid}, timeout=30)
+        data = r.json()
+        if not data.get("ok"):
+            print(f"[tg-zip] getFile failed (probably >20MB): {data.get('description')}")
+            return None
+        file_path = data["result"]["file_path"]
+        dl = requests.get(f"{TG_FILE_BASE}/{file_path}", timeout=120)
+        if dl.status_code != 200:
+            return None
+        with zipfile.ZipFile(io.BytesIO(dl.content), "r") as zf:
+            names = [
+                n for n in zf.namelist()
+                if not n.endswith("/")
+                and "__MACOSX" not in n
+                and re.search(r"\.(jpe?g|png|webp|bmp|avif)$", n, re.I)
+            ]
+            names.sort(key=natural_sort_key)
+            for name in names:
+                images.append((name, zf.read(name)))
+    return images if len(images) >= 2 else None
+
+
+def stitch_images_balanced(images, target_width=0):
+    """چسباندن عمودی و تقسیم متوازن دقیقاً مشابه ابزار آفلاین (حدود ۱۰۰۰۰ پیکسل)"""
+    pil_pages = []
+    for _, raw in images:
+        try:
+            im = Image.open(io.BytesIO(raw))
+            if im.mode in ("RGBA", "LA", "P"):
+                bg = Image.new("RGB", im.size, (255, 255, 255))
+                if im.mode == "P":
+                    im = im.convert("RGBA")
+                bg.paste(im, mask=im.split()[-1] if im.mode in ("RGBA", "LA") else None)
+                im = bg
+            elif im.mode != "RGB":
+                im = im.convert("RGB")
+            pil_pages.append(im)
+        except Exception as e:
+            print(f"[stitch] skip invalid image: {e}")
+
+    if len(pil_pages) < 1:
+        raise RuntimeError("No valid images to stitch.")
+
+    W = target_width if target_width > 0 else max(p.width for p in pil_pages)
+    y = 0.0
+    items = []
+    for p in pil_pages:
+        sh = W * p.height / p.width
+        items.append({"img": p, "s": y, "e": y + sh, "sh": sh, "oh": p.height, "ow": p.width})
+        y += sh
+
+    total = round(y)
+    N = max(1, round(total / STITCH_TARGET_HEIGHT))
+    H = math.ceil(total / N)
+
+    stitched = []
+    for k in range(N):
+        a = k * H
+        b = total if k == N - 1 else (k + 1) * H
+        ch = max(1, round(b - a))
+        canvas = Image.new("RGB", (W, ch), (255, 255, 255))
+
+        for it in items:
+            os_y = max(it["s"], a)
+            oe_y = min(it["e"], b)
+            if os_y < oe_y:
+                sy = (os_y - it["s"]) / it["sh"] * it["oh"]
+                ey = (oe_y - it["s"]) / it["sh"] * it["oh"]
+                sy_i = max(0, int(math.floor(sy)))
+                ey_i = min(it["oh"], int(math.ceil(ey)))
+                if ey_i <= sy_i:
+                    continue
+                crop = it["img"].crop((0, sy_i, it["ow"], ey_i))
+                dest_h = max(1, round(oe_y - os_y))
+                if crop.width != W or crop.height != dest_h:
+                    crop = crop.resize((W, dest_h), Image.Resampling.LANCZOS)
+                canvas.paste(crop, (0, round(os_y - a)))
+
+        buf = io.BytesIO()
+        canvas.save(buf, format="JPEG", quality=STITCH_JPEG_QUALITY, optimize=True)
+        stitched.append((f"manhwa_page_{k + 1:02d}.jpg", buf.getvalue()))
+        canvas.close()
+
+    for p in pil_pages:
+        p.close()
+
+    return stitched, W, total
+
+
 def build_zip_parts(images, base_name, tmp_dir):
     parts = []
     current = []
@@ -423,8 +526,10 @@ def build_zip_parts(images, base_name, tmp_dir):
 
 def main():
     use_browser = "--browser" in sys.argv
+    is_stitch = STITCH_WIDTH != ""
+    target_width = int(STITCH_WIDTH) if is_stitch and STITCH_WIDTH.isdigit() else 0
 
-    if not CHAPTER_URL:
+    if not CHAPTER_URL and not is_stitch:
         print("CHAPTER_URL is empty.")
         sys.exit(1)
 
@@ -438,56 +543,100 @@ def main():
     cached = downloads.get(cache_key)
     if isinstance(cached, dict) and cached.get("status") == "done" and cached.get("file_ids"):
         for fid in cached["file_ids"]:
-            requests.post(
-                f"{TG_BASE}/sendDocument",
-                json={"chat_id": str(CHAT_ID), "document": fid},
-                timeout=30,
-            )
+            payload = {"chat_id": str(CHAT_ID), "document": fid}
+            if not is_stitch:
+                payload["reply_markup"] = STITCH_MARKUP
+            requests.post(f"{TG_BASE}/sendDocument", json=payload, timeout=30)
         return
 
-    cookies = None
-    img_urls = []
+    images = None
 
-    if use_browser:
-        html, wide_imgs, cookies = fetch_browser_data(CHAPTER_URL)
-        if len(wide_imgs) >= 2:
-            img_urls = wide_imgs
-        elif html:
-            img_urls = extract_json_pages(html) or extract_dom_images(html, CHAPTER_URL)
-    else:
-        html = fetch_html_fast(CHAPTER_URL)
-        if html:
-            img_urls = extract_json_pages(html) or extract_dom_images(html, CHAPTER_URL)
-            if not img_urls:
-                soup = BeautifulSoup(html, "html.parser")
-                all_imgs = [img.get("src") or img.get("data-src") or "" for img in soup.find_all("img")]
-                print(f"[fast] total_imgs={len(all_imgs)}, samples={all_imgs[:5]}")
+    # در حالت چسباندن، اول سعی می‌کنیم مستقیم از فایل زیپ تلگرام بگیریم (بدون نیاز به سایت)
+    if is_stitch and SOURCE_CACHE_KEY:
+        src_entry = downloads.get(SOURCE_CACHE_KEY)
+        if isinstance(src_entry, dict) and src_entry.get("file_ids"):
+            print(f"[stitch] trying Telegram ZIP from {SOURCE_CACHE_KEY}...")
+            images = fetch_images_from_telegram(src_entry["file_ids"])
+            if images:
+                print(f"[stitch] loaded {len(images)} images directly from Telegram.")
 
-    if len(img_urls) < 2:
-        if not use_browser:
-            print("Fast method did not find enough images; triggering browser fallback.")
-            set_github_output("need_browser", "true")
-            return
-        if cache_key in downloads and downloads[cache_key].get("status") == "pending":
-            del downloads[cache_key]
-            save_downloads(downloads)
-        send_message(CHAT_ID, "❌ نتوانستم صفحات این چپتر را استخراج کنم.")
-        sys.exit(1)
+    # اگر از تلگرام نگرفتیم (یا دانلود معمولی است)، از لینک سایت دانلود می‌کنیم
+    if not images:
+        if not CHAPTER_URL.startswith("http"):
+            if cache_key in downloads and downloads[cache_key].get("status") == "pending":
+                del downloads[cache_key]
+                save_downloads(downloads)
+            send_message(CHAT_ID, "❌ فایل اصلی بالای ۲۰ مگابایت است و لینک چپتر در کش ثبت نشده. لطفاً یک‌بار دیگر «دانلود چپتر» را بزن.")
+            sys.exit(1)
 
-    print(f"Found {len(img_urls)} chapter pages. First: {img_urls[0][:100]}")
-    images = download_all_images(img_urls, CHAPTER_URL, cookies=cookies)
-    if len(images) < 2:
-        if cache_key in downloads and downloads[cache_key].get("status") == "pending":
-            del downloads[cache_key]
-            save_downloads(downloads)
-        send_message(CHAT_ID, "❌ دانلود تصاویر چپتر ناموفق بود.")
-        sys.exit(1)
+        cookies = None
+        img_urls = []
+        if use_browser:
+            html, wide_imgs, cookies = fetch_browser_data(CHAPTER_URL)
+            if len(wide_imgs) >= 2:
+                img_urls = wide_imgs
+            elif html:
+                img_urls = extract_json_pages(html) or extract_dom_images(html, CHAPTER_URL)
+        else:
+            html = fetch_html_fast(CHAPTER_URL)
+            if html:
+                img_urls = extract_json_pages(html) or extract_dom_images(html, CHAPTER_URL)
 
-    guessed_series, guessed_chap = guess_title_from_url(CHAPTER_URL)
+        if len(img_urls) < 2:
+            if not use_browser:
+                print("Fast method did not find enough images; triggering browser fallback.")
+                set_github_output("need_browser", "true")
+                return
+            if cache_key in downloads and downloads[cache_key].get("status") == "pending":
+                del downloads[cache_key]
+                save_downloads(downloads)
+            send_message(CHAT_ID, "❌ نتوانستم صفحات این چپتر را استخراج کنم.")
+            sys.exit(1)
+
+        print(f"Found {len(img_urls)} chapter pages.")
+        images = download_all_images(img_urls, CHAPTER_URL, cookies=cookies)
+        if len(images) < 2:
+            if cache_key in downloads and downloads[cache_key].get("status") == "pending":
+                del downloads[cache_key]
+                save_downloads(downloads)
+            send_message(CHAT_ID, "❌ دانلود تصاویر چپتر ناموفق بود.")
+            sys.exit(1)
+
+    guessed_series, guessed_chap = guess_title_from_url(CHAPTER_URL) if CHAPTER_URL.startswith("http") else ("Manga", "Chapter")
     title = SERIES_TITLE or guessed_series
     chap = CHAPTER_LABEL or guessed_chap
     base_name = clean_filename(f"{title}_{chap}")
 
+    if is_stitch:
+        print(f"[stitch] stitching {len(images)} images (target_width={target_width})...")
+        stitched_imgs, final_w, total_h = stitch_images_balanced(images, target_width=target_width)
+        w_tag = f"{final_w}px" if target_width > 0 else "orig"
+        out_base = f"{base_name}_stitched_{w_tag}"
+        file_ids = []
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            zip_paths = build_zip_parts(stitched_imgs, out_base, tmp_dir)
+            total_parts = len(zip_paths)
+            for i, zpath in enumerate(zip_paths, start=1):
+                part_note = f" (پارت {i} از {total_parts})" if total_parts > 1 else ""
+                caption = (
+                    f"✂️ {title}\n{chap}{part_note}\n"
+                    f"🖼 {len(stitched_imgs)} صفحه متوازن • عرض {final_w}px"
+                )
+                fid = send_document(CHAT_ID, zpath, caption)
+                file_ids.append(fid)
+
+        downloads[cache_key] = {
+            "status": "done",
+            "file_ids": file_ids,
+            "pages": len(stitched_imgs),
+            "title": f"{title} - {chap} (چسبیده {final_w}px)",
+            "updated_at": int(time.time()),
+        }
+        save_downloads(downloads)
+        print(f"Done stitching! Sent {len(file_ids)} ZIP part(s) with {len(stitched_imgs)} pages.")
+        return
+
+    # حالت دانلود معمولی (خام)
     file_ids = []
     with tempfile.TemporaryDirectory() as tmp_dir:
         zip_paths = build_zip_parts(images, base_name, tmp_dir)
@@ -495,11 +644,12 @@ def main():
         for i, zpath in enumerate(zip_paths, start=1):
             part_note = f" (پارت {i} از {total_parts})" if total_parts > 1 else ""
             caption = f"📥 {title}\n{chap}{part_note}\n🖼 {len(images)} صفحه"
-            fid = send_document(CHAT_ID, zpath, caption)
+            fid = send_document(CHAT_ID, zpath, caption, reply_markup=STITCH_MARKUP)
             file_ids.append(fid)
 
     downloads[cache_key] = {
         "status": "done",
+        "url": CHAPTER_URL,
         "file_ids": file_ids,
         "pages": len(images),
         "title": f"{title} - {chap}",
