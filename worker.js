@@ -7,7 +7,20 @@ const MAX_BATCH_USER = 5;
 const MAX_BATCH_ADMIN = 10;
 const CHAPTERS_PER_PAGE = 8;
 
-const DOWNLOAD_SITES = ['asura', 'omega', 'vortex', 'templetoons'];
+const DOWNLOAD_SITES = [
+  'asura',
+  'omega',
+  'vortex',
+  'templetoons',
+  'hivetoons',
+  'thunderscans',
+  'rawkuma',
+  'asterscans',
+  'kingofshojo',
+  'gomuraw',
+  'naver.com',
+  'mangafire',
+];
 
 let cachedBotUsername = null;
 
@@ -122,10 +135,11 @@ function isDownloadableUrl(url) {
 function chapterButtons(url) {
   const rows = [[{ text: '📖 مطالعه', url: url }]];
   if (isDownloadableUrl(url)) {
-    rows.push([
-      { text: '📥 دانلود چپتر', callback_data: 'dl:asura' },
-      { text: '🔍 سرچ چپتر', callback_data: 'search:ch' },
-    ]);
+    const actionRow = [{ text: '📥 دانلود چپتر', callback_data: 'dl:asura' }];
+    if (buildChapterUrl(url, '1')) {
+      actionRow.push({ text: '🔍 سرچ چپتر', callback_data: 'search:ch' });
+    }
+    rows.push(actionRow);
   }
   return { inline_keyboard: rows };
 }
@@ -203,7 +217,13 @@ function makeKey(title, url) {
 function normalizeCacheKey(url) {
   try {
     const u = new URL(url.trim());
-    return u.host.toLowerCase() + u.pathname.replace(/\/+$/, '');
+    const base = u.host.toLowerCase() + u.pathname.replace(/\/+$/, '');
+    if (u.host.toLowerCase().includes('naver.com')) {
+      const tid = u.searchParams.get('titleId') || '';
+      const no = u.searchParams.get('no') || '';
+      if (tid || no) return base + '?titleId=' + tid + '&no=' + no;
+    }
+    return base;
   } catch (e) {
     return url.trim();
   }
@@ -217,6 +237,12 @@ function normalizeDigits(str) {
 
 function buildChapterUrl(baseUrl, chNum) {
   const cleanNum = String(chNum).trim();
+  if (String(baseUrl).toLowerCase().includes('rawkuma')) {
+    return null;
+  }
+  if (String(baseUrl).toLowerCase().includes('naver.com') && /([?&]no=)(\d+)/i.test(baseUrl)) {
+    return baseUrl.replace(/([?&]no=)(\d+)/i, '$1' + cleanNum);
+  }
   const re1 = /(chapter|ch|ep)([-_/])(\d+(?:[.-]\d+)?)/i;
   if (re1.test(baseUrl)) {
     return baseUrl.replace(re1, '$1$2' + cleanNum);
