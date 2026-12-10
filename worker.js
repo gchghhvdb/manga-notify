@@ -243,6 +243,56 @@ function buildChaptersPage(seriesMap, page) {
   };
 }
 
+function buildSearchWorkPage(seriesMap, page) {
+  const entries = Object.entries(seriesMap || {});
+  if (entries.length === 0) {
+    return { text: 'هنوز مانگایی در لیست نیست.', markup: null };
+  }
+
+  const sorted = entries.sort(function (a, b) {
+    const tA = String((a[1] && a[1].title) || a[0]).toLowerCase();
+    const tB = String((b[1] && b[1].title) || b[0]).toLowerCase();
+    return tA.localeCompare(tB);
+  });
+
+  const totalPages = Math.max(1, Math.ceil(sorted.length / CHAPTERS_PER_PAGE));
+  const curPage = Math.min(Math.max(1, page || 1), totalPages);
+  const start = (curPage - 1) * CHAPTERS_PER_PAGE;
+  const slice = sorted.slice(start, start + CHAPTERS_PER_PAGE);
+
+  const lines = [
+    '🔍 <b>جستجو در کارها (' + sorted.length + ' مورد)</b>',
+    'صفحه ' + curPage + ' از ' + totalPages + ' • برای کپی اسم روی آن بزنید و بفرستید (لغو: /cancel):',
+    '',
+  ];
+
+  slice.forEach(function (pair, i) {
+    const key = pair[0];
+    const item = pair[1] || {};
+    const num = start + i + 1;
+    const title = escapeHtml(item.title || key);
+    lines.push('<b>' + num + '.</b> <code>' + title + '</code>');
+  });
+
+  const keyboard = [];
+  if (totalPages > 1) {
+    const navRow = [];
+    if (curPage > 1) {
+      navRow.push({ text: '◀️ قبلی', callback_data: 'swp:' + (curPage - 1) });
+    }
+    navRow.push({ text: curPage + ' / ' + totalPages, callback_data: 'noop' });
+    if (curPage < totalPages) {
+      navRow.push({ text: 'بعدی ▶️', callback_data: 'swp:' + (curPage + 1) });
+    }
+    keyboard.push(navRow);
+  }
+
+  return {
+    text: lines.join('\n'),
+    markup: keyboard.length ? { inline_keyboard: keyboard } : null,
+  };
+}
+
 function buildRemovePage(seriesMap, page) {
   const entries = Object.entries(seriesMap || {});
   if (entries.length === 0) {
@@ -655,6 +705,17 @@ async function handleCallback(cb, env) {
     const page = parseInt(data.slice(4), 10) || 1;
     const state = await loadState(env);
     const view = buildChaptersPage(state.series || {}, page);
+    if (messageId) {
+      await editMessageText(env, chatId, messageId, view.text, view.markup, 'HTML');
+    }
+    await answerCallback(env, cb.id);
+    return;
+  }
+
+  if (data.startsWith('swp:')) {
+    const page = parseInt(data.slice(4), 10) || 1;
+    const state = await loadState(env);
+    const view = buildSearchWorkPage(state.series || {}, page);
     if (messageId) {
       await editMessageText(env, chatId, messageId, view.text, view.markup, 'HTML');
     }
@@ -1148,7 +1209,10 @@ async function processUpdate(update, env) {
     downloads._worksearch = ws;
     if (downloads._search && downloads._search[chatId]) delete downloads._search[chatId];
     await saveDownloads(env, downloads);
-    await sendMessage(env, chatId, '🔍 اسم (یا بخشی از اسم) کار مورد نظرت رو بفرست:\n\nبرای لغو، /cancel بفرست.');
+
+    const state = await loadState(env);
+    const view = buildSearchWorkPage(state.series || {}, 1);
+    await sendMessage(env, chatId, view.text, view.markup, 'HTML');
     return;
   }
 
