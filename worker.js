@@ -157,11 +157,28 @@ async function saveDownloads(env, downloads) {
 async function sendMessage(env, chatId, text, markup) {
   const payload = { chat_id: String(chatId), text: text };
   if (markup) payload.reply_markup = markup;
-  await fetch('https://api.telegram.org/bot' + env.TELEGRAM_TOKEN + '/sendMessage', {
+  const r = await fetch('https://api.telegram.org/bot' + env.TELEGRAM_TOKEN + '/sendMessage', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
   });
+  try {
+    const d = await r.json();
+    return d && d.result ? d.result : null;
+  } catch (e) {
+    return null;
+  }
+}
+
+async function deleteMessage(env, chatId, messageId) {
+  if (!messageId) return;
+  try {
+    await fetch('https://api.telegram.org/bot' + env.TELEGRAM_TOKEN + '/deleteMessage', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ chat_id: String(chatId), message_id: messageId }),
+    });
+  } catch (e) {}
 }
 
 async function sendDocumentById(env, chatId, fileId, caption, markup) {
@@ -258,6 +275,7 @@ async function triggerDownloadWorkflow(env, payload) {
           cache_key: payload.cacheKey || '',
           stitch_width: payload.stitchWidth !== undefined ? String(payload.stitchWidth) : '',
           source_cache_key: payload.sourceCacheKey || '',
+          cleanup_msg_ids: payload.cleanupMsgIds || '',
         },
       }),
     }
@@ -343,6 +361,7 @@ async function handleCallback(cb, env) {
           : '';
         await sendDocumentById(env, chatId, entry.file_ids[i], cap);
       }
+      await deleteMessage(env, chatId, messageId);
       return;
     }
 
@@ -374,7 +393,8 @@ async function handleCallback(cb, env) {
 
     const wLabel = width === '0' ? 'عرض اصلی' : (width + 'px');
     await answerCallback(env, cb.id, '✂️ درخواست چسباندن ثبت شد');
-    await sendMessage(env, chatId, '✂️ در حال چسباندن و تقسیم متوازن (' + wLabel + ')...\nحدود ۲۰ تا ۴۰ ثانیه صبر کن.');
+    const statusMsg = await sendMessage(env, chatId, '✂️ در حال چسباندن و تقسیم متوازن (' + wLabel + ')...\nحدود ۲۰ تا ۴۰ ثانیه صبر کن.');
+    const cleanupIds = [messageId, statusMsg && statusMsg.message_id].filter(Boolean).join(',');
 
     cooldowns[fromId] = now;
     downloads._cooldowns = cooldowns;
@@ -390,11 +410,13 @@ async function handleCallback(cb, env) {
       cacheKey: stitchKey,
       stitchWidth: width,
       sourceCacheKey: srcKey,
+      cleanupMsgIds: cleanupIds,
     });
 
     if (!res.ok) {
       delete downloads[stitchKey];
       await saveDownloads(env, downloads);
+      await deleteMessage(env, chatId, statusMsg && statusMsg.message_id);
       await sendMessage(env, chatId, '❌ خطا در شروع چسباندن (کد ' + res.status + ')');
     }
     return;
@@ -493,7 +515,7 @@ async function handleCallback(cb, env) {
   }
 
   await answerCallback(env, cb.id, '⏳ درخواست دانلود ثبت شد');
-  await sendMessage(env, chatId, '⏳ در حال دانلود و بسته‌بندی چپتر...\nحدود ۲۰ تا ۶۰ ثانیه صبر کن.');
+  const statusMsg = await sendMessage(env, chatId, '⏳ در حال دانلود و بسته‌بندی چپتر...\nحدود ۲۰ تا ۶۰ ثانیه صبر کن.');
 
   cooldowns[fromId] = now;
   downloads._cooldowns = cooldowns;
@@ -507,11 +529,13 @@ async function handleCallback(cb, env) {
     seriesTitle: meta.seriesTitle,
     chapterLabel: meta.chapterLabel,
     cacheKey: cacheKey,
+    cleanupMsgIds: statusMsg && statusMsg.message_id ? String(statusMsg.message_id) : '',
   });
 
   if (!res.ok) {
     delete downloads[cacheKey];
     await saveDownloads(env, downloads);
+    await deleteMessage(env, chatId, statusMsg && statusMsg.message_id);
     await sendMessage(env, chatId, '❌ خطا در شروع دانلود (کد ' + res.status + ')');
   }
 }
