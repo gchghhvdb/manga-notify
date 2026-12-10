@@ -105,13 +105,20 @@ function buildChapterUrl(baseUrl, chNum) {
   return null;
 }
 
+function escapeHtml(str) {
+  return String(str || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
 function buildChaptersPage(seriesMap, page) {
   const entries = Object.values(seriesMap || {});
   if (entries.length === 0) {
     return { text: 'هنوز مانگایی در لیست نیست.', markup: null };
   }
 
-  // مرتب‌سازی از جدیدترین چپتر به قدیمی‌ترین
   const sorted = entries
     .map(function (item, idx) {
       return {
@@ -131,21 +138,25 @@ function buildChaptersPage(seriesMap, page) {
   const start = (curPage - 1) * CHAPTERS_PER_PAGE;
   const slice = sorted.slice(start, start + CHAPTERS_PER_PAGE);
 
-  const keyboard = [];
-  for (const item of slice) {
-    const title = String(item.title || 'Manga').trim();
-    const chap = String(item.last_chapter || '-').trim();
-    const shortTitle = title.length > 26 ? title.slice(0, 25) + '…' : title;
-    const shortChap = chap.length > 18 ? chap.slice(0, 17) + '…' : chap;
-    const label = shortTitle + '  •  ' + shortChap;
+  const lines = [
+    '📌 <b>آخرین چپترها (' + sorted.length + ' مورد)</b>',
+    'صفحه ' + curPage + ' از ' + totalPages,
+    '',
+  ];
+
+  slice.forEach(function (item, i) {
+    const num = start + i + 1;
+    const title = escapeHtml(item.title || 'Manga');
+    const chap = escapeHtml(item.last_chapter || '-');
     const targetUrl = item.last_url || item.url;
     if (targetUrl && targetUrl.startsWith('http')) {
-      keyboard.push([{ text: label, url: targetUrl }]);
+      lines.push('<b>' + num + '. <a href="' + escapeHtml(targetUrl) + '">' + title + '</a></b>\n└ ' + chap);
     } else {
-      keyboard.push([{ text: label, callback_data: 'noop' }]);
+      lines.push('<b>' + num + '. ' + title + '</b>\n└ ' + chap);
     }
-  }
+  });
 
+  const keyboard = [];
   if (totalPages > 1) {
     const navRow = [];
     if (curPage > 1) {
@@ -158,11 +169,10 @@ function buildChaptersPage(seriesMap, page) {
     keyboard.push(navRow);
   }
 
-  const text =
-    '📌 آخرین چپترها (' + sorted.length + ' مورد)\n' +
-    'صفحه ' + curPage + ' از ' + totalPages + ' • مرتب‌شده از جدیدترین';
-
-  return { text: text, markup: { inline_keyboard: keyboard } };
+  return {
+    text: lines.join('\n'),
+    markup: keyboard.length ? { inline_keyboard: keyboard } : null,
+  };
 }
 
 async function loadState(env) {
@@ -229,9 +239,10 @@ async function saveDownloads(env, downloads) {
   });
 }
 
-async function sendMessage(env, chatId, text, markup) {
-  const payload = { chat_id: String(chatId), text: text };
+async function sendMessage(env, chatId, text, markup, parseMode) {
+  const payload = { chat_id: String(chatId), text: text, disable_web_page_preview: true };
   if (markup) payload.reply_markup = markup;
+  if (parseMode) payload.parse_mode = parseMode;
   const r = await fetch('https://api.telegram.org/bot' + env.TELEGRAM_TOKEN + '/sendMessage', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -245,9 +256,10 @@ async function sendMessage(env, chatId, text, markup) {
   }
 }
 
-async function editMessageText(env, chatId, messageId, text, markup) {
-  const payload = { chat_id: String(chatId), message_id: messageId, text: text };
+async function editMessageText(env, chatId, messageId, text, markup, parseMode) {
+  const payload = { chat_id: String(chatId), message_id: messageId, text: text, disable_web_page_preview: true };
   if (markup) payload.reply_markup = markup;
+  if (parseMode) payload.parse_mode = parseMode;
   await fetch('https://api.telegram.org/bot' + env.TELEGRAM_TOKEN + '/editMessageText', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -369,13 +381,12 @@ async function handleCallback(cb, env) {
     return;
   }
 
-  // ورق زدن صفحات آخرین چپترها
   if (data.startsWith('chp:')) {
     const page = parseInt(data.slice(4), 10) || 1;
     const state = await loadState(env);
     const view = buildChaptersPage(state.series || {}, page);
     if (messageId) {
-      await editMessageText(env, chatId, messageId, view.text, view.markup);
+      await editMessageText(env, chatId, messageId, view.text, view.markup, 'HTML');
     }
     await answerCallback(env, cb.id);
     return;
@@ -747,7 +758,7 @@ async function processUpdate(update, env) {
     await sendMessage(env, chatId, 'You are unsubscribed.');
   } else if (command === '/chapters' || command === '/list') {
     const view = buildChaptersPage(seriesMap, 1);
-    await sendMessage(env, chatId, view.text, view.markup);
+    await sendMessage(env, chatId, view.text, view.markup, 'HTML');
   } else if (command === '/help') {
     let helpText = 'Commands:\n\n/menu\n/start\n/stop\n/chapters';
     if (isAdmin) helpText += '\n\nAdmin only:\n/admin\n/add Title | URL\n/remove key\n/poster key (send as photo caption)\n/testdl URL';
