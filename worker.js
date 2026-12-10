@@ -27,6 +27,18 @@ const STITCH_WIDTH_MARKUP = {
   ],
 };
 
+const FSTITCH_WIDTH_MARKUP = {
+  inline_keyboard: [
+    [{ text: '✨ عرض اصلی (پیشنهادی)', callback_data: 'fstitch:w:0' }],
+    [
+      { text: '800px', callback_data: 'fstitch:w:800' },
+      { text: '1000px', callback_data: 'fstitch:w:1000' },
+      { text: '1200px', callback_data: 'fstitch:w:1200' },
+    ],
+    [{ text: '❌ لغو', callback_data: 'fstitch:cancel' }],
+  ],
+};
+
 const BATCH_WIDTH_MARKUP = {
   inline_keyboard: [
     [{ text: '✨ عرض اصلی (پیشنهادی)', callback_data: 'batch:w:0' }],
@@ -42,6 +54,7 @@ const BATCH_WIDTH_MARKUP = {
 const BUTTON_MAP = {
   '📌 آخرین چپترها': '/chapters',
   '🔍 جستجو در کارها': '/searchwork',
+  '✂️ چسباندن فایل زیپ': '/stitchzip',
   '❓ راهنما': '/help',
   '⌨️ پنهان کردن منو': '/hide',
   '🛠 پنل مدیریت': '/admin',
@@ -58,7 +71,10 @@ function mainMenuKeyboard(isAdmin) {
       { text: '📌 آخرین چپترها', style: 'primary' },
       { text: '🔍 جستجو در کارها', style: 'primary' },
     ],
-    [{ text: '❓ راهنما' }],
+    [
+      { text: '✂️ چسباندن فایل زیپ', style: 'primary' },
+      { text: '❓ راهنما' },
+    ],
   ];
   if (isAdmin) {
     rows.push([{ text: '🛠 پنل مدیریت', style: 'primary' }]);
@@ -227,6 +243,56 @@ function buildChaptersPage(seriesMap, page) {
   };
 }
 
+function buildRemovePage(seriesMap, page) {
+  const entries = Object.entries(seriesMap || {});
+  if (entries.length === 0) {
+    return { text: 'هنوز مانگایی در لیست نیست.', markup: null };
+  }
+
+  const sorted = entries.sort(function (a, b) {
+    const tA = String((a[1] && a[1].title) || a[0]).toLowerCase();
+    const tB = String((b[1] && b[1].title) || b[0]).toLowerCase();
+    return tA.localeCompare(tB);
+  });
+
+  const totalPages = Math.max(1, Math.ceil(sorted.length / CHAPTERS_PER_PAGE));
+  const curPage = Math.min(Math.max(1, page || 1), totalPages);
+  const start = (curPage - 1) * CHAPTERS_PER_PAGE;
+  const slice = sorted.slice(start, start + CHAPTERS_PER_PAGE);
+
+  const lines = [
+    '➖ <b>حذف مانگا (' + sorted.length + ' مورد)</b>',
+    'صفحه ' + curPage + ' از ' + totalPages + ' • برای کپی دستور روی آن بزنید:',
+    '',
+  ];
+
+  slice.forEach(function (pair, i) {
+    const key = pair[0];
+    const item = pair[1] || {};
+    const num = start + i + 1;
+    const title = escapeHtml(item.title || key);
+    lines.push('<b>' + num + '. ' + title + '</b>\n└ <code>/remove ' + escapeHtml(key) + '</code>');
+  });
+
+  const keyboard = [];
+  if (totalPages > 1) {
+    const navRow = [];
+    if (curPage > 1) {
+      navRow.push({ text: '◀️ قبلی', callback_data: 'remp:' + (curPage - 1) });
+    }
+    navRow.push({ text: curPage + ' / ' + totalPages, callback_data: 'noop' });
+    if (curPage < totalPages) {
+      navRow.push({ text: 'بعدی ▶️', callback_data: 'remp:' + (curPage + 1) });
+    }
+    keyboard.push(navRow);
+  }
+
+  return {
+    text: lines.join('\n'),
+    markup: keyboard.length ? { inline_keyboard: keyboard } : null,
+  };
+}
+
 async function loadState(env) {
   const r = await fetch('https://api.github.com/gists/' + env.GIST_ID, {
     headers: {
@@ -291,10 +357,11 @@ async function saveDownloads(env, downloads) {
   });
 }
 
-async function sendMessage(env, chatId, text, markup, parseMode) {
+async function sendMessage(env, chatId, text, markup, parseMode, replyToId) {
   const payload = { chat_id: String(chatId), text: text, disable_web_page_preview: true };
   if (markup) payload.reply_markup = markup;
   if (parseMode) payload.parse_mode = parseMode;
+  if (replyToId) payload.reply_to_message_id = replyToId;
   const r = await fetch('https://api.telegram.org/bot' + env.TELEGRAM_TOKEN + '/sendMessage', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -544,6 +611,21 @@ async function handleCallback(cb, env) {
     return;
   }
 
+  if (data.startsWith('remp:')) {
+    if (!isAdmin) {
+      await answerCallback(env, cb.id, 'Not allowed.', true);
+      return;
+    }
+    const page = parseInt(data.slice(5), 10) || 1;
+    const state = await loadState(env);
+    const view = buildRemovePage(state.series || {}, page);
+    if (messageId) {
+      await editMessageText(env, chatId, messageId, view.text, view.markup, 'HTML');
+    }
+    await answerCallback(env, cb.id);
+    return;
+  }
+
   // انتخاب کار از نتایج جستجو
   if (data.startsWith('wk:')) {
     const subKey = data.slice(3);
@@ -567,6 +649,64 @@ async function handleCallback(cb, env) {
       if (sent) return;
     }
     await sendMessage(env, chatId, cardText, markup);
+    return;
+  }
+
+  // چسباندن فایل زیپ فوروارد شده (بدون ذخیره در کش)
+  if (data === 'fstitch:cancel') {
+    await deleteMessage(env, chatId, messageId);
+    await answerCallback(env, cb.id, 'لغو شد');
+    return;
+  }
+
+  if (data.startsWith('fstitch:w:')) {
+    if (ADMIN_ONLY_DOWNLOAD && !isAdmin) {
+      await answerCallback(env, cb.id, 'این قابلیت فعلاً فقط برای مدیر فعال است.', true);
+      return;
+    }
+
+    const origDoc = cb.message && cb.message.reply_to_message && cb.message.reply_to_message.document;
+    if (!origDoc || !origDoc.file_id) {
+      await answerCallback(env, cb.id, 'فایل زیپ پیدا نشد. دوباره فوروارد کن.', true);
+      return;
+    }
+
+    if (!isAdmin) {
+      const downloads = await loadDownloads(env);
+      const now = Math.floor(Date.now() / 1000);
+      const cooldowns = (downloads._cooldowns && typeof downloads._cooldowns === 'object') ? downloads._cooldowns : {};
+      const waitLeft = USER_COOLDOWN_SEC - (now - (cooldowns[fromId] || 0));
+      if (waitLeft > 0) {
+        await answerCallback(env, cb.id, '⏳ لطفاً ' + waitLeft + ' ثانیه صبر کن و دوباره امتحان کن.', true);
+        return;
+      }
+      cooldowns[fromId] = now;
+      downloads._cooldowns = cooldowns;
+      await saveDownloads(env, downloads);
+    }
+
+    const width = data.split(':')[2] || '0';
+    const wLabel = width === '0' ? 'عرض اصلی' : (width + 'px');
+    const baseName = String(origDoc.file_name || 'Stitched').replace(/\.zip$/i, '').replace(/_/g, ' ').trim();
+
+    await answerCallback(env, cb.id, '✂️ درخواست چسباندن ثبت شد');
+    await deleteMessage(env, chatId, messageId);
+    const statusMsg = await sendMessage(env, chatId, '✂️ در حال چسباندن فایل زیپ (' + wLabel + ')...\nحدود ۲۰ تا ۴۰ ثانیه صبر کن.');
+
+    const res = await triggerDownloadWorkflow(env, {
+      url: 'tgfile:' + origDoc.file_id,
+      chatId: chatId,
+      seriesTitle: baseName,
+      chapterLabel: '',
+      cacheKey: '__nocache__',
+      stitchWidth: width,
+      cleanupMsgIds: statusMsg && statusMsg.message_id ? String(statusMsg.message_id) : '',
+    });
+
+    if (!res.ok) {
+      await deleteMessage(env, chatId, statusMsg && statusMsg.message_id);
+      await sendMessage(env, chatId, '❌ خطا در شروع چسباندن (کد ' + res.status + ')');
+    }
     return;
   }
 
@@ -878,6 +1018,35 @@ async function processUpdate(update, env) {
   const chatId = String(chat.id);
   const isAdmin = chatId === String(env.ADMIN_CHAT_ID);
 
+  // دریافت فایل زیپ (فوروارد یا ارسال مستقیم) برای چسباندن بدون کش
+  if (message.document) {
+    const doc = message.document;
+    const fname = String(doc.file_name || '').toLowerCase();
+    const mime = String(doc.mime_type || '').toLowerCase();
+    if (fname.endsWith('.zip') || mime === 'application/zip' || mime === 'application/x-zip-compressed') {
+      if (doc.file_size && doc.file_size > 20 * 1024 * 1024) {
+        await sendMessage(
+          env,
+          chatId,
+          '❌ حجم این فایل بیشتر از ۲۰ مگابایت است (تلگرام به ربات‌ها فقط تا ۲۰ مگابایت اجازه دانلود مستقیم می‌دهد).',
+          null,
+          null,
+          message.message_id
+        );
+        return;
+      }
+      await sendMessage(
+        env,
+        chatId,
+        '✂️ فایل زیپ دریافت شد.\nعرض خروجی برای چسباندن متوازن (بدون ذخیره در کش) رو انتخاب کن:',
+        FSTITCH_WIDTH_MARKUP,
+        null,
+        message.message_id
+      );
+      return;
+    }
+  }
+
   const photos = message.photo || [];
   const posterId = photos.length > 0 ? photos[photos.length - 1].file_id : null;
 
@@ -902,6 +1071,15 @@ async function processUpdate(update, env) {
     return;
   }
 
+  if (command === '/stitchzip') {
+    await sendMessage(
+      env,
+      chatId,
+      '✂️ هر فایل ZIP (تا ۲۰ مگابایت) رو از هر گروه یا کانالی به اینجا فوروارد کن یا مستقیم بفرست تا بدون ذخیره در کش برات متوازن بچسبونم.'
+    );
+    return;
+  }
+
   if (command === '/searchwork') {
     const downloads = await loadDownloads(env);
     const ws = (downloads._worksearch && typeof downloads._worksearch === 'object') ? downloads._worksearch : {};
@@ -913,17 +1091,14 @@ async function processUpdate(update, env) {
     return;
   }
 
-  // پردازش ورودی‌های متنی (سرچ چپتر تکی/گروهی یا جستجو در کارها)
   if (!text.startsWith('/')) {
     const downloads = await loadDownloads(env);
     const now = Math.floor(Date.now() / 1000);
 
-    // ۱. اگر منتظر شماره یا بازه چپتر هستیم
     const pendingCh = downloads._search && downloads._search[chatId];
     if (pendingCh && (now - (pendingCh.updated_at || 0)) < 600) {
       const norm = normalizeDigits(text).trim();
 
-      // بازه گروهی مثل 1-10 یا 1 تا 10
       const rangeMatch = norm.match(/^(\d+)\s*(?:-|–|—|تا|to)\s*(\d+)$/i);
       if (rangeMatch) {
         let start = parseInt(rangeMatch[1], 10);
@@ -964,7 +1139,6 @@ async function processUpdate(update, env) {
         return;
       }
 
-      // چپتر تکی
       const numMatch = norm.match(/^(?:(?:chapter|ch|چپتر)\s*)?(\d+(?:[.-]\d+)?)$/i);
       if (numMatch) {
         const chNum = numMatch[1];
@@ -981,7 +1155,6 @@ async function processUpdate(update, env) {
       }
     }
 
-    // ۲. اگر منتظر اسم کار برای جستجو هستیم
     const pendingWork = downloads._worksearch && downloads._worksearch[chatId];
     if (pendingWork && (now - (pendingWork.updated_at || 0)) < 600) {
       const q = text.toLowerCase();
@@ -1075,7 +1248,7 @@ async function processUpdate(update, env) {
     const view = buildChaptersPage(seriesMap, 1);
     await sendMessage(env, chatId, view.text, view.markup, 'HTML');
   } else if (command === '/help') {
-    let helpText = 'Commands:\n\n/menu\n/start\n/stop\n/chapters\n/searchwork';
+    let helpText = 'Commands:\n\n/menu\n/start\n/stop\n/chapters\n/searchwork\n/stitchzip';
     if (isAdmin) helpText += '\n\nAdmin only:\n/admin\n/add Title | URL\n/remove key\n/poster key (send as photo caption)\n/testdl URL';
     await sendMessage(env, chatId, helpText);
   } else if (command === '/addhelp') {
@@ -1083,8 +1256,8 @@ async function processUpdate(update, env) {
     await sendMessage(env, chatId, 'To add a manga:\n\n/add Title | URL\n\nTo add with poster, send a photo with that text as caption.');
   } else if (command === '/removehelp') {
     if (!isAdmin) { await sendMessage(env, chatId, 'Not allowed.'); return; }
-    const keys = Object.keys(seriesMap).join('\n') || '(empty)';
-    await sendLong(env, chatId, 'To remove:\n\n/remove key\n\nKeys:\n\n' + keys);
+    const view = buildRemovePage(seriesMap, 1);
+    await sendMessage(env, chatId, view.text, view.markup, 'HTML');
   } else if (command === '/posterhelp') {
     if (!isAdmin) { await sendMessage(env, chatId, 'Not allowed.'); return; }
     const lines = Object.keys(seriesMap).map(function (k) {
