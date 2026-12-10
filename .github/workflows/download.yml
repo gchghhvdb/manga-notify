@@ -37,6 +37,11 @@ on:
         required: false
         default: ""
         type: string
+      cleanup_msg_ids:
+        description: "Comma-separated message IDs to delete after delivery"
+        required: false
+        default: ""
+        type: string
 
 jobs:
   download:
@@ -70,6 +75,7 @@ jobs:
           CACHE_KEY: ${{ inputs.cache_key }}
           STITCH_WIDTH: ${{ inputs.stitch_width }}
           SOURCE_CACHE_KEY: ${{ inputs.source_cache_key }}
+          CLEANUP_MSG_IDS: ${{ inputs.cleanup_msg_ids }}
 
       - name: Install stealth browser (fallback only)
         if: steps.fast.outputs.need_browser == 'true'
@@ -92,3 +98,4 @@ jobs:
           CACHE_KEY: ${{ inputs.cache_key }}
           STITCH_WIDTH: ${{ inputs.stitch_width }}
           SOURCE_CACHE_KEY: ${{ inputs.source_cache_key }}
+          CLEANUP_MSG_IDS: ${{ inputs.cleanup_msg_ids }}
