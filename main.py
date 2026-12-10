@@ -34,31 +34,12 @@ CHAPTER_RE = re.compile(
 )
 
 PAID_RE = re.compile(
-    r"(?<![a-z])(?:lock(?:ed)?|coins?|premium|paywall|early[\s_-]*access|"
-    r"vip|paid|ch[\s_-]*price|coin[\s_-]*price|purchase|cost|price)(?![a-z])"
-    r"|asura\+|lucide-lock|fa-lock|fa-coins?|bi-lock|bi-coin|"
-    r"\U0001F512|\U0001FA99|\U0001F4B0|\U0001F48E|\U0001F451",
+    r"\b(?:lock(?:ed)?|coins?|premium|paywall|early\s*access)\b"
+    r"|asura\+|lucide-lock|fa-lock|\U0001F512|\U0001FA99",
     re.I,
 )
 
 OPEN_RE = re.compile(r"[\w-]*(?:unlock|lock[\w-]*open)[\w-]*", re.I)
-SHORTCUT_RE = re.compile(r"\b(?:new|first|latest)\s+chapter\b", re.I)
-HREF_ATTR_RE = re.compile(r'\bhref\s*=\s*["\'][^"\']*["\']', re.I)
-
-DOWNLOAD_SITES = (
-    "asura",
-    "omega",
-    "vortex",
-    "templetoons",
-    "hivetoons",
-    "thunderscans",
-    "rawkuma",
-    "asterscans",
-    "kingofshojo",
-    "gomuraw",
-    "naver.com",
-    "mangafire",
-)
 
 
 def norm(s):
@@ -67,71 +48,6 @@ def norm(s):
 
 def looks_paid(text):
     return bool(PAID_RE.search(OPEN_RE.sub(" ", str(text))))
-
-
-def has_coin_badge(el, chap_num):
-    if el is None:
-        return False
-    chap_str = str(chap_num).strip()
-    for tag in el.find_all(["span", "div", "p", "small", "b", "strong"]):
-        txt = norm(tag.get_text(" ", strip=True))
-        if re.fullmatch(r"\d{1,3}", txt) and txt != chap_str:
-            if tag.find(["svg", "i", "img"]):
-                return True
-            parent = tag.parent
-            if parent and parent.find(["svg", "i", "img"]):
-                p_txt = norm(parent.get_text(" ", strip=True))
-                if len(p_txt) <= 25:
-                    return True
-    for icon in el.find_all(["svg", "i", "img"]):
-        sib = icon.next_sibling
-        if sib and isinstance(sib, str):
-            m = re.fullmatch(r"\s*(\d{1,3})\s*", norm(sib))
-            if m and m.group(1) != chap_str:
-                return True
-        prev = icon.previous_sibling
-        if prev and isinstance(prev, str):
-            m = re.fullmatch(r"\s*(\d{1,3})\s*", norm(prev))
-            if m and m.group(1) != chap_str:
-                return True
-    return False
-
-
-def find_row_container(a):
-    li = a.find_parent("li")
-    if li and len(li.find_all("a")) <= 2:
-        return li
-    parent = a.parent
-    if parent and len(parent.find_all("a")) <= 2:
-        return parent
-    return a
-
-
-def is_shortcut_link(row_el, row_text):
-    if SHORTCUT_RE.search(row_text):
-        return True
-    el = row_el
-    for _ in range(3):
-        if not el or not getattr(el, "attrs", None):
-            break
-        cls = " ".join(el.get("class") or []).lower()
-        if any(x in cls for x in ("lastend", "inepcx", "first-chapter", "latest-chapter")):
-            return True
-        el = el.parent
-    return False
-
-
-def can_search_chapter(url):
-    low = str(url or "").lower()
-    if "rawkuma" in low:
-        return False
-    if "naver.com" in low and re.search(r"([?&]no=)(\d+)", url, re.I):
-        return True
-    if re.search(r"(chapter|ch|ep)([-_/])(\d+(?:[.-]\d+)?)", url, re.I):
-        return True
-    if re.search(r"/(\d+(?:[.-]\d+)?)(/?)(?=$|[?#])", url):
-        return True
-    return False
 
 
 def load_state():
@@ -226,16 +142,24 @@ def tg_post(method, payload):
     return "error"
 
 
+DOWNLOAD_SITES = (
+    "asura",
+    "omega",
+    "vortex",
+    "templetoons",
+)
+
+
 def chapter_buttons(url):
     rows = [
         [{"text": "📖 مطالعه", "url": url}]
     ]
     host = urlparse(url).netloc.lower()
     if any(site in host for site in DOWNLOAD_SITES):
-        action_row = [{"text": "📥 دانلود چپتر", "callback_data": "dl:asura"}]
-        if can_search_chapter(url):
-            action_row.append({"text": "🔍 سرچ چپتر", "callback_data": "search:ch"})
-        rows.append(action_row)
+        rows.append([
+            {"text": "📥 دانلود چپتر", "callback_data": "dl:asura"},
+            {"text": "🔍 سرچ چپتر", "callback_data": "search:ch"},
+        ])
     return {"inline_keyboard": rows}
 
 
@@ -294,36 +218,22 @@ def parse_chapters(html, base_url, free_only=True):
         low = href.lower()
         if slug and len(slug) >= 4 and slug not in low and "chapter" not in low:
             continue
-        row_el = find_row_container(a)
-        row_text = norm(row_el.get_text(" ", strip=True))
+        parent_text = a.parent.get_text(" ", strip=True) if a.parent else ""
+        row_text = norm(a.get_text(" ", strip=True) + " " + parent_text)
         m = CHAPTER_RE.search(row_text) or CHAPTER_RE.search(href)
         if not m:
             continue
         num = m.group(1)
-        full_url = urljoin(base_url, href)
-        row_html = HREF_ATTR_RE.sub("", str(row_el))
-        paid = looks_paid(row_html) or has_coin_badge(row_el, num)
-        shortcut = is_shortcut_link(row_el, row_text)
-        cands.append((float(num), num, full_url, paid, shortcut))
+        row_html = str(a) + " " + (str(a.parent) if a.parent else "")
+        cands.append((float(num), num, urljoin(base_url, href), looks_paid(row_html)))
 
     if not cands:
         return None
 
-    paid_nums = {c[0] for c in cands if c[3]}
-    paid_urls = {c[2].rstrip("/") for c in cands if c[3]}
+    if free_only and any(not c[3] for c in cands):
+        cands = [c for c in cands if not c[3]]
 
-    normalized = []
-    for fnum, num, full_url, paid, shortcut in cands:
-        is_paid = paid or (fnum in paid_nums) or (full_url.rstrip("/") in paid_urls)
-        normalized.append((fnum, num, full_url, is_paid, shortcut))
-
-    non_shortcuts = [c for c in normalized if not c[4]]
-    pool = non_shortcuts if non_shortcuts else normalized
-
-    if free_only and any(not c[3] for c in pool):
-        pool = [c for c in pool if not c[3]]
-
-    best = max(pool, key=lambda x: x[0])
+    best = max(cands, key=lambda x: x[0])
     return {"chapter": f"Chapter {best[1]}", "url": best[2]}
 
 
