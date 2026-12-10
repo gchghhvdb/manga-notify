@@ -353,7 +353,6 @@ def fetch_browser_data(url):
 
         html = page.content()
         cookies = {c["name"]: c["value"] for c in page.context.cookies()}
-        page.close()
 
         print(f"[browser] title={title[:80]}, total_imgs={js_info['total']}, wide_imgs={len(js_info['wide'])}")
         wide_clean = dedupe_keep_order([u for u in js_info["wide"] if not BAD_URL_RE.search(u)])
@@ -361,7 +360,38 @@ def fetch_browser_data(url):
             best = pick_best_cluster(wide_clean)
             if len(best) >= 2:
                 wide_clean = best
-        return html, wide_clean, cookies
+
+        target_urls = wide_clean if len(wide_clean) >= 2 else (extract_json_pages(html) or extract_dom_images(html, url))
+        browser_images = []
+
+        # دانلود مستقیم عکس‌ها با خود سشن مرورگر (برای سایت‌هایی مثل Templetoons)
+        if len(target_urls) >= 2:
+            parsed_ref = urlparse(url)
+            req_headers = {
+                "Referer": url,
+                "Origin": f"{parsed_ref.scheme}://{parsed_ref.netloc}",
+                "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+            }
+            for idx, img_url in enumerate(target_urls, start=1):
+                for attempt in range(2):
+                    try:
+                        resp = page.context.request.get(img_url, headers=req_headers, timeout=30000)
+                        if resp.status == 200:
+                            body = resp.body()
+                            if len(body) >= 3000 and not body[:20].lstrip().lower().startswith((b"<!doctype", b"<html")):
+                                ctype = (resp.headers.get("content-type") or "").split(";")[0].strip().lower()
+                                ext = MIME_EXT.get(ctype) or Path(urlparse(img_url).path).suffix.lower() or ".jpg"
+                                if ext not in (".jpg", ".jpeg", ".png", ".webp", ".avif"):
+                                    ext = ".jpg"
+                                browser_images.append((f"{idx:03d}{ext}", body))
+                                break
+                    except Exception:
+                        pass
+                    time.sleep(0.5)
+            print(f"[browser] downloaded {len(browser_images)}/{len(target_urls)} images via browser context.")
+
+        page.close()
+        return html, target_urls, cookies, browser_images
 
 
 def download_all_images(img_urls, referer, cookies=None):
@@ -551,7 +581,6 @@ def main():
 
     images = None
 
-    # در حالت چسباندن، اول سعی می‌کنیم مستقیم از فایل زیپ تلگرام بگیریم (بدون نیاز به سایت)
     if is_stitch and SOURCE_CACHE_KEY:
         src_entry = downloads.get(SOURCE_CACHE_KEY)
         if isinstance(src_entry, dict) and src_entry.get("file_ids"):
@@ -560,7 +589,6 @@ def main():
             if images:
                 print(f"[stitch] loaded {len(images)} images directly from Telegram.")
 
-    # اگر از تلگرام نگرفتیم (یا دانلود معمولی است)، از لینک سایت دانلود می‌کنیم
     if not images:
         if not CHAPTER_URL.startswith("http"):
             if cache_key in downloads and downloads[cache_key].get("status") == "pending":
@@ -571,18 +599,16 @@ def main():
 
         cookies = None
         img_urls = []
+        browser_images = []
+
         if use_browser:
-            html, wide_imgs, cookies = fetch_browser_data(CHAPTER_URL)
-            if len(wide_imgs) >= 2:
-                img_urls = wide_imgs
-            elif html:
-                img_urls = extract_json_pages(html) or extract_dom_images(html, CHAPTER_URL)
+            html, img_urls, cookies, browser_images = fetch_browser_data(CHAPTER_URL)
         else:
             html = fetch_html_fast(CHAPTER_URL)
             if html:
                 img_urls = extract_json_pages(html) or extract_dom_images(html, CHAPTER_URL)
 
-        if len(img_urls) < 2:
+        if len(img_urls) < 2 and len(browser_images) < 2:
             if not use_browser:
                 print("Fast method did not find enough images; triggering browser fallback.")
                 set_github_output("need_browser", "true")
@@ -593,8 +619,12 @@ def main():
             send_message(CHAT_ID, "❌ نتوانستم صفحات این چپتر را استخراج کنم.")
             sys.exit(1)
 
-        print(f"Found {len(img_urls)} chapter pages.")
-        images = download_all_images(img_urls, CHAPTER_URL, cookies=cookies)
+        if len(browser_images) >= 2:
+            images = browser_images
+        else:
+            print(f"Found {len(img_urls)} chapter pages.")
+            images = download_all_images(img_urls, CHAPTER_URL, cookies=cookies)
+
         if len(images) < 2:
             if cache_key in downloads and downloads[cache_key].get("status") == "pending":
                 del downloads[cache_key]
@@ -636,7 +666,6 @@ def main():
         print(f"Done stitching! Sent {len(file_ids)} ZIP part(s) with {len(stitched_imgs)} pages.")
         return
 
-    # حالت دانلود معمولی (خام)
     file_ids = []
     with tempfile.TemporaryDirectory() as tmp_dir:
         zip_paths = build_zip_parts(images, base_name, tmp_dir)
