@@ -166,11 +166,16 @@ def guess_title_from_url(url):
     series_part = ""
     chap_part = ""
     for i, part in enumerate(parts):
-        if part.lower() in ("series", "comics", "comic", "manga") and i + 1 < len(parts):
+        low = part.lower()
+        if low in ("series", "comics", "comic", "manga") and i + 1 < len(parts):
             raw = re.sub(r"-[0-9a-f]{6,}$", "", parts[i + 1], flags=re.I)
             series_part = raw.replace("-", " ").title()
-        elif part.lower() in ("chapter", "ch") and i + 1 < len(parts):
+        elif low in ("chapter", "ch", "ep") and i + 1 < len(parts):
             chap_part = f"Chapter {parts[i + 1]}"
+        else:
+            m = re.search(r"(?:chapter|ch|ep)[-_]?(\d+(?:[.-]\d+)?)", low)
+            if m:
+                chap_part = f"Chapter {m.group(1)}"
     return series_part or "Manga", chap_part or "Chapter"
 
 
@@ -609,6 +614,12 @@ def main():
             images = fetch_images_from_telegram(src_entry["file_ids"])
             if images:
                 print(f"[stitch] loaded {len(images)} images directly from Telegram.")
+
+    if is_stitch and not images and CHAPTER_URL.startswith("tgfile:"):
+        direct_fid = CHAPTER_URL[len("tgfile:"):].strip()
+        if direct_fid:
+            print("[stitch] trying direct Telegram file_id...")
+            images = fetch_images_from_telegram([direct_fid])
 
     if not images:
         if not CHAPTER_URL.startswith("http"):
