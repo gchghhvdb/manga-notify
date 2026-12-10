@@ -687,6 +687,171 @@ def extract_mangafire_on_page(page, url, captured):
     return html, [], cookies, images
 
 
+def fetch_hivetoon_in_browser(page, target_urls, captured):
+    browser_images = []
+    for idx, img_url in enumerate(target_urls, start=1):
+        if img_url in captured:
+            ctype, body = captured[img_url]
+            ext = MIME_EXT.get(ctype) or Path(urlparse(img_url).path).suffix.lower() or ".jpg"
+            if ext not in (".jpg", ".jpeg", ".png", ".webp", ".avif"):
+                ext = ".jpg"
+            browser_images.append((f"{idx:03d}{ext}", body))
+    if len(browser_images) >= 2:
+        print(f"[browser][hivetoon] captured {len(browser_images)}/{len(target_urls)} directly.")
+        return browser_images
+
+    print("[browser][hivetoon] opening storage host directly for Turnstile clearance...")
+    safe_goto(page, target_urls[0], timeout=45000)
+
+    cleared = False
+    for attempt in range(1, 8):
+        page.wait_for_timeout(4500)
+        try:
+            state = page.evaluate(
+                """() => {
+                    const img = document.querySelector('img');
+                    const imgLoaded = !!(img && img.complete && img.naturalWidth >= 250);
+                    return {
+                        title: document.title || '',
+                        ctype: document.contentType || '',
+                        imgLoaded,
+                    };
+                }"""
+            )
+        except Exception:
+            state = {"title": "", "ctype": "", "imgLoaded": False}
+
+        cookie_names = [c["name"] for c in page.context.cookies()]
+        has_cf = "cf_clearance" in cookie_names
+        title_low = (state.get("title") or "").lower()
+        ctype_low = (state.get("ctype") or "").lower()
+        is_challenge = (
+            "just a moment" in title_low
+            or "attention required" in title_low
+            or "security" in title_low
+        )
+
+        print(
+            f"[browser][hivetoon] attempt {attempt}/7: "
+            f"title={state.get('title', '')[:45]} ctype={ctype_low} "
+            f"imgLoaded={state.get('imgLoaded')} cf_clearance={has_cf}"
+        )
+
+        if ctype_low.startswith("image/") or state.get("imgLoaded") or (has_cf and not is_challenge):
+            cleared = True
+            break
+
+        clicked = False
+        for frame in page.frames:
+            f_url = (frame.url or "").lower()
+            if "challenges.cloudflare.com" in f_url or "turnstile" in f_url:
+                try:
+                    el = frame.frame_element()
+                    box = el.bounding_box()
+                    if box and box["width"] > 10 and box["height"] > 10:
+                        cx = box["x"] + min(30.0, box["width"] * 0.2)
+                        cy = box["y"] + box["height"] / 2.0
+                        page.mouse.move(cx - 25, cy - 10, steps=8)
+                        page.mouse.move(cx, cy, steps=12)
+                        page.wait_for_timeout(300)
+                        page.mouse.click(cx, cy)
+                        clicked = True
+                        print(f"[browser][hivetoon] clicked turnstile frame at ({int(cx)}, {int(cy)})")
+                        break
+                except Exception as e:
+                    print(f"[browser][hivetoon] frame click err: {str(e)[:60]}")
+
+        if not clicked:
+            try:
+                box = page.evaluate(
+                    """() => {
+                        const sels = [
+                            'iframe[src*="challenges.cloudflare.com"]',
+                            'iframe[src*="turnstile"]',
+                            '.cf-turnstile',
+                            '#turnstile-wrapper',
+                            'input[name="cf-turnstile-response"]',
+                        ];
+                        for (const s of sels) {
+                            const el = document.querySelector(s);
+                            if (el) {
+                                const target = el.tagName === 'INPUT' && el.parentElement ? el.parentElement : el;
+                                const r = target.getBoundingClientRect();
+                                if (r.width > 10 && r.height > 10) {
+                                    return { x: r.x, y: r.y, width: r.width, height: r.height };
+                                }
+                            }
+                        }
+                        return null;
+                    }"""
+                )
+                if box:
+                    cx = box["x"] + min(30.0, box["width"] * 0.2)
+                    cy = box["y"] + box["height"] / 2.0
+                    page.mouse.move(cx - 20, cy - 8, steps=8)
+                    page.mouse.move(cx, cy, steps=12)
+                    page.wait_for_timeout(300)
+                    page.mouse.click(cx, cy)
+                    print(f"[browser][hivetoon] clicked turnstile box at ({int(cx)}, {int(cy)})")
+            except Exception as e:
+                print(f"[browser][hivetoon] box click err: {str(e)[:60]}")
+
+    print(f"[browser][hivetoon] clearance_passed={cleared}, fetching {len(target_urls)} images in-page...")
+    browser_images = []
+    for idx, img_url in enumerate(target_urls, start=1):
+        if img_url in captured:
+            ctype, body = captured[img_url]
+            ext = MIME_EXT.get(ctype) or Path(urlparse(img_url).path).suffix.lower() or ".jpg"
+            if ext not in (".jpg", ".jpeg", ".png", ".webp", ".avif"):
+                ext = ".jpg"
+            browser_images.append((f"{idx:03d}{ext}", body))
+            continue
+
+        try:
+            res = page.evaluate(
+                """async (u) => {
+                    try {
+                        const r = await fetch(u, { credentials: 'include', cache: 'no-store' });
+                        const ctype = (r.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+                        if (!r.ok) return { ok: false, status: r.status, ctype };
+                        const buf = await r.arrayBuffer();
+                        if (buf.byteLength < 3000) return { ok: false, status: r.status, ctype, size: buf.byteLength };
+                        const bytes = new Uint8Array(buf);
+                        let bin = '';
+                        const chunk = 0x4000;
+                        for (let i = 0; i < bytes.length; i += chunk) {
+                            bin += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+                        }
+                        return { ok: true, ctype, b64: btoa(bin) };
+                    } catch (e) {
+                        return { ok: false, err: String(e) };
+                    }
+                }""",
+                img_url,
+            )
+        except Exception as e:
+            res = {"ok": False, "err": str(e)[:80]}
+
+        if res and res.get("ok") and res.get("b64"):
+            body = base64.b64decode(res["b64"])
+            if len(body) >= 3000 and not body[:20].lstrip().lower().startswith((b"<!doctype", b"<html")):
+                ctype = res.get("ctype") or ""
+                ext = MIME_EXT.get(ctype) or Path(urlparse(img_url).path).suffix.lower() or ".jpg"
+                if ext not in (".jpg", ".jpeg", ".png", ".webp", ".avif"):
+                    ext = ".jpg"
+                browser_images.append((f"{idx:03d}{ext}", body))
+                continue
+
+        if idx <= 2:
+            print(f"[browser][hivetoon] in-page fetch {idx} failed: {res}")
+        if idx >= 2 and len(browser_images) == 0:
+            print("[browser][hivetoon] first 2 in-page fetches failed; stopping.")
+            break
+
+    print(f"[browser][hivetoon] collected {len(browser_images)}/{len(target_urls)} images.")
+    return browser_images
+
+
 def fetch_browser_on_page(page, url):
     captured = {}
 
@@ -754,6 +919,14 @@ def fetch_browser_on_page(page, url):
         target_urls = wide_clean if len(wide_clean) >= 2 else (extract_json_pages(html) or extract_dom_images(html, url))
         browser_images = []
 
+        if len(target_urls) >= 2 and (
+            "hivetoon" in urlparse(url).netloc.lower()
+            or "hivetoon" in target_urls[0].lower()
+        ):
+            browser_images = fetch_hivetoon_in_browser(page, target_urls, captured)
+            cookies = {c["name"]: c["value"] for c in page.context.cookies()}
+            return html, target_urls, cookies, browser_images
+
         if len(target_urls) >= 2:
             parsed_ref = urlparse(url)
             req_headers = {
@@ -792,33 +965,6 @@ def fetch_browser_on_page(page, url):
                         pass
                     time.sleep(0.5)
             print(f"[browser] collected {len(browser_images)}/{len(target_urls)} images.")
-
-            if "hivetoon" in parsed_ref.netloc.lower() and len(browser_images) < 2:
-                try:
-                    print("[browser][hivetoon] opening storage host directly for clearance...")
-                    safe_goto(page, target_urls[0], timeout=45000)
-                    page.wait_for_timeout(6000)
-                    browser_images = []
-                    for idx, img_url in enumerate(target_urls, start=1):
-                        try:
-                            resp = page.context.request.get(
-                                img_url,
-                                headers={"Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8"},
-                                timeout=30000,
-                            )
-                            if resp.status == 200:
-                                body = resp.body()
-                                if len(body) >= 3000 and not body[:20].lstrip().lower().startswith((b"<!doctype", b"<html")):
-                                    ctype = (resp.headers.get("content-type") or "").split(";")[0].strip().lower()
-                                    ext = MIME_EXT.get(ctype) or Path(urlparse(img_url).path).suffix.lower() or ".jpg"
-                                    if ext not in (".jpg", ".jpeg", ".png", ".webp", ".avif"):
-                                        ext = ".jpg"
-                                    browser_images.append((f"{idx:03d}{ext}", body))
-                        except Exception:
-                            pass
-                    print(f"[browser][hivetoon] after clearance: {len(browser_images)}/{len(target_urls)}")
-                except Exception as e:
-                    print(f"[browser][hivetoon] clearance error: {e}")
 
         return html, target_urls, cookies, browser_images
     finally:
