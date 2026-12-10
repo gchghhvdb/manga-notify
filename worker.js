@@ -3,6 +3,24 @@ const DOWNLOADS_FILE = 'downloads.json';
 const USER_COOLDOWN_SEC = 120; // فاصله مجاز بین دو دانلود تازه برای هر کاربر (ثانیه)
 const MAX_CONCURRENT_DOWNLOADS = 2; // حداکثر تعداد دانلود همزمان در کل ربات
 
+const STITCH_BUTTON_MARKUP = {
+  inline_keyboard: [
+    [{ text: '✂️ چسباندن متوازن (10000px)', callback_data: 'stitch:menu' }],
+  ],
+};
+
+const STITCH_WIDTH_MARKUP = {
+  inline_keyboard: [
+    [{ text: '✨ عرض اصلی (پیشنهادی)', callback_data: 'stitch:w:0' }],
+    [
+      { text: '800px', callback_data: 'stitch:w:800' },
+      { text: '1000px', callback_data: 'stitch:w:1000' },
+      { text: '1200px', callback_data: 'stitch:w:1200' },
+    ],
+    [{ text: '🔙 بازگشت', callback_data: 'stitch:back' }],
+  ],
+};
+
 const BUTTON_MAP = {
   '📌 آخرین چپترها': '/chapters',
   '🔔 عضویت': '/start',
@@ -146,13 +164,26 @@ async function sendMessage(env, chatId, text, markup) {
   });
 }
 
-async function sendDocumentById(env, chatId, fileId, caption) {
+async function sendDocumentById(env, chatId, fileId, caption, markup) {
   const payload = { chat_id: String(chatId), document: fileId };
   if (caption) payload.caption = caption;
+  if (markup) payload.reply_markup = markup;
   await fetch('https://api.telegram.org/bot' + env.TELEGRAM_TOKEN + '/sendDocument', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
+  });
+}
+
+async function editMessageReplyMarkup(env, chatId, messageId, markup) {
+  await fetch('https://api.telegram.org/bot' + env.TELEGRAM_TOKEN + '/editMessageReplyMarkup', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      chat_id: String(chatId),
+      message_id: messageId,
+      reply_markup: markup,
+    }),
   });
 }
 
@@ -220,11 +251,13 @@ async function triggerDownloadWorkflow(env, payload) {
       body: JSON.stringify({
         ref: 'main',
         inputs: {
-          chapter_url: payload.url,
+          chapter_url: payload.url || 'tg://cached',
           chat_id: String(payload.chatId),
           series_title: payload.seriesTitle || '',
           chapter_label: payload.chapterLabel || '',
           cache_key: payload.cacheKey || '',
+          stitch_width: payload.stitchWidth !== undefined ? String(payload.stitchWidth) : '',
+          source_cache_key: payload.sourceCacheKey || '',
         },
       }),
     }
@@ -235,7 +268,131 @@ async function handleCallback(cb, env) {
   const data = cb.data || '';
   const fromId = String((cb.from && cb.from.id) || '');
   const chatId = String((cb.message && cb.message.chat && cb.message.chat.id) || fromId);
+  const messageId = cb.message && cb.message.message_id;
   const isAdmin = fromId === String(env.ADMIN_CHAT_ID) || chatId === String(env.ADMIN_CHAT_ID);
+
+  // باز کردن منوی انتخاب عرض برای چسباندن
+  if (data === 'stitch:menu') {
+    if (messageId) {
+      await editMessageReplyMarkup(env, chatId, messageId, STITCH_WIDTH_MARKUP);
+    }
+    await answerCallback(env, cb.id, 'عرض خروجی رو انتخاب کن');
+    return;
+  }
+
+  // بازگشت به دکمه اصلی زیر فایل زیپ
+  if (data === 'stitch:back') {
+    if (messageId) {
+      await editMessageReplyMarkup(env, chatId, messageId, STITCH_BUTTON_MARKUP);
+    }
+    await answerCallback(env, cb.id);
+    return;
+  }
+
+  // اجرای چسباندن با عرض انتخابی
+  if (data.startsWith('stitch:w:')) {
+    if (ADMIN_ONLY_DOWNLOAD && !isAdmin) {
+      await answerCallback(env, cb.id, 'این قابلیت فعلاً فقط برای مدیر فعال است.', true);
+      return;
+    }
+
+    const width = data.split(':')[2] || '0';
+    const docId = cb.message && cb.message.document && cb.message.document.file_id;
+    if (!docId) {
+      await answerCallback(env, cb.id, 'فایل زیپ پیدا نشد.', true);
+      return;
+    }
+
+    if (messageId) {
+      await editMessageReplyMarkup(env, chatId, messageId, STITCH_BUTTON_MARKUP);
+    }
+
+    const downloads = await loadDownloads(env);
+    let srcKey = null;
+    let srcEntry = null;
+    for (const [k, v] of Object.entries(downloads)) {
+      if (!k.startsWith('_') && !k.includes('::stitch:') && v && Array.isArray(v.file_ids) && v.file_ids.includes(docId)) {
+        srcKey = k;
+        srcEntry = v;
+        break;
+      }
+    }
+
+    if (!srcKey || !srcEntry) {
+      await answerCallback(env, cb.id, 'اطلاعات این چپتر در کش پیدا نشد. یک‌بار دیگر دانلود چپتر را بزن.', true);
+      return;
+    }
+
+    const stitchKey = srcKey + '::stitch:' + width;
+    const entry = downloads[stitchKey];
+    const now = Math.floor(Date.now() / 1000);
+
+    if (entry && entry.status === 'done' && Array.isArray(entry.file_ids) && entry.file_ids.length > 0) {
+      await answerCallback(env, cb.id, '📤 در حال ارسال نسخه چسبیده...');
+      const total = entry.file_ids.length;
+      for (let i = 0; i < total; i++) {
+        const partNote = total > 1 ? ' (پارت ' + (i + 1) + ' از ' + total + ')' : '';
+        const cap = entry.title
+          ? '✂️ ' + entry.title + partNote + (entry.pages ? '\n🖼 ' + entry.pages + ' صفحه متوازن' : '')
+          : '';
+        await sendDocumentById(env, chatId, entry.file_ids[i], cap);
+      }
+      return;
+    }
+
+    if (entry && entry.status === 'pending' && (now - (entry.updated_at || 0)) < 300) {
+      await answerCallback(env, cb.id, '⏳ این نسخه هم‌اکنون در حال چسباندن است، کمی صبر کن.', true);
+      return;
+    }
+
+    const cooldowns = (downloads._cooldowns && typeof downloads._cooldowns === 'object') ? downloads._cooldowns : {};
+    if (!isAdmin) {
+      const lastReq = cooldowns[fromId] || 0;
+      const waitLeft = USER_COOLDOWN_SEC - (now - lastReq);
+      if (waitLeft > 0) {
+        await answerCallback(env, cb.id, '⏳ لطفاً ' + waitLeft + ' ثانیه صبر کن و دوباره امتحان کن.', true);
+        return;
+      }
+    }
+
+    let activeCount = 0;
+    for (const [k, v] of Object.entries(downloads)) {
+      if (!k.startsWith('_') && v && v.status === 'pending' && (now - (v.updated_at || 0)) < 300) {
+        activeCount++;
+      }
+    }
+    if (!isAdmin && activeCount >= MAX_CONCURRENT_DOWNLOADS) {
+      await answerCallback(env, cb.id, '⏳ ربات الان شلوغه. ۱ دقیقه دیگه دوباره بزن.', true);
+      return;
+    }
+
+    const wLabel = width === '0' ? 'عرض اصلی' : (width + 'px');
+    await answerCallback(env, cb.id, '✂️ درخواست چسباندن ثبت شد');
+    await sendMessage(env, chatId, '✂️ در حال چسباندن و تقسیم متوازن (' + wLabel + ')...\nحدود ۲۰ تا ۴۰ ثانیه صبر کن.');
+
+    cooldowns[fromId] = now;
+    downloads._cooldowns = cooldowns;
+    downloads[stitchKey] = { status: 'pending', updated_at: now };
+    await saveDownloads(env, downloads);
+
+    const titleParts = String(srcEntry.title || '').split(' - ');
+    const res = await triggerDownloadWorkflow(env, {
+      url: srcEntry.url || 'tg://cached',
+      chatId: chatId,
+      seriesTitle: titleParts[0] || '',
+      chapterLabel: titleParts.slice(1).join(' - ') || '',
+      cacheKey: stitchKey,
+      stitchWidth: width,
+      sourceCacheKey: srcKey,
+    });
+
+    if (!res.ok) {
+      delete downloads[stitchKey];
+      await saveDownloads(env, downloads);
+      await sendMessage(env, chatId, '❌ خطا در شروع چسباندن (کد ' + res.status + ')');
+    }
+    return;
+  }
 
   // دکمه سرچ چپتر
   if (data === 'search:ch') {
@@ -293,7 +450,7 @@ async function handleCallback(cb, env) {
       const cap = entry.title
         ? '📥 ' + entry.title + partNote + (entry.pages ? '\n🖼 ' + entry.pages + ' صفحه' : '')
         : '';
-      await sendDocumentById(env, chatId, entry.file_ids[i], cap);
+      await sendDocumentById(env, chatId, entry.file_ids[i], cap, STITCH_BUTTON_MARKUP);
     }
     return;
   }
@@ -303,7 +460,6 @@ async function handleCallback(cb, env) {
     return;
   }
 
-  // محدودیت زمانی برای هر کاربر (مدیر مستثنی است)
   const cooldowns = (downloads._cooldowns && typeof downloads._cooldowns === 'object') ? downloads._cooldowns : {};
   if (!isAdmin) {
     const lastReq = cooldowns[fromId] || 0;
@@ -314,7 +470,6 @@ async function handleCallback(cb, env) {
     }
   }
 
-  // محدودیت تعداد دانلود همزمان کل ربات
   let activeCount = 0;
   for (const [k, v] of Object.entries(downloads)) {
     if (!k.startsWith('_') && v && v.status === 'pending' && (now - (v.updated_at || 0)) < 300) {
@@ -380,7 +535,6 @@ async function processUpdate(update, env) {
   text = BUTTON_MAP[text] || text;
   const command = text.split(/[\s@]/)[0].toLowerCase();
 
-  // لغو حالت سرچ چپتر
   if (command === '/cancel') {
     const downloads = await loadDownloads(env);
     if (downloads._search && downloads._search[chatId]) {
@@ -391,7 +545,6 @@ async function processUpdate(update, env) {
     return;
   }
 
-  // دریافت شماره چپتر پس از کلیک روی دکمه سرچ چپتر
   if (!text.startsWith('/')) {
     const norm = normalizeDigits(text).trim();
     const numMatch = norm.match(/^(?:(?:chapter|ch|چپتر)\s*)?(\d+(?:[.-]\d+)?)$/i);
