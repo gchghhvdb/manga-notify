@@ -28,6 +28,7 @@ CACHE_KEY = os.environ.get("CACHE_KEY", "").strip()
 STITCH_WIDTH = os.environ.get("STITCH_WIDTH", "").strip()
 SOURCE_CACHE_KEY = os.environ.get("SOURCE_CACHE_KEY", "").strip()
 CLEANUP_MSG_IDS = os.environ.get("CLEANUP_MSG_IDS", "").strip()
+CHAPTER_RANGE = os.environ.get("CHAPTER_RANGE", "").strip()
 
 ADMIN_ONLY = False
 
@@ -35,7 +36,7 @@ DOWNLOADS_FILE = "downloads.json"
 MAX_ZIP_BYTES = 45 * 1024 * 1024
 MAX_CACHE_ENTRIES = 2000
 STITCH_TARGET_HEIGHT = 10000
-STITCH_JPEG_QUALITY = 93
+STITCH_JPEG_QUALITY = 92
 
 GIST_API = f"https://api.github.com/gists/{GIST_ID}"
 GIST_HEADERS = {
@@ -90,6 +91,26 @@ def normalize_cache_key(url):
     return f"{p.netloc.lower()}{p.path.rstrip('/')}"
 
 
+def build_chapter_url(base_url, ch_num):
+    clean_num = str(ch_num).strip()
+    if re.search(r"(chapter|ch|ep)([-_/])(\d+(?:[.-]\d+)?)", base_url, re.I):
+        return re.sub(
+            r"(chapter|ch|ep)([-_/])(\d+(?:[.-]\d+)?)",
+            lambda m: f"{m.group(1)}{m.group(2)}{clean_num}",
+            base_url,
+            count=1,
+            flags=re.I,
+        )
+    if re.search(r"/(\d+(?:[.-]\d+)?)(/?)(?=$|[?#])", base_url):
+        return re.sub(
+            r"/(\d+(?:[.-]\d+)?)(/?)(?=$|[?#])",
+            lambda m: f"/{clean_num}{m.group(2)}",
+            base_url,
+            count=1,
+        )
+    return None
+
+
 def natural_sort_key(text):
     return [int(t) if t.isdigit() else t.lower() for t in re.split(r"(\d+)", text)]
 
@@ -109,10 +130,7 @@ def load_downloads():
 def save_downloads(data):
     if len(data) > MAX_CACHE_ENTRIES:
         meta = {k: v for k, v in data.items() if k.startswith("_")}
-        regular = [
-            (k, v) for k, v in data.items()
-            if not k.startswith("_")
-        ]
+        regular = [(k, v) for k, v in data.items() if not k.startswith("_")]
         regular.sort(
             key=lambda kv: kv[1].get("updated_at", 0) if isinstance(kv[1], dict) else 0,
             reverse=True,
@@ -154,6 +172,15 @@ def delete_messages(chat_id, msg_ids_str):
             )
         except Exception:
             pass
+
+
+def send_document_by_id(chat_id, file_id, caption="", reply_markup=None):
+    payload = {"chat_id": str(chat_id), "document": file_id}
+    if caption:
+        payload["caption"] = caption
+    if reply_markup:
+        payload["reply_markup"] = reply_markup
+    requests.post(f"{TG_BASE}/sendDocument", json=payload, timeout=30)
 
 
 def send_document(chat_id, file_path, caption, reply_markup=None):
@@ -327,7 +354,11 @@ def extract_dom_images(html, base_url):
 
 
 def fetch_html_fast(url):
-    r = creq.get(url, headers=PAGE_HEADERS, impersonate="chrome124", timeout=30)
+    try:
+        r = creq.get(url, headers=PAGE_HEADERS, impersonate="chrome124", timeout=30)
+    except Exception as e:
+        print(f"[fast] error: {e}")
+        return None
     print(f"[fast] status={r.status_code}, len={len(r.text)}")
     if r.status_code != 200:
         return None
@@ -337,25 +368,22 @@ def fetch_html_fast(url):
     return r.text
 
 
-def fetch_browser_data(url):
-    from camoufox.sync_api import Camoufox
+def fetch_browser_on_page(page, url):
+    captured = {}
 
-    with Camoufox(headless=True, geoip=True) as browser:
-        page = browser.new_page()
-        captured = {}
+    def handle_response(resp):
+        try:
+            if resp.status == 200:
+                ctype = (resp.headers.get("content-type") or "").split(";")[0].strip().lower()
+                if ctype.startswith("image/") or IMG_EXT_RE.search(resp.url):
+                    body = resp.body()
+                    if len(body) >= 3000 and not body[:20].lstrip().lower().startswith((b"<!doctype", b"<html")):
+                        captured[resp.url] = (ctype, body)
+        except Exception:
+            pass
 
-        def handle_response(resp):
-            try:
-                if resp.status == 200:
-                    ctype = (resp.headers.get("content-type") or "").split(";")[0].strip().lower()
-                    if ctype.startswith("image/") or IMG_EXT_RE.search(resp.url):
-                        body = resp.body()
-                        if len(body) >= 3000 and not body[:20].lstrip().lower().startswith((b"<!doctype", b"<html")):
-                            captured[resp.url] = (ctype, body)
-            except Exception:
-                pass
-
-        page.on("response", handle_response)
+    page.on("response", handle_response)
+    try:
         page.goto(url, wait_until="domcontentloaded", timeout=60000)
         page.wait_for_timeout(6000)
 
@@ -434,8 +462,22 @@ def fetch_browser_data(url):
                     time.sleep(0.5)
             print(f"[browser] collected {len(browser_images)}/{len(target_urls)} images.")
 
-        page.close()
         return html, target_urls, cookies, browser_images
+    finally:
+        try:
+            page.remove_listener("response", handle_response)
+        except Exception:
+            pass
+
+
+def fetch_browser_data(url):
+    from camoufox.sync_api import Camoufox
+
+    with Camoufox(headless=True, geoip=True) as browser:
+        page = browser.new_page()
+        result = fetch_browser_on_page(page, url)
+        page.close()
+        return result
 
 
 def download_all_images(img_urls, referer, cookies=None):
@@ -477,7 +519,6 @@ def download_all_images(img_urls, referer, cookies=None):
 
 
 def fetch_images_from_telegram(file_ids):
-    """دانلود مستقیم فایل زیپ از تلگرام (برای فایل‌های زیر ۲۰ مگابایت)"""
     images = []
     for fid in file_ids:
         r = requests.get(f"{TG_BASE}/getFile", params={"file_id": fid}, timeout=30)
@@ -503,7 +544,6 @@ def fetch_images_from_telegram(file_ids):
 
 
 def stitch_images_balanced(images, target_width=0):
-    """چسباندن عمودی و تقسیم متوازن دقیقاً مشابه ابزار آفلاین (حدود ۱۰۰۰۰ پیکسل)"""
     pil_pages = []
     for _, raw in images:
         try:
@@ -598,29 +638,200 @@ def build_zip_parts(images, base_name, tmp_dir):
     return zip_paths
 
 
+def deliver_and_cache(downloads, ch_url, item_cache_key, title, chap, images, is_stitch, target_width):
+    base_name = clean_filename(f"{title}_{chap}")
+    if is_stitch:
+        stitched_imgs, final_w, _ = stitch_images_balanced(images, target_width=target_width)
+        w_tag = f"{final_w}px" if target_width > 0 else "orig"
+        out_base = f"{base_name}_stitched_{w_tag}"
+        file_ids = []
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            zip_paths = build_zip_parts(stitched_imgs, out_base, tmp_dir)
+            total_parts = len(zip_paths)
+            for i, zpath in enumerate(zip_paths, start=1):
+                part_note = f" (پارت {i} از {total_parts})" if total_parts > 1 else ""
+                caption = (
+                    f"✂️ {title}\n{chap}{part_note}\n"
+                    f"🖼 {len(stitched_imgs)} صفحه متوازن • عرض {final_w}px"
+                )
+                fid = send_document(CHAT_ID, zpath, caption)
+                file_ids.append(fid)
+
+        downloads[item_cache_key] = {
+            "status": "done",
+            "file_ids": file_ids,
+            "pages": len(stitched_imgs),
+            "title": f"{title} - {chap} (چسبیده {final_w}px)",
+            "updated_at": int(time.time()),
+        }
+        save_downloads(downloads)
+        return
+
+    file_ids = []
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        zip_paths = build_zip_parts(images, base_name, tmp_dir)
+        total_parts = len(zip_paths)
+        for i, zpath in enumerate(zip_paths, start=1):
+            part_note = f" (پارت {i} از {total_parts})" if total_parts > 1 else ""
+            caption = f"📥 {title}\n{chap}{part_note}\n🖼 {len(images)} صفحه"
+            fid = send_document(CHAT_ID, zpath, caption, reply_markup=STITCH_MARKUP)
+            file_ids.append(fid)
+
+    downloads[item_cache_key] = {
+        "status": "done",
+        "url": ch_url,
+        "file_ids": file_ids,
+        "pages": len(images),
+        "title": f"{title} - {chap}",
+        "updated_at": int(time.time()),
+    }
+    save_downloads(downloads)
+
+
+def send_cached_entry(entry, is_stitch):
+    fids = entry.get("file_ids") or []
+    total = len(fids)
+    for i, fid in enumerate(fids):
+        part_note = f" (پارت {i + 1} از {total})" if total > 1 else ""
+        if is_stitch:
+            cap = f"✂️ {entry.get('title', '')}{part_note}"
+            if entry.get("pages"):
+                cap += f"\n🖼 {entry['pages']} صفحه متوازن"
+            send_document_by_id(CHAT_ID, fid, cap)
+        else:
+            cap = f"📥 {entry.get('title', '')}{part_note}"
+            if entry.get("pages"):
+                cap += f"\n🖼 {entry['pages']} صفحه"
+            send_document_by_id(CHAT_ID, fid, cap, reply_markup=STITCH_MARKUP)
+
+
+def run_batch(use_browser, is_stitch, target_width):
+    m = re.match(r"^\s*(\d+)\s*-\s*(\d+)\s*$", CHAPTER_RANGE)
+    if not m:
+        send_message(CHAT_ID, "❌ فرمت بازه چپترها نامعتبر است.")
+        sys.exit(1)
+
+    start_ch, end_ch = int(m.group(1)), int(m.group(2))
+    if start_ch > end_ch:
+        start_ch, end_ch = end_ch, start_ch
+    ch_list = list(range(start_ch, end_ch + 1))[:15]
+
+    downloads = load_downloads()
+    guessed_series, _ = guess_title_from_url(CHAPTER_URL) if CHAPTER_URL.startswith("http") else ("Manga", "Chapter")
+    title = SERIES_TITLE or guessed_series
+
+    if not use_browser:
+        need_browser_chs = []
+        for ch_num in ch_list:
+            ch_url = build_chapter_url(CHAPTER_URL, str(ch_num))
+            if not ch_url:
+                continue
+            raw_key = normalize_cache_key(ch_url)
+            item_key = f"{raw_key}::stitch:{target_width}" if is_stitch else raw_key
+
+            cached = downloads.get(item_key)
+            if isinstance(cached, dict) and cached.get("status") == "done" and cached.get("file_ids"):
+                print(f"[batch] ch {ch_num} served from cache.")
+                send_cached_entry(cached, is_stitch)
+                time.sleep(0.4)
+                continue
+
+            images = None
+            if is_stitch:
+                raw_cached = downloads.get(raw_key)
+                if isinstance(raw_cached, dict) and raw_cached.get("status") == "done" and raw_cached.get("file_ids"):
+                    images = fetch_images_from_telegram(raw_cached["file_ids"])
+
+            if not images:
+                html = fetch_html_fast(ch_url)
+                if html:
+                    img_urls = extract_json_pages(html) or extract_dom_images(html, ch_url)
+                    if len(img_urls) >= 2:
+                        images = download_all_images(img_urls, ch_url)
+
+            if not images or len(images) < 2:
+                need_browser_chs.append(ch_num)
+                continue
+
+            deliver_and_cache(downloads, ch_url, item_key, title, f"Chapter {ch_num}", images, is_stitch, target_width)
+            time.sleep(0.5)
+
+        if need_browser_chs:
+            print(f"[batch] triggering browser fallback for chapters: {need_browser_chs}")
+            set_github_output("need_browser", "true")
+            return
+
+        if CACHE_KEY and CACHE_KEY in downloads:
+            del downloads[CACHE_KEY]
+            save_downloads(downloads)
+        delete_messages(CHAT_ID, CLEANUP_MSG_IDS)
+        return
+
+    # مرورگر (فقط یک‌بار باز می‌شود برای تمام چپترهای باقی‌مانده)
+    todo = []
+    for ch_num in ch_list:
+        ch_url = build_chapter_url(CHAPTER_URL, str(ch_num))
+        if not ch_url:
+            continue
+        raw_key = normalize_cache_key(ch_url)
+        item_key = f"{raw_key}::stitch:{target_width}" if is_stitch else raw_key
+        cached = downloads.get(item_key)
+        if not (isinstance(cached, dict) and cached.get("status") == "done" and cached.get("file_ids")):
+            todo.append((ch_num, ch_url, item_key))
+
+    failed_chs = []
+    if todo:
+        from camoufox.sync_api import Camoufox
+        with Camoufox(headless=True, geoip=True) as browser:
+            page = browser.new_page()
+            for ch_num, ch_url, item_key in todo:
+                try:
+                    _, img_urls, cookies, browser_images = fetch_browser_on_page(page, ch_url)
+                    images = browser_images if len(browser_images) >= 2 else (
+                        download_all_images(img_urls, ch_url, cookies=cookies) if len(img_urls) >= 2 else []
+                    )
+                    if len(images) < 2:
+                        failed_chs.append(ch_num)
+                        continue
+                    deliver_and_cache(downloads, ch_url, item_key, title, f"Chapter {ch_num}", images, is_stitch, target_width)
+                    time.sleep(0.5)
+                except Exception as e:
+                    print(f"[batch-browser] ch {ch_num} failed: {e}")
+                    failed_chs.append(ch_num)
+            page.close()
+
+    if CACHE_KEY and CACHE_KEY in downloads:
+        del downloads[CACHE_KEY]
+        save_downloads(downloads)
+    delete_messages(CHAT_ID, CLEANUP_MSG_IDS)
+
+    if failed_chs:
+        send_message(CHAT_ID, "⚠️ این چپترها پیدا یا دانلود نشدند: " + ", ".join(str(x) for x in failed_chs))
+
+
 def main():
     use_browser = "--browser" in sys.argv
     is_stitch = STITCH_WIDTH != ""
     target_width = int(STITCH_WIDTH) if is_stitch and STITCH_WIDTH.isdigit() else 0
 
-    if not CHAPTER_URL and not is_stitch:
-        print("CHAPTER_URL is empty.")
-        sys.exit(1)
-
     if ADMIN_ONLY and str(CHAT_ID) != ADMIN_CHAT_ID:
         send_message(CHAT_ID, "این قابلیت فعلاً فقط برای مدیر فعال است.")
         return
+
+    if CHAPTER_RANGE:
+        run_batch(use_browser, is_stitch, target_width)
+        return
+
+    if not CHAPTER_URL and not is_stitch:
+        print("CHAPTER_URL is empty.")
+        sys.exit(1)
 
     cache_key = CACHE_KEY or normalize_cache_key(CHAPTER_URL)
     downloads = load_downloads()
 
     cached = downloads.get(cache_key)
     if isinstance(cached, dict) and cached.get("status") == "done" and cached.get("file_ids"):
-        for fid in cached["file_ids"]:
-            payload = {"chat_id": str(CHAT_ID), "document": fid}
-            if not is_stitch:
-                payload["reply_markup"] = STITCH_MARKUP
-            requests.post(f"{TG_BASE}/sendDocument", json=payload, timeout=30)
+        send_cached_entry(cached, is_stitch)
         delete_messages(CHAT_ID, CLEANUP_MSG_IDS)
         return
 
@@ -686,61 +897,10 @@ def main():
     guessed_series, guessed_chap = guess_title_from_url(CHAPTER_URL) if CHAPTER_URL.startswith("http") else ("Manga", "Chapter")
     title = SERIES_TITLE or guessed_series
     chap = CHAPTER_LABEL or guessed_chap
-    base_name = clean_filename(f"{title}_{chap}")
 
-    if is_stitch:
-        print(f"[stitch] stitching {len(images)} images (target_width={target_width})...")
-        stitched_imgs, final_w, total_h = stitch_images_balanced(images, target_width=target_width)
-        w_tag = f"{final_w}px" if target_width > 0 else "orig"
-        out_base = f"{base_name}_stitched_{w_tag}"
-        file_ids = []
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            zip_paths = build_zip_parts(stitched_imgs, out_base, tmp_dir)
-            total_parts = len(zip_paths)
-            for i, zpath in enumerate(zip_paths, start=1):
-                part_note = f" (پارت {i} از {total_parts})" if total_parts > 1 else ""
-                caption = (
-                    f"✂️ {title}\n{chap}{part_note}\n"
-                    f"🖼 {len(stitched_imgs)} صفحه متوازن • عرض {final_w}px"
-                )
-                fid = send_document(CHAT_ID, zpath, caption)
-                file_ids.append(fid)
-
-        delete_messages(CHAT_ID, CLEANUP_MSG_IDS)
-
-        downloads[cache_key] = {
-            "status": "done",
-            "file_ids": file_ids,
-            "pages": len(stitched_imgs),
-            "title": f"{title} - {chap} (چسبیده {final_w}px)",
-            "updated_at": int(time.time()),
-        }
-        save_downloads(downloads)
-        print(f"Done stitching! Sent {len(file_ids)} ZIP part(s) with {len(stitched_imgs)} pages.")
-        return
-
-    file_ids = []
-    with tempfile.TemporaryDirectory() as tmp_dir:
-        zip_paths = build_zip_parts(images, base_name, tmp_dir)
-        total_parts = len(zip_paths)
-        for i, zpath in enumerate(zip_paths, start=1):
-            part_note = f" (پارت {i} از {total_parts})" if total_parts > 1 else ""
-            caption = f"📥 {title}\n{chap}{part_note}\n🖼 {len(images)} صفحه"
-            fid = send_document(CHAT_ID, zpath, caption, reply_markup=STITCH_MARKUP)
-            file_ids.append(fid)
-
+    deliver_and_cache(downloads, CHAPTER_URL, cache_key, title, chap, images, is_stitch, target_width)
     delete_messages(CHAT_ID, CLEANUP_MSG_IDS)
-
-    downloads[cache_key] = {
-        "status": "done",
-        "url": CHAPTER_URL,
-        "file_ids": file_ids,
-        "pages": len(images),
-        "title": f"{title} - {chap}",
-        "updated_at": int(time.time()),
-    }
-    save_downloads(downloads)
-    print(f"Done! Sent {len(file_ids)} ZIP part(s) with {len(images)} pages.")
+    print(f"Done! Delivered {title} - {chap}.")
 
 
 if __name__ == "__main__":
