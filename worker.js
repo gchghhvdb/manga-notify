@@ -6,6 +6,8 @@ const MAX_CONCURRENT_DOWNLOADS = 5;
 const MAX_BATCH_USER = 5;
 const MAX_BATCH_ADMIN = 10;
 const CHAPTERS_PER_PAGE = 8;
+const REQUESTS_PER_PAGE = 6;
+const MAX_STORED_REQUESTS = 50;
 
 const DOWNLOAD_SITES = [
   'asura',
@@ -64,10 +66,21 @@ const BATCH_WIDTH_MARKUP = {
   ],
 };
 
+const REQ_CONFIRM_MARKUP = {
+  inline_keyboard: [
+    [
+      { text: '✅ تایید و ارسال', callback_data: 'req:confirm' },
+      { text: '✏️ تغییر چپتر', callback_data: 'req:edit' },
+    ],
+    [{ text: '❌ لغو', callback_data: 'req:cancel' }],
+  ],
+};
+
 const BUTTON_MAP = {
   '📌 آخرین چپترها': '/chapters',
   '🔍 جستجو در کارها': '/searchwork',
   '✂️ چسباندن فایل زیپ': '/stitchzip',
+  '📬 اعلان درخواست‌ها': '/requests',
   '❓ راهنما': '/help',
   '⌨️ پنهان کردن منو': '/hide',
   '🛠 پنل مدیریت': '/admin',
@@ -79,6 +92,26 @@ const BUTTON_MAP = {
 };
 
 function mainMenuKeyboard(isAdmin) {
+  if (isAdmin) {
+    return {
+      keyboard: [
+        [
+          { text: '📌 آخرین چپترها', style: 'primary' },
+          { text: '🔍 جستجو در کارها', style: 'primary' },
+        ],
+        [
+          { text: '📬 اعلان درخواست‌ها', style: 'primary' },
+          { text: '❓ راهنما' },
+        ],
+        [
+          { text: '✂️ چسباندن فایل زیپ', style: 'primary' },
+          { text: '🛠 پنل مدیریت', style: 'primary' },
+        ],
+      ],
+      resize_keyboard: true,
+      is_persistent: false,
+    };
+  }
   const rows = [
     [
       { text: '📌 آخرین چپترها', style: 'primary' },
@@ -89,9 +122,6 @@ function mainMenuKeyboard(isAdmin) {
       { text: '❓ راهنما' },
     ],
   ];
-  if (isAdmin) {
-    rows.push([{ text: '🛠 پنل مدیریت', style: 'primary' }]);
-  }
   return { keyboard: rows, resize_keyboard: true, is_persistent: false };
 }
 
@@ -121,6 +151,28 @@ function batchChoiceMarkup(start, end) {
   };
 }
 
+function reqPromptMarkup(defaultChapter) {
+  const rows = [];
+  if (defaultChapter) {
+    rows.push([{ text: '✅ همین چپتر (' + defaultChapter + ')', callback_data: 'req:usecur' }]);
+  }
+  rows.push([{ text: '❌ لغو', callback_data: 'req:cancel' }]);
+  return { inline_keyboard: rows };
+}
+
+function formatUserDisplay(from) {
+  if (!from) return { name: 'کاربر', username: '' };
+  const full = [from.first_name, from.last_name].filter(Boolean).join(' ').trim();
+  return {
+    name: full || 'کاربر',
+    username: from.username ? '@' + from.username : '',
+  };
+}
+
+function makeRequestId() {
+  return Date.now().toString(36) + Math.floor(Math.random() * 1296).toString(36).padStart(2, '0');
+}
+
 function isDownloadableUrl(url) {
   try {
     const host = new URL(url).hostname.toLowerCase();
@@ -138,6 +190,8 @@ function chapterButtons(url) {
       actionRow.push({ text: '🔍 سرچ چپتر', callback_data: 'search:ch' });
     }
     rows.push(actionRow);
+  } else {
+    rows.push([{ text: '📩 درخواست آپلود به ادمین', callback_data: 'req:start' }]);
   }
   return { inline_keyboard: rows };
 }
@@ -258,6 +312,71 @@ function escapeHtml(str) {
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;');
+}
+
+function buildRequestsPage(requestsList, page) {
+  const list = Array.isArray(requestsList) ? requestsList.slice().reverse() : [];
+  if (list.length === 0) {
+    return { text: '📬 هیچ درخواست آپلودی در صف نیست.', markup: null };
+  }
+
+  const totalPages = Math.max(1, Math.ceil(list.length / REQUESTS_PER_PAGE));
+  const curPage = Math.min(Math.max(1, page || 1), totalPages);
+  const start = (curPage - 1) * REQUESTS_PER_PAGE;
+  const slice = list.slice(start, start + REQUESTS_PER_PAGE);
+
+  const lines = [
+    '📬 <b>اعلان درخواست‌های آپلود (' + list.length + ' مورد)</b>',
+    'صفحه ' + curPage + ' از ' + totalPages,
+    '',
+  ];
+
+  const keyboard = [];
+  let doneRow = [];
+
+  slice.forEach(function (req, i) {
+    const num = start + i + 1;
+    const title = escapeHtml(req.title || 'نامشخص');
+    const chap = escapeHtml(req.chapter || '-');
+    const who = escapeHtml(req.user_name || 'کاربر') +
+      (req.username ? ' (' + escapeHtml(req.username) + ')' : ' (ID: ' + escapeHtml(req.user_id || '-') + ')');
+    const linkPart = (req.url && String(req.url).startsWith('http'))
+      ? ' • <a href="' + escapeHtml(req.url) + '">لینک</a>'
+      : '';
+    lines.push('<b>' + num + '. ' + title + '</b> — ' + chap + linkPart + '\n└ 👤 ' + who);
+
+    doneRow.push({
+      text: '✅ انجام شد #' + num,
+      callback_data: 'req:del:' + req.id + ':' + curPage,
+    });
+    if (doneRow.length === 2) {
+      keyboard.push(doneRow);
+      doneRow = [];
+    }
+  });
+
+  if (doneRow.length > 0) {
+    keyboard.push(doneRow);
+  }
+
+  if (totalPages > 1) {
+    const navRow = [];
+    if (curPage > 1) {
+      navRow.push({ text: '◀️ قبلی', callback_data: 'reqp:' + (curPage - 1) });
+    }
+    navRow.push({ text: curPage + ' / ' + totalPages, callback_data: 'noop' });
+    if (curPage < totalPages) {
+      navRow.push({ text: 'بعدی ▶️', callback_data: 'reqp:' + (curPage + 1) });
+    }
+    keyboard.push(navRow);
+  }
+
+  keyboard.push([{ text: '🗑 پاک کردن همه درخواست‌ها', callback_data: 'req:clearall' }]);
+
+  return {
+    text: lines.join('\n'),
+    markup: { inline_keyboard: keyboard },
+  };
 }
 
 function buildChaptersPage(seriesMap, page, botUsername) {
@@ -793,6 +912,238 @@ async function handleCallback(cb, env) {
     return;
   }
 
+  if (data.startsWith('reqp:')) {
+    if (!isAdmin) {
+      await answerCallback(env, cb.id, 'Not allowed.', true);
+      return;
+    }
+    const page = parseInt(data.slice(5), 10) || 1;
+    const downloads = await loadDownloads(env);
+    const view = buildRequestsPage(downloads._requests || [], page);
+    if (messageId) {
+      await editMessageText(env, chatId, messageId, view.text, view.markup, 'HTML');
+    }
+    await answerCallback(env, cb.id);
+    return;
+  }
+
+  if (data === 'req:clearall') {
+    if (!isAdmin) {
+      await answerCallback(env, cb.id, 'Not allowed.', true);
+      return;
+    }
+    const downloads = await loadDownloads(env);
+    downloads._requests = [];
+    await saveDownloads(env, downloads);
+    if (messageId) {
+      await editMessageText(env, chatId, messageId, '📬 همه درخواست‌های آپلود پاک شدند.', null);
+    }
+    await answerCallback(env, cb.id, 'لیست پاک شد');
+    return;
+  }
+
+  if (data.startsWith('req:del:')) {
+    if (!isAdmin) {
+      await answerCallback(env, cb.id, 'Not allowed.', true);
+      return;
+    }
+    const parts = data.split(':');
+    const reqId = parts[2] || '';
+    const page = parseInt(parts[3], 10) || 1;
+    const downloads = await loadDownloads(env);
+    const list = Array.isArray(downloads._requests) ? downloads._requests : [];
+    downloads._requests = list.filter(function (r) { return r && r.id !== reqId; });
+    await saveDownloads(env, downloads);
+    const view = buildRequestsPage(downloads._requests, page);
+    if (messageId) {
+      await editMessageText(env, chatId, messageId, view.text, view.markup, 'HTML');
+    }
+    await answerCallback(env, cb.id, '✅ از لیست حذف شد');
+    return;
+  }
+
+  if (data.startsWith('req:done:')) {
+    if (!isAdmin) {
+      await answerCallback(env, cb.id, 'Not allowed.', true);
+      return;
+    }
+    const reqId = data.slice(9);
+    const downloads = await loadDownloads(env);
+    const list = Array.isArray(downloads._requests) ? downloads._requests : [];
+    const target = list.find(function (r) { return r && r.id === reqId; });
+    downloads._requests = list.filter(function (r) { return r && r.id !== reqId; });
+    await saveDownloads(env, downloads);
+    if (messageId && cb.message && cb.message.text) {
+      const linkUrl = (target && target.url) || extractButtonUrl(cb.message);
+      const keepMarkup = (linkUrl && String(linkUrl).startsWith('http'))
+        ? { inline_keyboard: [[{ text: '📖 مشاهده لینک', url: linkUrl }]] }
+        : null;
+      await editMessageText(
+        env,
+        chatId,
+        messageId,
+        cb.message.text + '\n\n✅ انجام شد و از لیست درخواست‌ها حذف شد.',
+        keepMarkup
+      );
+    }
+    await answerCallback(env, cb.id, '✅ انجام شد');
+    return;
+  }
+
+  if (data === 'req:start') {
+    const url = extractButtonUrl(cb.message);
+    const meta = extractChapterMeta(cb.message);
+    const title = meta.seriesTitle || 'این کار';
+    const defCh = meta.chapterLabel || '';
+    const userInfo = formatUserDisplay(cb.from);
+    const now = Math.floor(Date.now() / 1000);
+
+    const downloads = await loadDownloads(env);
+    const drafts = (downloads._req_draft && typeof downloads._req_draft === 'object') ? downloads._req_draft : {};
+    drafts[chatId] = {
+      url: url || '',
+      title: title,
+      default_chapter: defCh,
+      chapter: '',
+      step: 'chapter',
+      user_id: fromId,
+      user_name: userInfo.name,
+      username: userInfo.username,
+      updated_at: now,
+    };
+    downloads._req_draft = drafts;
+    if (downloads._search && downloads._search[chatId]) delete downloads._search[chatId];
+    if (downloads._worksearch && downloads._worksearch[chatId]) delete downloads._worksearch[chatId];
+    await saveDownloads(env, downloads);
+
+    await answerCallback(env, cb.id, 'چپتر مورد نظر رو مشخص کن');
+    const promptText =
+      '📩 درخواست آپلود برای «' + title + '»\n\n' +
+      'چپتر مورد نظرت رو بنویس و بفرست (مثلاً 98 یا 14-16)' +
+      (defCh ? '\nیا اگر همین چپتر فعلی رو می‌خوای روی دکمه زیر بزن:' : ':') +
+      '\n\nبرای لغو: /cancel';
+    await sendMessage(env, chatId, promptText, reqPromptMarkup(defCh));
+    return;
+  }
+
+  if (data === 'req:usecur') {
+    const downloads = await loadDownloads(env);
+    const draft = downloads._req_draft && downloads._req_draft[chatId];
+    const now = Math.floor(Date.now() / 1000);
+    if (!draft || !draft.default_chapter || (now - (draft.updated_at || 0)) > 600) {
+      await answerCallback(env, cb.id, 'زمان این درخواست تمام شده. دوباره دکمه درخواست آپلود رو بزن.', true);
+      return;
+    }
+    draft.chapter = draft.default_chapter;
+    draft.step = 'confirm';
+    draft.updated_at = now;
+    await saveDownloads(env, downloads);
+
+    await answerCallback(env, cb.id);
+    const confirmText =
+      '📋 تایید درخواست آپلود\n\n' +
+      '📚 کار: ' + draft.title + '\n' +
+      '📖 چپتر: ' + draft.chapter + '\n\n' +
+      'آیا این درخواست برای ادمین ارسال شود؟';
+    if (messageId) {
+      await editMessageText(env, chatId, messageId, confirmText, REQ_CONFIRM_MARKUP);
+    } else {
+      await sendMessage(env, chatId, confirmText, REQ_CONFIRM_MARKUP);
+    }
+    return;
+  }
+
+  if (data === 'req:edit') {
+    const downloads = await loadDownloads(env);
+    const draft = downloads._req_draft && downloads._req_draft[chatId];
+    const now = Math.floor(Date.now() / 1000);
+    if (!draft || (now - (draft.updated_at || 0)) > 600) {
+      await answerCallback(env, cb.id, 'زمان این درخواست تمام شده. دوباره امتحان کن.', true);
+      return;
+    }
+    draft.step = 'chapter';
+    draft.updated_at = now;
+    await saveDownloads(env, downloads);
+
+    await answerCallback(env, cb.id, 'چپتر جدید رو بفرست');
+    const promptText =
+      '📩 درخواست آپلود برای «' + draft.title + '»\n\n' +
+      'چپتر مورد نظرت رو بنویس و بفرست (مثلاً 98 یا 14-16):\n\nبرای لغو: /cancel';
+    if (messageId) {
+      await editMessageText(env, chatId, messageId, promptText, reqPromptMarkup(draft.default_chapter));
+    } else {
+      await sendMessage(env, chatId, promptText, reqPromptMarkup(draft.default_chapter));
+    }
+    return;
+  }
+
+  if (data === 'req:cancel') {
+    const downloads = await loadDownloads(env);
+    if (downloads._req_draft && downloads._req_draft[chatId]) {
+      delete downloads._req_draft[chatId];
+      await saveDownloads(env, downloads);
+    }
+    await deleteMessage(env, chatId, messageId);
+    await answerCallback(env, cb.id, 'لغو شد');
+    return;
+  }
+
+  if (data === 'req:confirm') {
+    const downloads = await loadDownloads(env);
+    const draft = downloads._req_draft && downloads._req_draft[chatId];
+    const now = Math.floor(Date.now() / 1000);
+    if (!draft || !draft.chapter || (now - (draft.updated_at || 0)) > 600) {
+      await answerCallback(env, cb.id, 'زمان این درخواست تمام شده. دوباره درخواست آپلود رو بزن.', true);
+      return;
+    }
+
+    const userInfo = formatUserDisplay(cb.from);
+    const reqItem = {
+      id: makeRequestId(),
+      title: draft.title || 'نامشخص',
+      chapter: draft.chapter,
+      url: draft.url || '',
+      user_id: fromId,
+      user_name: userInfo.name,
+      username: userInfo.username,
+      created_at: now,
+    };
+
+    const list = Array.isArray(downloads._requests) ? downloads._requests : [];
+    list.push(reqItem);
+    downloads._requests = list.slice(-MAX_STORED_REQUESTS);
+    delete downloads._req_draft[chatId];
+    await saveDownloads(env, downloads);
+
+    await answerCallback(env, cb.id, '✅ ارسال شد');
+    const doneText =
+      '✅ درخواست آپلود شما با موفقیت ثبت و برای ادمین ارسال شد.\n\n' +
+      '📚 کار: ' + reqItem.title + '\n' +
+      '📖 چپتر: ' + reqItem.chapter;
+    if (messageId) {
+      await editMessageText(env, chatId, messageId, doneText, null);
+    } else {
+      await sendMessage(env, chatId, doneText);
+    }
+
+    if (env.ADMIN_CHAT_ID) {
+      const who = reqItem.user_name +
+        (reqItem.username ? ' (' + reqItem.username + ')' : ' (ID: ' + reqItem.user_id + ')');
+      const alertText =
+        '📬 درخواست آپلود جدید!\n\n' +
+        '📚 کار: ' + reqItem.title + '\n' +
+        '📖 چپتر: ' + reqItem.chapter + '\n' +
+        '👤 کاربر: ' + who;
+      const alertRows = [];
+      if (reqItem.url && reqItem.url.startsWith('http')) {
+        alertRows.push([{ text: '📖 مشاهده لینک', url: reqItem.url }]);
+      }
+      alertRows.push([{ text: '✅ انجام شد (حذف از لیست)', callback_data: 'req:done:' + reqItem.id }]);
+      await sendMessage(env, env.ADMIN_CHAT_ID, alertText, { inline_keyboard: alertRows });
+    }
+    return;
+  }
+
   if (data.startsWith('chp:')) {
     const page = parseInt(data.slice(4), 10) || 1;
     const [state, botUsername] = await Promise.all([loadState(env), getBotUsername(env)]);
@@ -1109,6 +1460,9 @@ async function handleCallback(cb, env) {
     if (downloads._worksearch && downloads._worksearch[chatId]) {
       delete downloads._worksearch[chatId];
     }
+    if (downloads._req_draft && downloads._req_draft[chatId]) {
+      delete downloads._req_draft[chatId];
+    }
     await saveDownloads(env, downloads);
     await answerCallback(env, cb.id, 'شماره یا بازه چپتر رو بفرست');
     const maxBatch = isAdmin ? MAX_BATCH_ADMIN : MAX_BATCH_USER;
@@ -1273,8 +1627,20 @@ async function processUpdate(update, env) {
     if (downloads._search && downloads._search[chatId]) { delete downloads._search[chatId]; dirty = true; }
     if (downloads._worksearch && downloads._worksearch[chatId]) { delete downloads._worksearch[chatId]; dirty = true; }
     if (downloads._batch && downloads._batch[chatId]) { delete downloads._batch[chatId]; dirty = true; }
+    if (downloads._req_draft && downloads._req_draft[chatId]) { delete downloads._req_draft[chatId]; dirty = true; }
     if (dirty) await saveDownloads(env, downloads);
     await sendMessage(env, chatId, '✅ عملیات لغو شد.');
+    return;
+  }
+
+  if (command === '/requests') {
+    if (!isAdmin) {
+      await sendMessage(env, chatId, 'Not allowed.');
+      return;
+    }
+    const downloads = await loadDownloads(env);
+    const view = buildRequestsPage(downloads._requests || [], 1);
+    await sendMessage(env, chatId, view.text, view.markup, 'HTML');
     return;
   }
 
@@ -1293,6 +1659,7 @@ async function processUpdate(update, env) {
     ws[chatId] = { updated_at: Math.floor(Date.now() / 1000) };
     downloads._worksearch = ws;
     if (downloads._search && downloads._search[chatId]) delete downloads._search[chatId];
+    if (downloads._req_draft && downloads._req_draft[chatId]) delete downloads._req_draft[chatId];
     await saveDownloads(env, downloads);
 
     const state = await loadState(env);
@@ -1304,6 +1671,23 @@ async function processUpdate(update, env) {
   if (!text.startsWith('/')) {
     const downloads = await loadDownloads(env);
     const now = Math.floor(Date.now() / 1000);
+
+    const pendingReq = downloads._req_draft && downloads._req_draft[chatId];
+    if (pendingReq && pendingReq.step === 'chapter' && (now - (pendingReq.updated_at || 0)) < 600) {
+      const chText = text.trim().slice(0, 60);
+      pendingReq.chapter = chText;
+      pendingReq.step = 'confirm';
+      pendingReq.updated_at = now;
+      await saveDownloads(env, downloads);
+
+      const confirmText =
+        '📋 تایید درخواست آپلود\n\n' +
+        '📚 کار: ' + pendingReq.title + '\n' +
+        '📖 چپتر: ' + pendingReq.chapter + '\n\n' +
+        'آیا این درخواست برای ادمین ارسال شود؟';
+      await sendMessage(env, chatId, confirmText, REQ_CONFIRM_MARKUP);
+      return;
+    }
 
     const pendingCh = downloads._search && downloads._search[chatId];
     if (pendingCh && (now - (pendingCh.updated_at || 0)) < 600) {
@@ -1479,7 +1863,7 @@ async function processUpdate(update, env) {
     await sendMessage(env, chatId, view.text, view.markup, 'HTML');
   } else if (command === '/help') {
     let helpText = 'Commands:\n\n/menu\n/start\n/stop\n/chapters\n/searchwork\n/stitchzip';
-    if (isAdmin) helpText += '\n\nAdmin only:\n/admin\n/add Title | URL\n/remove key\n/poster key (send as photo caption)\n/testdl URL';
+    if (isAdmin) helpText += '\n\nAdmin only:\n/admin\n/requests\n/add Title | URL\n/remove key\n/poster key (send as photo caption)\n/testdl URL';
     await sendMessage(env, chatId, helpText);
   } else if (command === '/addhelp') {
     if (!isAdmin) { await sendMessage(env, chatId, 'Not allowed.'); return; }
