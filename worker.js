@@ -9,6 +9,8 @@ const CHAPTERS_PER_PAGE = 8;
 
 const DOWNLOAD_SITES = ['asura', 'omega', 'vortex', 'templetoons'];
 
+let cachedBotUsername = null;
+
 const STITCH_BUTTON_MARKUP = {
   inline_keyboard: [
     [{ text: '✂️ چسباندن متوازن (10000px)', callback_data: 'stitch:menu' }],
@@ -146,6 +148,45 @@ function safeKeySlice(key) {
   return out;
 }
 
+function shortHash(str) {
+  let h = 2166136261;
+  const s = String(str || '');
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return (h >>> 0).toString(16).padStart(8, '0').slice(0, 6);
+}
+
+function makeStartPayload(key) {
+  const clean = String(key || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 50);
+  return 'w_' + shortHash(key) + (clean ? '_' + clean : '');
+}
+
+function findSeriesByStartPayload(seriesMap, payload) {
+  for (const [k, item] of Object.entries(seriesMap || {})) {
+    if (makeStartPayload(k) === payload) return item;
+  }
+  return null;
+}
+
+async function getBotUsername(env) {
+  if (cachedBotUsername) return cachedBotUsername;
+  if (env.BOT_USERNAME) {
+    cachedBotUsername = String(env.BOT_USERNAME).replace(/^@/, '').trim();
+    return cachedBotUsername;
+  }
+  try {
+    const r = await fetch('https://api.telegram.org/bot' + env.TELEGRAM_TOKEN + '/getMe');
+    const d = await r.json();
+    if (d && d.ok && d.result && d.result.username) {
+      cachedBotUsername = d.result.username;
+      return cachedBotUsername;
+    }
+  } catch (e) {}
+  return '';
+}
+
 function makeKey(title, url) {
   const m = url.match(/title(?:Id|_no)=(\d+)/);
   if (m) return slugify(title) + '-' + m[1];
@@ -195,7 +236,7 @@ function escapeHtml(str) {
     .replace(/"/g, '&quot;');
 }
 
-function buildChaptersPage(seriesMap, page) {
+function buildChaptersPage(seriesMap, page, botUsername) {
   const entries = Object.entries(seriesMap || {});
   if (entries.length === 0) {
     return { text: 'هنوز مانگایی در لیست نیست.', markup: null };
@@ -223,24 +264,24 @@ function buildChaptersPage(seriesMap, page) {
 
   const lines = [
     '📌 <b>آخرین چپترها (' + sorted.length + ' مورد)</b>',
-    'صفحه ' + curPage + ' از ' + totalPages + ' • برای مشاهده پوستر و دانلود روی نام اثر بزنید:',
+    'صفحه ' + curPage + ' از ' + totalPages,
+    '',
   ];
 
-  const keyboard = [];
   slice.forEach(function (entry, i) {
     const num = start + i + 1;
-    const t = String(entry.item.title || entry.key);
-    const c = String(entry.item.last_chapter || '-');
-    const shortT = t.length > 24 ? t.slice(0, 23) + '…' : t;
-    const shortC = c.length > 15 ? c.slice(0, 14) + '…' : c;
-    keyboard.push([
-      {
-        text: num + '. ' + shortT + '  •  ' + shortC,
-        callback_data: 'wk:' + safeKeySlice(entry.key),
-      },
-    ]);
+    const item = entry.item;
+    const title = escapeHtml(item.title || entry.key || 'Manga');
+    const chap = escapeHtml(item.last_chapter || '-');
+    if (botUsername) {
+      const deepLink = 'https://t.me/' + botUsername + '?start=' + makeStartPayload(entry.key);
+      lines.push('<b>' + num + '. <a href="' + deepLink + '">' + title + '</a></b>\n└ ' + chap);
+    } else {
+      lines.push('<b>' + num + '. ' + title + '</b>\n└ ' + chap);
+    }
   });
 
+  const keyboard = [];
   if (totalPages > 1) {
     const navRow = [];
     if (curPage > 1) {
@@ -255,7 +296,7 @@ function buildChaptersPage(seriesMap, page) {
 
   return {
     text: lines.join('\n'),
-    markup: { inline_keyboard: keyboard },
+    markup: keyboard.length ? { inline_keyboard: keyboard } : null,
   };
 }
 
@@ -509,6 +550,17 @@ async function sendPhoto(env, chatId, photoId, caption, markup) {
   }
 }
 
+async function sendSeriesCard(env, chatId, item) {
+  const targetUrl = item.last_url || item.url;
+  const cardText = '📚 مشخصات کار\n\n' + (item.title || 'Manga') + '\n' + (item.last_chapter || 'Chapter');
+  const markup = targetUrl && targetUrl.startsWith('http') ? chapterButtons(targetUrl) : null;
+  if (item.poster_file_id) {
+    const sent = await sendPhoto(env, chatId, item.poster_file_id, cardText, markup);
+    if (sent) return;
+  }
+  await sendMessage(env, chatId, cardText, markup);
+}
+
 async function editMessageText(env, chatId, messageId, text, markup, parseMode) {
   const payload = { chat_id: String(chatId), message_id: messageId, text: text, disable_web_page_preview: true };
   if (markup) payload.reply_markup = markup;
@@ -719,8 +771,8 @@ async function handleCallback(cb, env) {
 
   if (data.startsWith('chp:')) {
     const page = parseInt(data.slice(4), 10) || 1;
-    const state = await loadState(env);
-    const view = buildChaptersPage(state.series || {}, page);
+    const [state, botUsername] = await Promise.all([loadState(env), getBotUsername(env)]);
+    const view = buildChaptersPage(state.series || {}, page, botUsername);
     if (messageId) {
       await editMessageText(env, chatId, messageId, view.text, view.markup, 'HTML');
     }
@@ -783,14 +835,7 @@ async function handleCallback(cb, env) {
       return;
     }
     await answerCallback(env, cb.id);
-    const targetUrl = item.last_url || item.url;
-    const cardText = '📚 مشخصات کار\n\n' + (item.title || 'Manga') + '\n' + (item.last_chapter || 'Chapter');
-    const markup = targetUrl && targetUrl.startsWith('http') ? chapterButtons(targetUrl) : null;
-    if (item.poster_file_id) {
-      const sent = await sendPhoto(env, chatId, item.poster_file_id, cardText, markup);
-      if (sent) return;
-    }
-    await sendMessage(env, chatId, cardText, markup);
+    await sendSeriesCard(env, chatId, item);
     return;
   }
 
@@ -1365,11 +1410,30 @@ async function processUpdate(update, env) {
   let changed = false;
 
   if (command === '/start') {
+    const startParts = text.split(/\s+/);
+    const startParam = startParts.length > 1 ? startParts[1].trim() : '';
+
     if (!subscribers.includes(chatId)) {
       subscribers.push(chatId);
       state.subscribers = subscribers;
       changed = true;
     }
+
+    if (startParam && startParam.startsWith('w_')) {
+      if (changed) {
+        await saveState(env, state);
+        changed = false;
+      }
+      await deleteMessage(env, chatId, message.message_id);
+      const foundItem = findSeriesByStartPayload(seriesMap, startParam);
+      if (foundItem) {
+        await sendSeriesCard(env, chatId, foundItem);
+      } else {
+        await sendMessage(env, chatId, '❌ این کار پیدا نشد.');
+      }
+      return;
+    }
+
     await sendMessage(env, chatId, '🏠 منوی اصلی\n\nچه کاری انجام بدهیم؟', mainMenuKeyboard(isAdmin));
   } else if (command === '/menu') {
     await sendMessage(env, chatId, '🏠 منوی اصلی\n\nچه کاری انجام بدهیم؟', mainMenuKeyboard(isAdmin));
@@ -1386,7 +1450,8 @@ async function processUpdate(update, env) {
     }
     await sendMessage(env, chatId, 'You are unsubscribed.');
   } else if (command === '/chapters' || command === '/list') {
-    const view = buildChaptersPage(seriesMap, 1);
+    const botUsername = await getBotUsername(env);
+    const view = buildChaptersPage(seriesMap, 1, botUsername);
     await sendMessage(env, chatId, view.text, view.markup, 'HTML');
   } else if (command === '/help') {
     let helpText = 'Commands:\n\n/menu\n/start\n/stop\n/chapters\n/searchwork\n/stitchzip';
