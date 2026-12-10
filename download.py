@@ -319,6 +319,20 @@ def fetch_browser_data(url):
 
     with Camoufox(headless=True, geoip=True) as browser:
         page = browser.new_page()
+        captured = {}
+
+        def handle_response(resp):
+            try:
+                if resp.status == 200:
+                    ctype = (resp.headers.get("content-type") or "").split(";")[0].strip().lower()
+                    if ctype.startswith("image/") or IMG_EXT_RE.search(resp.url):
+                        body = resp.body()
+                        if len(body) >= 3000 and not body[:20].lstrip().lower().startswith((b"<!doctype", b"<html")):
+                            captured[resp.url] = (ctype, body)
+            except Exception:
+                pass
+
+        page.on("response", handle_response)
         page.goto(url, wait_until="domcontentloaded", timeout=60000)
         page.wait_for_timeout(6000)
 
@@ -354,7 +368,7 @@ def fetch_browser_data(url):
         html = page.content()
         cookies = {c["name"]: c["value"] for c in page.context.cookies()}
 
-        print(f"[browser] title={title[:80]}, total_imgs={js_info['total']}, wide_imgs={len(js_info['wide'])}")
+        print(f"[browser] title={title[:80]}, total_imgs={js_info['total']}, wide_imgs={len(js_info['wide'])}, captured={len(captured)}")
         wide_clean = dedupe_keep_order([u for u in js_info["wide"] if not BAD_URL_RE.search(u)])
         if len(wide_clean) >= 2:
             best = pick_best_cluster(wide_clean)
@@ -364,7 +378,6 @@ def fetch_browser_data(url):
         target_urls = wide_clean if len(wide_clean) >= 2 else (extract_json_pages(html) or extract_dom_images(html, url))
         browser_images = []
 
-        # دانلود مستقیم عکس‌ها با خود سشن مرورگر (برای سایت‌هایی مثل Templetoons)
         if len(target_urls) >= 2:
             parsed_ref = urlparse(url)
             req_headers = {
@@ -373,6 +386,14 @@ def fetch_browser_data(url):
                 "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
             }
             for idx, img_url in enumerate(target_urls, start=1):
+                if img_url in captured:
+                    ctype, body = captured[img_url]
+                    ext = MIME_EXT.get(ctype) or Path(urlparse(img_url).path).suffix.lower() or ".jpg"
+                    if ext not in (".jpg", ".jpeg", ".png", ".webp", ".avif"):
+                        ext = ".jpg"
+                    browser_images.append((f"{idx:03d}{ext}", body))
+                    continue
+
                 for attempt in range(2):
                     try:
                         resp = page.context.request.get(img_url, headers=req_headers, timeout=30000)
@@ -388,7 +409,7 @@ def fetch_browser_data(url):
                     except Exception:
                         pass
                     time.sleep(0.5)
-            print(f"[browser] downloaded {len(browser_images)}/{len(target_urls)} images via browser context.")
+            print(f"[browser] collected {len(browser_images)}/{len(target_urls)} images.")
 
         page.close()
         return html, target_urls, cookies, browser_images
