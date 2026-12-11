@@ -8,6 +8,7 @@ const MAX_BATCH_ADMIN = 10;
 const CHAPTERS_PER_PAGE = 8;
 const REQUESTS_PER_PAGE = 6;
 const MAX_STORED_REQUESTS = 50;
+const MAX_GALLERY_IMAGES = 10;
 
 const DOWNLOAD_SITES = [
   'asura',
@@ -23,6 +24,8 @@ const DOWNLOAD_SITES = [
 ];
 
 let cachedBotUsername = null;
+const galleryBurst = new Map();
+const galleryWriteChain = new Map();
 
 const STITCH_BUTTON_MARKUP = {
   inline_keyboard: [
@@ -85,7 +88,10 @@ const REQ_FULFILL_CANCEL_MARKUP = {
 const BUTTON_MAP = {
   '📌 آخرین چپترها': '/chapters',
   '🔍 جستجو در کارها': '/searchwork',
-  '✂️ چسباندن فایل زیپ': '/stitchzip',
+  '✂️ چسباندن فایل': '/stitchmenu',
+  '✂️ چسباندن فایل زیپ': '/stitchmenu',
+  '🖼 چسباندن (انتخابی)': '/stitchgallery',
+  '📦 چسباندن (فایل)': '/stitchzip',
   '📬 اعلان درخواست‌ها': '/requests',
   '❓ راهنما': '/help',
   '⌨️ پنهان کردن منو': '/hide',
@@ -110,7 +116,7 @@ function mainMenuKeyboard(isAdmin) {
           { text: '❓ راهنما' },
         ],
         [
-          { text: '✂️ چسباندن فایل زیپ', style: 'primary' },
+          { text: '✂️ چسباندن فایل', style: 'primary' },
           { text: '🛠 پنل مدیریت', style: 'primary' },
         ],
       ],
@@ -124,11 +130,25 @@ function mainMenuKeyboard(isAdmin) {
       { text: '🔍 جستجو در کارها', style: 'primary' },
     ],
     [
-      { text: '✂️ چسباندن فایل زیپ', style: 'primary' },
+      { text: '✂️ چسباندن فایل', style: 'primary' },
       { text: '❓ راهنما' },
     ],
   ];
   return { keyboard: rows, resize_keyboard: true, is_persistent: false };
+}
+
+function stitchMenuKeyboard() {
+  return {
+    keyboard: [
+      [
+        { text: '🖼 چسباندن (انتخابی)', style: 'primary' },
+        { text: '📦 چسباندن (فایل)', style: 'primary' },
+      ],
+      [{ text: '🏠 منوی اصلی' }],
+    ],
+    resize_keyboard: true,
+    is_persistent: false,
+  };
 }
 
 function adminMenuKeyboard() {
@@ -144,6 +164,58 @@ function adminMenuKeyboard() {
     [{ text: '🏠 منوی اصلی' }],
   ];
   return { keyboard: rows, resize_keyboard: true, is_persistent: false };
+}
+
+function fstitchHeightMarkup(width) {
+  return {
+    inline_keyboard: [
+      [{ text: '✨ 10000px (پیشنهادی)', callback_data: 'fstitch:go:' + width + ':10000' }],
+      [
+        { text: '6000px', callback_data: 'fstitch:go:' + width + ':6000' },
+        { text: '8000px', callback_data: 'fstitch:go:' + width + ':8000' },
+      ],
+      [
+        { text: '12000px', callback_data: 'fstitch:go:' + width + ':12000' },
+        { text: '15000px', callback_data: 'fstitch:go:' + width + ':15000' },
+      ],
+      [
+        { text: '🔙 تغییر عرض', callback_data: 'fstitch:backw' },
+        { text: '❌ لغو', callback_data: 'fstitch:cancel' },
+      ],
+    ],
+  };
+}
+
+function galleryStatusMarkup(count) {
+  const rows = [];
+  if (count >= 2) {
+    rows.push([{ text: '✅ اتمام و چسباندن (' + count + '/' + MAX_GALLERY_IMAGES + ')', callback_data: 'gal:go' }]);
+  }
+  const ctrl = [];
+  if (count > 0) {
+    ctrl.push({ text: '🗑 پاک کردن لیست', callback_data: 'gal:clear' });
+  }
+  ctrl.push({ text: '❌ لغو', callback_data: 'gal:cancel' });
+  rows.push(ctrl);
+  return { inline_keyboard: rows };
+}
+
+function galleryStatusText(count, overflow) {
+  let msg =
+    '🖼 چسباندن (انتخابی)\n\n' +
+    '📸 تصاویر دریافت‌شده: ' + count + ' از ' + MAX_GALLERY_IMAGES + '\n' +
+    '📌 توجه: فایل تحویلی به‌صورت یک تصویر واحد (یک‌تکه، JPG) خواهد بود.';
+  if (overflow) {
+    msg += '\n⚠️ حداکثر ' + MAX_GALLERY_IMAGES + ' تصویر مجاز است؛ ' + MAX_GALLERY_IMAGES + ' تصویر اول ثبت شد.';
+  }
+  if (count < 2) {
+    msg += '\n\nحداقل ۲ تصویر از گالری بفرست (برای حفظ کامل کیفیت، بهتر است به‌صورت File بفرستی).';
+  } else if (count < MAX_GALLERY_IMAGES) {
+    msg += '\n\nمی‌تونی تصاویر بعدی رو بفرستی یا روی «✅ اتمام و چسباندن» بزنی:';
+  } else {
+    msg += '\n\nظرفیت تکمیل شد. برای دریافت فایل نهایی روی «✅ اتمام و چسباندن» بزن:';
+  }
+  return msg;
 }
 
 function batchChoiceMarkup(start, end) {
@@ -198,6 +270,88 @@ function formatChapterLabel(ch) {
     return 'Chapter ' + clean;
   }
   return String(ch || '').trim();
+}
+
+function isImageDocument(doc) {
+  if (!doc) return false;
+  const mime = String(doc.mime_type || '').toLowerCase();
+  const fname = String(doc.file_name || '').toLowerCase();
+  return mime.startsWith('image/') || /\.(?:jpe?g|png|webp|bmp|avif)$/i.test(fname);
+}
+
+function runSerialGallery(chatId, fn) {
+  const prev = galleryWriteChain.get(chatId) || Promise.resolve();
+  const next = prev.then(fn, fn);
+  galleryWriteChain.set(chatId, next);
+  next.finally(function () {
+    if (galleryWriteChain.get(chatId) === next) {
+      galleryWriteChain.delete(chatId);
+    }
+  });
+  return next;
+}
+
+function enqueueGalleryMedia(chatId, item, env, isAdmin) {
+  let bucket = galleryBurst.get(chatId);
+  if (!bucket) {
+    bucket = { items: [], promise: null };
+    galleryBurst.set(chatId, bucket);
+    bucket.promise = (async function () {
+      await new Promise(function (r) { setTimeout(r, 500); });
+      galleryBurst.delete(chatId);
+      await runSerialGallery(chatId, function () {
+        return flushGalleryItems(chatId, bucket.items, env, isAdmin);
+      });
+    })();
+  }
+  bucket.items.push(item);
+  return bucket.promise;
+}
+
+async function flushGalleryItems(chatId, items, env, isAdmin) {
+  const downloads = await loadDownloads(env);
+  const now = Math.floor(Date.now() / 1000);
+  const session = downloads._gallery && downloads._gallery[chatId];
+
+  if (!session || (now - (session.updated_at || 0)) > 1800) {
+    if (isAdmin && items.some(function (x) { return x.isPhoto; })) {
+      await sendMessage(env, chatId, 'To save a poster, send the photo with this caption:\n\n/poster key');
+    }
+    return;
+  }
+
+  const existing = Array.isArray(session.files) ? session.files : [];
+  const byMsgId = new Map();
+  existing.forEach(function (f) {
+    if (f && f.file_id) byMsgId.set(String(f.msg_id), f);
+  });
+  items.forEach(function (it) {
+    if (it && it.file_id) {
+      byMsgId.set(String(it.msg_id), { msg_id: it.msg_id, file_id: it.file_id });
+    }
+  });
+
+  const merged = Array.from(byMsgId.values()).sort(function (a, b) {
+    return (Number(a.msg_id) || 0) - (Number(b.msg_id) || 0);
+  });
+  const overflow = merged.length > MAX_GALLERY_IMAGES;
+  const finalFiles = merged.slice(0, MAX_GALLERY_IMAGES);
+
+  if (session.status_msg_id) {
+    await deleteMessage(env, chatId, session.status_msg_id);
+  }
+  const sent = await sendMessage(
+    env,
+    chatId,
+    galleryStatusText(finalFiles.length, overflow),
+    galleryStatusMarkup(finalFiles.length)
+  );
+
+  session.files = finalFiles;
+  session.status_msg_id = sent && sent.message_id ? sent.message_id : null;
+  session.updated_at = now;
+  downloads._gallery[chatId] = session;
+  await saveDownloads(env, downloads);
 }
 
 function isDownloadableUrl(url) {
@@ -936,6 +1090,115 @@ async function handleCallback(cb, env) {
     return;
   }
 
+  if (data === 'gal:cancel') {
+    await runSerialGallery(chatId, async function () {
+      const downloads = await loadDownloads(env);
+      if (downloads._gallery && downloads._gallery[chatId]) {
+        delete downloads._gallery[chatId];
+        await saveDownloads(env, downloads);
+      }
+    });
+    await deleteMessage(env, chatId, messageId);
+    await answerCallback(env, cb.id, 'لغو شد');
+    return;
+  }
+
+  if (data === 'gal:clear') {
+    await runSerialGallery(chatId, async function () {
+      const downloads = await loadDownloads(env);
+      const now = Math.floor(Date.now() / 1000);
+      const galMap = (downloads._gallery && typeof downloads._gallery === 'object') ? downloads._gallery : {};
+      galMap[chatId] = { files: [], status_msg_id: messageId || null, updated_at: now };
+      downloads._gallery = galMap;
+      await saveDownloads(env, downloads);
+    });
+    if (messageId) {
+      await editMessageText(env, chatId, messageId, galleryStatusText(0, false), galleryStatusMarkup(0));
+    }
+    await answerCallback(env, cb.id, 'لیست تصاویر پاک شد');
+    return;
+  }
+
+  if (data === 'gal:go') {
+    if (ADMIN_ONLY_DOWNLOAD && !isAdmin) {
+      await answerCallback(env, cb.id, 'این قابلیت فعلاً فقط برای مدیر فعال است.', true);
+      return;
+    }
+
+    await runSerialGallery(chatId, async function () {
+      const downloads = await loadDownloads(env);
+      const now = Math.floor(Date.now() / 1000);
+      const session = downloads._gallery && downloads._gallery[chatId];
+      const files = (session && Array.isArray(session.files)) ? session.files : [];
+
+      if (!session || files.length < 2) {
+        await answerCallback(env, cb.id, '❌ حداقل ۲ تصویر ارسال کن تا به هم چسبانده شوند.', true);
+        return;
+      }
+
+      const cooldowns = (downloads._cooldowns && typeof downloads._cooldowns === 'object') ? downloads._cooldowns : {};
+      if (!isAdmin) {
+        const waitLeft = USER_COOLDOWN_SEC - (now - (cooldowns[fromId] || 0));
+        if (waitLeft > 0) {
+          await answerCallback(env, cb.id, '⏳ لطفاً ' + waitLeft + ' ثانیه صبر کن و دوباره امتحان کن.', true);
+          return;
+        }
+      }
+
+      let activeCount = 0;
+      for (const [k, v] of Object.entries(downloads)) {
+        if (!k.startsWith('_') && v && v.status === 'pending' && (now - (v.updated_at || 0)) < 300) {
+          activeCount++;
+        }
+      }
+      if (!isAdmin && activeCount >= MAX_CONCURRENT_DOWNLOADS) {
+        await answerCallback(env, cb.id, '⏳ ربات الان شلوغه. ۱ دقیقه دیگه دوباره امتحان کن.', true);
+        return;
+      }
+
+      const jobId = makeRequestId();
+      const jobs = (downloads._gallery_jobs && typeof downloads._gallery_jobs === 'object') ? downloads._gallery_jobs : {};
+      for (const [jk, jv] of Object.entries(jobs)) {
+        if (!jv || (now - (jv.updated_at || 0)) > 3600) delete jobs[jk];
+      }
+      jobs[jobId] = {
+        file_ids: files.slice(0, MAX_GALLERY_IMAGES).map(function (f) { return f.file_id; }),
+        updated_at: now,
+      };
+      downloads._gallery_jobs = jobs;
+      delete downloads._gallery[chatId];
+      cooldowns[fromId] = now;
+      downloads._cooldowns = cooldowns;
+      await saveDownloads(env, downloads);
+
+      await answerCallback(env, cb.id, '✂️ در حال چسباندن تصاویر...');
+      await deleteMessage(env, chatId, messageId);
+      const statusMsg = await sendMessage(
+        env,
+        chatId,
+        '✂️ در حال چسباندن ' + jobs[jobId].file_ids.length + ' تصویر به یک فایل JPG با بالاترین کیفیت...\nحدود ۱۵ تا ۴۰ ثانیه صبر کن.'
+      );
+
+      const res = await triggerDownloadWorkflow(env, {
+        url: 'tggallery:' + jobId,
+        chatId: chatId,
+        seriesTitle: 'Stitched_Image',
+        chapterLabel: '',
+        cacheKey: '__nocache__',
+        stitchWidth: 'single',
+        cleanupMsgIds: statusMsg && statusMsg.message_id ? String(statusMsg.message_id) : '',
+      });
+
+      if (!res.ok) {
+        delete downloads._gallery_jobs[jobId];
+        await saveDownloads(env, downloads);
+        await deleteMessage(env, chatId, statusMsg && statusMsg.message_id);
+        await sendMessage(env, chatId, '❌ خطا در شروع چسباندن تصاویر (کد ' + res.status + ')');
+      }
+    });
+    return;
+  }
+
   if (data.startsWith('reqp:')) {
     if (!isAdmin) {
       await answerCallback(env, cb.id, 'Not allowed.', true);
@@ -1107,6 +1370,7 @@ async function handleCallback(cb, env) {
     downloads._req_draft = drafts;
     if (downloads._search && downloads._search[chatId]) delete downloads._search[chatId];
     if (downloads._worksearch && downloads._worksearch[chatId]) delete downloads._worksearch[chatId];
+    if (downloads._gallery && downloads._gallery[chatId]) delete downloads._gallery[chatId];
     await saveDownloads(env, downloads);
 
     await answerCallback(env, cb.id, 'چپتر مورد نظر رو مشخص کن');
@@ -1343,7 +1607,37 @@ async function handleCallback(cb, env) {
     return;
   }
 
+  if (data === 'fstitch:backw') {
+    if (messageId) {
+      await editMessageText(
+        env,
+        chatId,
+        messageId,
+        '📦 فایل زیپ دریافت شد.\n\n۱️⃣ ابتدا عرض خروجی را انتخاب کن:',
+        FSTITCH_WIDTH_MARKUP
+      );
+    }
+    await answerCallback(env, cb.id);
+    return;
+  }
+
   if (data.startsWith('fstitch:w:')) {
+    const width = data.split(':')[2] || '0';
+    const wLabel = width === '0' ? 'عرض اصلی (پیشنهادی)' : (width + 'px');
+    if (messageId) {
+      await editMessageText(
+        env,
+        chatId,
+        messageId,
+        '📦 عرض انتخاب‌شده: ' + wLabel + '\n\n۲️⃣ حالا طول (ارتفاع هر صفحه) را انتخاب کن:',
+        fstitchHeightMarkup(width)
+      );
+    }
+    await answerCallback(env, cb.id, 'حالا طول صفحه رو انتخاب کن');
+    return;
+  }
+
+  if (data.startsWith('fstitch:go:')) {
     if (ADMIN_ONLY_DOWNLOAD && !isAdmin) {
       await answerCallback(env, cb.id, 'این قابلیت فعلاً فقط برای مدیر فعال است.', true);
       return;
@@ -1369,13 +1663,19 @@ async function handleCallback(cb, env) {
       await saveDownloads(env, downloads);
     }
 
-    const width = data.split(':')[2] || '0';
+    const parts = data.split(':');
+    const width = parts[2] || '0';
+    const height = parts[3] || '10000';
     const wLabel = width === '0' ? 'عرض اصلی' : (width + 'px');
     const baseName = String(origDoc.file_name || 'Stitched').replace(/\.zip$/i, '').replace(/_/g, ' ').trim();
 
     await answerCallback(env, cb.id, '✂️ درخواست چسباندن ثبت شد');
     await deleteMessage(env, chatId, messageId);
-    const statusMsg = await sendMessage(env, chatId, '✂️ در حال چسباندن فایل زیپ (' + wLabel + ')...\nحدود ۲۰ تا ۴۰ ثانیه صبر کن.');
+    const statusMsg = await sendMessage(
+      env,
+      chatId,
+      '✂️ در حال چسباندن فایل زیپ (عرض ' + wLabel + ' • طول ' + height + 'px)...\nحدود ۲۰ تا ۴۰ ثانیه صبر کن.'
+    );
 
     const res = await triggerDownloadWorkflow(env, {
       url: 'tgfile:' + origDoc.file_id,
@@ -1383,7 +1683,7 @@ async function handleCallback(cb, env) {
       seriesTitle: baseName,
       chapterLabel: '',
       cacheKey: '__nocache__',
-      stitchWidth: width,
+      stitchWidth: width + 'x' + height,
       cleanupMsgIds: statusMsg && statusMsg.message_id ? String(statusMsg.message_id) : '',
     });
 
@@ -1580,12 +1880,9 @@ async function handleCallback(cb, env) {
       updated_at: Math.floor(Date.now() / 1000),
     };
     downloads._search = searchMap;
-    if (downloads._worksearch && downloads._worksearch[chatId]) {
-      delete downloads._worksearch[chatId];
-    }
-    if (downloads._req_draft && downloads._req_draft[chatId]) {
-      delete downloads._req_draft[chatId];
-    }
+    if (downloads._worksearch && downloads._worksearch[chatId]) delete downloads._worksearch[chatId];
+    if (downloads._req_draft && downloads._req_draft[chatId]) delete downloads._req_draft[chatId];
+    if (downloads._gallery && downloads._gallery[chatId]) delete downloads._gallery[chatId];
     await saveDownloads(env, downloads);
     await answerCallback(env, cb.id, 'شماره یا بازه چپتر رو بفرست');
     const maxBatch = isAdmin ? MAX_BATCH_ADMIN : MAX_BATCH_USER;
@@ -1798,10 +2095,31 @@ async function processUpdate(update, env) {
       await sendMessage(
         env,
         chatId,
-        '✂️ فایل زیپ دریافت شد.\nعرض خروجی برای چسباندن متوازن (بدون ذخیره در کش) رو انتخاب کن:',
+        '📦 فایل زیپ دریافت شد.\n\n۱️⃣ ابتدا عرض خروجی را انتخاب کن:',
         FSTITCH_WIDTH_MARKUP,
         null,
         message.message_id
+      );
+      return;
+    }
+
+    if (isImageDocument(doc)) {
+      if (doc.file_size && doc.file_size > 20 * 1024 * 1024) {
+        await sendMessage(
+          env,
+          chatId,
+          '❌ حجم این تصویر بیشتر از ۲۰ مگابایت است.',
+          null,
+          null,
+          message.message_id
+        );
+        return;
+      }
+      await enqueueGalleryMedia(
+        chatId,
+        { msg_id: message.message_id, file_id: doc.file_id, isPhoto: false },
+        env,
+        isAdmin
       );
       return;
     }
@@ -1811,10 +2129,17 @@ async function processUpdate(update, env) {
   const posterId = photos.length > 0 ? photos[photos.length - 1].file_id : null;
 
   let text = (message.text || message.caption || '').trim();
+  if (posterId && !text.startsWith('/')) {
+    await enqueueGalleryMedia(
+      chatId,
+      { msg_id: message.message_id, file_id: posterId, isPhoto: true },
+      env,
+      isAdmin
+    );
+    return;
+  }
+
   if (!text) {
-    if (posterId && isAdmin) {
-      await sendMessage(env, chatId, 'To save a poster, send the photo with this caption:\n\n/poster key');
-    }
     return;
   }
   text = BUTTON_MAP[text] || text;
@@ -1828,6 +2153,7 @@ async function processUpdate(update, env) {
     if (downloads._batch && downloads._batch[chatId]) { delete downloads._batch[chatId]; dirty = true; }
     if (downloads._req_draft && downloads._req_draft[chatId]) { delete downloads._req_draft[chatId]; dirty = true; }
     if (downloads._req_fulfill && downloads._req_fulfill[chatId]) { delete downloads._req_fulfill[chatId]; dirty = true; }
+    if (downloads._gallery && downloads._gallery[chatId]) { delete downloads._gallery[chatId]; dirty = true; }
     if (dirty) await saveDownloads(env, downloads);
     await sendMessage(env, chatId, '✅ عملیات لغو شد.');
     return;
@@ -1844,11 +2170,55 @@ async function processUpdate(update, env) {
     return;
   }
 
-  if (command === '/stitchzip') {
+  if (command === '/stitchmenu') {
     await sendMessage(
       env,
       chatId,
-      '✂️ هر فایل ZIP (تا ۲۰ مگابایت) رو از هر گروه یا کانالی به اینجا فوروارد کن یا مستقیم بفرست تا بدون ذخیره در کش برات متوازن بچسبونم.'
+      '✂️ بخش چسباندن فایل\n\nنوع چسباندن مورد نظرت رو از منوی پایین انتخاب کن:',
+      stitchMenuKeyboard()
+    );
+    return;
+  }
+
+  if (command === '/stitchgallery') {
+    await runSerialGallery(chatId, async function () {
+      const downloads = await loadDownloads(env);
+      const now = Math.floor(Date.now() / 1000);
+      const galMap = (downloads._gallery && typeof downloads._gallery === 'object') ? downloads._gallery : {};
+      if (galMap[chatId] && galMap[chatId].status_msg_id) {
+        await deleteMessage(env, chatId, galMap[chatId].status_msg_id);
+      }
+      if (downloads._search && downloads._search[chatId]) delete downloads._search[chatId];
+      if (downloads._worksearch && downloads._worksearch[chatId]) delete downloads._worksearch[chatId];
+      if (downloads._req_draft && downloads._req_draft[chatId]) delete downloads._req_draft[chatId];
+
+      const sent = await sendMessage(
+        env,
+        chatId,
+        galleryStatusText(0, false),
+        galleryStatusMarkup(0)
+      );
+      galMap[chatId] = {
+        files: [],
+        status_msg_id: sent && sent.message_id ? sent.message_id : null,
+        updated_at: now,
+      };
+      downloads._gallery = galMap;
+      await saveDownloads(env, downloads);
+    });
+    return;
+  }
+
+  if (command === '/stitchzip') {
+    const downloads = await loadDownloads(env);
+    if (downloads._gallery && downloads._gallery[chatId]) {
+      delete downloads._gallery[chatId];
+      await saveDownloads(env, downloads);
+    }
+    await sendMessage(
+      env,
+      chatId,
+      '📦 چسباندن (فایل)\n\nهر فایل ZIP (تا ۲۰ مگابایت) رو از هر گروه یا کانالی به اینجا فوروارد کن یا مستقیم بفرست تا بعد از انتخاب عرض و طول، بدون ذخیره در کش برات متوازن بچسبونم.'
     );
     return;
   }
@@ -1860,6 +2230,7 @@ async function processUpdate(update, env) {
     downloads._worksearch = ws;
     if (downloads._search && downloads._search[chatId]) delete downloads._search[chatId];
     if (downloads._req_draft && downloads._req_draft[chatId]) delete downloads._req_draft[chatId];
+    if (downloads._gallery && downloads._gallery[chatId]) delete downloads._gallery[chatId];
     await saveDownloads(env, downloads);
 
     const state = await loadState(env);
@@ -2044,6 +2415,11 @@ async function processUpdate(update, env) {
 
     await sendMessage(env, chatId, '🏠 منوی اصلی\n\nچه کاری انجام بدهیم؟', mainMenuKeyboard(isAdmin));
   } else if (command === '/menu') {
+    const downloads = await loadDownloads(env);
+    if (downloads._gallery && downloads._gallery[chatId]) {
+      delete downloads._gallery[chatId];
+      await saveDownloads(env, downloads);
+    }
     await sendMessage(env, chatId, '🏠 منوی اصلی\n\nچه کاری انجام بدهیم؟', mainMenuKeyboard(isAdmin));
   } else if (command === '/admin') {
     if (!isAdmin) { await sendMessage(env, chatId, 'Not allowed.'); return; }
@@ -2062,7 +2438,7 @@ async function processUpdate(update, env) {
     const view = buildChaptersPage(seriesMap, 1, botUsername);
     await sendMessage(env, chatId, view.text, view.markup, 'HTML');
   } else if (command === '/help') {
-    let helpText = 'Commands:\n\n/menu\n/start\n/stop\n/chapters\n/searchwork\n/stitchzip';
+    let helpText = 'Commands:\n\n/menu\n/start\n/stop\n/chapters\n/searchwork\n/stitchmenu';
     if (isAdmin) helpText += '\n\nAdmin only:\n/admin\n/requests\n/add Title | URL\n/remove key\n/poster key (send as photo caption)\n/testdl URL';
     await sendMessage(env, chatId, helpText);
   } else if (command === '/addhelp') {
