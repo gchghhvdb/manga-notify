@@ -63,7 +63,7 @@ jobs:
           python-version: "3.12"
 
       - name: Install fast libraries
-        run: pip install requests curl_cffi beautifulsoup4 Pillow
+        run: pip install requests curl_cffi beautifulsoup4 Pillow pymupdf
 
       - name: Download chapter (fast)
         id: fast
