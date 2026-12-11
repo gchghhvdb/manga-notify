@@ -9,6 +9,7 @@ const CHAPTERS_PER_PAGE = 8;
 const REQUESTS_PER_PAGE = 6;
 const MAX_STORED_REQUESTS = 50;
 const MAX_GALLERY_IMAGES = 10;
+const MAX_EXTRACT_FILES = 10;
 
 const DOWNLOAD_SITES = [
   'asura',
@@ -26,6 +27,8 @@ const DOWNLOAD_SITES = [
 let cachedBotUsername = null;
 const galleryBurst = new Map();
 const galleryWriteChain = new Map();
+const extractBurst = new Map();
+const extractWriteChain = new Map();
 
 const STITCH_BUTTON_MARKUP = {
   inline_keyboard: [
@@ -90,6 +93,7 @@ const BUTTON_MAP = {
   '🔍 جستجو در کارها': '/searchwork',
   '✂️ چسباندن فایل': '/stitchmenu',
   '✂️ چسباندن فایل زیپ': '/stitchmenu',
+  '📂 استخراج PDF/CBZ': '/extractpdf',
   '🖼 چسباندن (انتخابی)': '/stitchgallery',
   '📦 چسباندن (فایل)': '/stitchzip',
   '📬 اعلان درخواست‌ها': '/requests',
@@ -117,8 +121,9 @@ function mainMenuKeyboard(isAdmin) {
         ],
         [
           { text: '✂️ چسباندن فایل', style: 'primary' },
-          { text: '🛠 پنل مدیریت', style: 'primary' },
+          { text: '📂 استخراج PDF/CBZ', style: 'primary' },
         ],
+        [{ text: '🛠 پنل مدیریت', style: 'primary' }],
       ],
       resize_keyboard: true,
       is_persistent: false,
@@ -131,8 +136,9 @@ function mainMenuKeyboard(isAdmin) {
     ],
     [
       { text: '✂️ چسباندن فایل', style: 'primary' },
-      { text: '❓ راهنما' },
+      { text: '📂 استخراج PDF/CBZ', style: 'primary' },
     ],
+    [{ text: '❓ راهنما' }],
   ];
   return { keyboard: rows, resize_keyboard: true, is_persistent: false };
 }
@@ -218,6 +224,49 @@ function galleryStatusText(count, overflow) {
   return msg;
 }
 
+function extractStatusMarkup(count) {
+  const rows = [];
+  if (count >= 1) {
+    rows.push([{ text: '✅ اتمام و استخراج (' + count + '/' + MAX_EXTRACT_FILES + ')', callback_data: 'ext:go' }]);
+  }
+  const ctrl = [];
+  if (count > 0) {
+    ctrl.push({ text: '🗑 پاک کردن لیست', callback_data: 'ext:clear' });
+  }
+  ctrl.push({ text: '❌ لغو', callback_data: 'ext:cancel' });
+  rows.push(ctrl);
+  return { inline_keyboard: rows };
+}
+
+function extractStatusText(files, overflow) {
+  const list = Array.isArray(files) ? files : [];
+  const count = list.length;
+  let msg =
+    '📂 استخراج تصاویر PDF و CBZ\n\n' +
+    '📄 فایل‌های دریافت‌شده: ' + count + ' از ' + MAX_EXTRACT_FILES + '\n' +
+    '📌 هر فایل به‌صورت ZIP جداگانه با همون اسم اصلی خودش تحویل داده می‌شه (حداکثر ۲۰ مگابایت برای هر فایل).';
+  if (count > 0) {
+    msg += '\n\n';
+    list.forEach(function (f, i) {
+      const name = String(f.file_name || ('file_' + (i + 1)));
+      const shortName = name.length > 42 ? name.slice(0, 41) + '…' : name;
+      msg += (i + 1) + '. ' + shortName + '\n';
+    });
+    msg = msg.trimEnd();
+  }
+  if (overflow) {
+    msg += '\n\n⚠️ حداکثر ' + MAX_EXTRACT_FILES + ' فایل مجاز است؛ ' + MAX_EXTRACT_FILES + ' فایل اول ثبت شد.';
+  }
+  if (count === 0) {
+    msg += '\n\nفایل‌های PDF یا CBZ خودت رو بفرست یا فوروارد کن (تا ' + MAX_EXTRACT_FILES + ' فایل):';
+  } else if (count < MAX_EXTRACT_FILES) {
+    msg += '\n\nمی‌تونی فایل‌های بعدی رو بفرستی یا روی «✅ اتمام و استخراج» بزنی:';
+  } else {
+    msg += '\n\nظرفیت تکمیل شد. برای شروع روی «✅ اتمام و استخراج» بزن:';
+  }
+  return msg;
+}
+
 function batchChoiceMarkup(start, end) {
   const label = start + ' تا ' + end;
   return {
@@ -270,6 +319,19 @@ function formatChapterLabel(ch) {
     return 'Chapter ' + clean;
   }
   return String(ch || '').trim();
+}
+
+function isExtractableDocument(doc) {
+  if (!doc) return false;
+  const fname = String(doc.file_name || '').toLowerCase();
+  const mime = String(doc.mime_type || '').toLowerCase();
+  return (
+    fname.endsWith('.pdf') ||
+    fname.endsWith('.cbz') ||
+    mime === 'application/pdf' ||
+    mime === 'application/x-cbz' ||
+    mime === 'application/vnd.comicbook+zip'
+  );
 }
 
 function isImageDocument(doc) {
@@ -351,6 +413,83 @@ async function flushGalleryItems(chatId, items, env, isAdmin) {
   session.status_msg_id = sent && sent.message_id ? sent.message_id : null;
   session.updated_at = now;
   downloads._gallery[chatId] = session;
+  await saveDownloads(env, downloads);
+}
+
+function runSerialExtract(chatId, fn) {
+  const prev = extractWriteChain.get(chatId) || Promise.resolve();
+  const next = prev.then(fn, fn);
+  extractWriteChain.set(chatId, next);
+  next.finally(function () {
+    if (extractWriteChain.get(chatId) === next) {
+      extractWriteChain.delete(chatId);
+    }
+  });
+  return next;
+}
+
+function enqueueExtractMedia(chatId, item, env) {
+  let bucket = extractBurst.get(chatId);
+  if (!bucket) {
+    bucket = { items: [], promise: null };
+    extractBurst.set(chatId, bucket);
+    bucket.promise = (async function () {
+      await new Promise(function (r) { setTimeout(r, 500); });
+      extractBurst.delete(chatId);
+      await runSerialExtract(chatId, function () {
+        return flushExtractItems(chatId, bucket.items, env);
+      });
+    })();
+  }
+  bucket.items.push(item);
+  return bucket.promise;
+}
+
+async function flushExtractItems(chatId, items, env) {
+  const downloads = await loadDownloads(env);
+  const now = Math.floor(Date.now() / 1000);
+  const session = downloads._extract && downloads._extract[chatId];
+
+  if (!session || (now - (session.updated_at || 0)) > 1800) {
+    await sendMessage(env, chatId, '📂 برای استخراج تصاویر PDF یا CBZ، اول روی دکمه «📂 استخراج PDF/CBZ» در منوی اصلی بزن.');
+    return;
+  }
+
+  const existing = Array.isArray(session.files) ? session.files : [];
+  const byMsgId = new Map();
+  existing.forEach(function (f) {
+    if (f && f.file_id) byMsgId.set(String(f.msg_id), f);
+  });
+  items.forEach(function (it) {
+    if (it && it.file_id) {
+      byMsgId.set(String(it.msg_id), {
+        msg_id: it.msg_id,
+        file_id: it.file_id,
+        file_name: it.file_name,
+      });
+    }
+  });
+
+  const merged = Array.from(byMsgId.values()).sort(function (a, b) {
+    return (Number(a.msg_id) || 0) - (Number(b.msg_id) || 0);
+  });
+  const overflow = merged.length > MAX_EXTRACT_FILES;
+  const finalFiles = merged.slice(0, MAX_EXTRACT_FILES);
+
+  if (session.status_msg_id) {
+    await deleteMessage(env, chatId, session.status_msg_id);
+  }
+  const sent = await sendMessage(
+    env,
+    chatId,
+    extractStatusText(finalFiles, overflow),
+    extractStatusMarkup(finalFiles.length)
+  );
+
+  session.files = finalFiles;
+  session.status_msg_id = sent && sent.message_id ? sent.message_id : null;
+  session.updated_at = now;
+  downloads._extract[chatId] = session;
   await saveDownloads(env, downloads);
 }
 
@@ -1090,6 +1229,115 @@ async function handleCallback(cb, env) {
     return;
   }
 
+  if (data === 'ext:cancel') {
+    await runSerialExtract(chatId, async function () {
+      const downloads = await loadDownloads(env);
+      if (downloads._extract && downloads._extract[chatId]) {
+        delete downloads._extract[chatId];
+        await saveDownloads(env, downloads);
+      }
+    });
+    await deleteMessage(env, chatId, messageId);
+    await answerCallback(env, cb.id, 'لغو شد');
+    return;
+  }
+
+  if (data === 'ext:clear') {
+    await runSerialExtract(chatId, async function () {
+      const downloads = await loadDownloads(env);
+      const now = Math.floor(Date.now() / 1000);
+      const extMap = (downloads._extract && typeof downloads._extract === 'object') ? downloads._extract : {};
+      extMap[chatId] = { files: [], status_msg_id: messageId || null, updated_at: now };
+      downloads._extract = extMap;
+      await saveDownloads(env, downloads);
+    });
+    if (messageId) {
+      await editMessageText(env, chatId, messageId, extractStatusText([], false), extractStatusMarkup(0));
+    }
+    await answerCallback(env, cb.id, 'لیست فایل‌ها پاک شد');
+    return;
+  }
+
+  if (data === 'ext:go') {
+    if (ADMIN_ONLY_DOWNLOAD && !isAdmin) {
+      await answerCallback(env, cb.id, 'این قابلیت فعلاً فقط برای مدیر فعال است.', true);
+      return;
+    }
+
+    await runSerialExtract(chatId, async function () {
+      const downloads = await loadDownloads(env);
+      const now = Math.floor(Date.now() / 1000);
+      const session = downloads._extract && downloads._extract[chatId];
+      const files = (session && Array.isArray(session.files)) ? session.files : [];
+
+      if (!session || files.length < 1) {
+        await answerCallback(env, cb.id, '❌ حداقل ۱ فایل PDF یا CBZ بفرست.', true);
+        return;
+      }
+
+      const cooldowns = (downloads._cooldowns && typeof downloads._cooldowns === 'object') ? downloads._cooldowns : {};
+      if (!isAdmin) {
+        const waitLeft = USER_COOLDOWN_SEC - (now - (cooldowns[fromId] || 0));
+        if (waitLeft > 0) {
+          await answerCallback(env, cb.id, '⏳ لطفاً ' + waitLeft + ' ثانیه صبر کن و دوباره امتحان کن.', true);
+          return;
+        }
+      }
+
+      let activeCount = 0;
+      for (const [k, v] of Object.entries(downloads)) {
+        if (!k.startsWith('_') && v && v.status === 'pending' && (now - (v.updated_at || 0)) < 300) {
+          activeCount++;
+        }
+      }
+      if (!isAdmin && activeCount >= MAX_CONCURRENT_DOWNLOADS) {
+        await answerCallback(env, cb.id, '⏳ ربات الان شلوغه. ۱ دقیقه دیگه دوباره امتحان کن.', true);
+        return;
+      }
+
+      const jobId = makeRequestId();
+      const jobs = (downloads._extract_jobs && typeof downloads._extract_jobs === 'object') ? downloads._extract_jobs : {};
+      for (const [jk, jv] of Object.entries(jobs)) {
+        if (!jv || (now - (jv.updated_at || 0)) > 3600) delete jobs[jk];
+      }
+      const picked = files.slice(0, MAX_EXTRACT_FILES).map(function (f) {
+        return { file_id: f.file_id, file_name: f.file_name || 'file' };
+      });
+      jobs[jobId] = { files: picked, updated_at: now };
+      downloads._extract_jobs = jobs;
+      delete downloads._extract[chatId];
+      cooldowns[fromId] = now;
+      downloads._cooldowns = cooldowns;
+      await saveDownloads(env, downloads);
+
+      await answerCallback(env, cb.id, '📂 شروع استخراج فایل‌ها...');
+      await deleteMessage(env, chatId, messageId);
+      const statusMsg = await sendMessage(
+        env,
+        chatId,
+        '📂 در حال استخراج تصاویر ' + picked.length + ' فایل...\nهر فایل به محض آماده شدن با اسم اصلی خودش ارسال می‌شه.'
+      );
+
+      const res = await triggerDownloadWorkflow(env, {
+        url: 'tgextract:' + jobId,
+        chatId: chatId,
+        seriesTitle: 'Extract',
+        chapterLabel: '',
+        cacheKey: '__nocache__',
+        stitchWidth: '',
+        cleanupMsgIds: statusMsg && statusMsg.message_id ? String(statusMsg.message_id) : '',
+      });
+
+      if (!res.ok) {
+        delete downloads._extract_jobs[jobId];
+        await saveDownloads(env, downloads);
+        await deleteMessage(env, chatId, statusMsg && statusMsg.message_id);
+        await sendMessage(env, chatId, '❌ خطا در شروع استخراج فایل‌ها (کد ' + res.status + ')');
+      }
+    });
+    return;
+  }
+
   if (data === 'gal:cancel') {
     await runSerialGallery(chatId, async function () {
       const downloads = await loadDownloads(env);
@@ -1371,6 +1619,7 @@ async function handleCallback(cb, env) {
     if (downloads._search && downloads._search[chatId]) delete downloads._search[chatId];
     if (downloads._worksearch && downloads._worksearch[chatId]) delete downloads._worksearch[chatId];
     if (downloads._gallery && downloads._gallery[chatId]) delete downloads._gallery[chatId];
+    if (downloads._extract && downloads._extract[chatId]) delete downloads._extract[chatId];
     await saveDownloads(env, downloads);
 
     await answerCallback(env, cb.id, 'چپتر مورد نظر رو مشخص کن');
@@ -1883,6 +2132,7 @@ async function handleCallback(cb, env) {
     if (downloads._worksearch && downloads._worksearch[chatId]) delete downloads._worksearch[chatId];
     if (downloads._req_draft && downloads._req_draft[chatId]) delete downloads._req_draft[chatId];
     if (downloads._gallery && downloads._gallery[chatId]) delete downloads._gallery[chatId];
+    if (downloads._extract && downloads._extract[chatId]) delete downloads._extract[chatId];
     await saveDownloads(env, downloads);
     await answerCallback(env, cb.id, 'شماره یا بازه چپتر رو بفرست');
     const maxBatch = isAdmin ? MAX_BATCH_ADMIN : MAX_BATCH_USER;
@@ -2078,6 +2328,33 @@ async function processUpdate(update, env) {
       }
     }
 
+    if (isExtractableDocument(doc)) {
+      if (doc.file_size && doc.file_size > 20 * 1024 * 1024) {
+        await sendMessage(
+          env,
+          chatId,
+          '❌ حجم این فایل بیشتر از ۲۰ مگابایت است (تلگرام به ربات‌ها فقط تا ۲۰ مگابایت اجازه دانلود مستقیم می‌دهد).',
+          null,
+          null,
+          message.message_id
+        );
+        return;
+      }
+      const fallbackName = String(doc.mime_type || '').toLowerCase() === 'application/pdf'
+        ? ('file_' + message.message_id + '.pdf')
+        : ('file_' + message.message_id + '.cbz');
+      await enqueueExtractMedia(
+        chatId,
+        {
+          msg_id: message.message_id,
+          file_id: doc.file_id,
+          file_name: doc.file_name || fallbackName,
+        },
+        env
+      );
+      return;
+    }
+
     const fname = String(doc.file_name || '').toLowerCase();
     const mime = String(doc.mime_type || '').toLowerCase();
     if (fname.endsWith('.zip') || mime === 'application/zip' || mime === 'application/x-zip-compressed') {
@@ -2154,6 +2431,7 @@ async function processUpdate(update, env) {
     if (downloads._req_draft && downloads._req_draft[chatId]) { delete downloads._req_draft[chatId]; dirty = true; }
     if (downloads._req_fulfill && downloads._req_fulfill[chatId]) { delete downloads._req_fulfill[chatId]; dirty = true; }
     if (downloads._gallery && downloads._gallery[chatId]) { delete downloads._gallery[chatId]; dirty = true; }
+    if (downloads._extract && downloads._extract[chatId]) { delete downloads._extract[chatId]; dirty = true; }
     if (dirty) await saveDownloads(env, downloads);
     await sendMessage(env, chatId, '✅ عملیات لغو شد.');
     return;
@@ -2170,7 +2448,42 @@ async function processUpdate(update, env) {
     return;
   }
 
+  if (command === '/extractpdf') {
+    await runSerialExtract(chatId, async function () {
+      const downloads = await loadDownloads(env);
+      const now = Math.floor(Date.now() / 1000);
+      const extMap = (downloads._extract && typeof downloads._extract === 'object') ? downloads._extract : {};
+      if (extMap[chatId] && extMap[chatId].status_msg_id) {
+        await deleteMessage(env, chatId, extMap[chatId].status_msg_id);
+      }
+      if (downloads._search && downloads._search[chatId]) delete downloads._search[chatId];
+      if (downloads._worksearch && downloads._worksearch[chatId]) delete downloads._worksearch[chatId];
+      if (downloads._req_draft && downloads._req_draft[chatId]) delete downloads._req_draft[chatId];
+      if (downloads._gallery && downloads._gallery[chatId]) delete downloads._gallery[chatId];
+
+      const sent = await sendMessage(
+        env,
+        chatId,
+        extractStatusText([], false),
+        extractStatusMarkup(0)
+      );
+      extMap[chatId] = {
+        files: [],
+        status_msg_id: sent && sent.message_id ? sent.message_id : null,
+        updated_at: now,
+      };
+      downloads._extract = extMap;
+      await saveDownloads(env, downloads);
+    });
+    return;
+  }
+
   if (command === '/stitchmenu') {
+    const downloads = await loadDownloads(env);
+    if (downloads._extract && downloads._extract[chatId]) {
+      delete downloads._extract[chatId];
+      await saveDownloads(env, downloads);
+    }
     await sendMessage(
       env,
       chatId,
@@ -2191,6 +2504,7 @@ async function processUpdate(update, env) {
       if (downloads._search && downloads._search[chatId]) delete downloads._search[chatId];
       if (downloads._worksearch && downloads._worksearch[chatId]) delete downloads._worksearch[chatId];
       if (downloads._req_draft && downloads._req_draft[chatId]) delete downloads._req_draft[chatId];
+      if (downloads._extract && downloads._extract[chatId]) delete downloads._extract[chatId];
 
       const sent = await sendMessage(
         env,
@@ -2211,10 +2525,10 @@ async function processUpdate(update, env) {
 
   if (command === '/stitchzip') {
     const downloads = await loadDownloads(env);
-    if (downloads._gallery && downloads._gallery[chatId]) {
-      delete downloads._gallery[chatId];
-      await saveDownloads(env, downloads);
-    }
+    let dirty = false;
+    if (downloads._gallery && downloads._gallery[chatId]) { delete downloads._gallery[chatId]; dirty = true; }
+    if (downloads._extract && downloads._extract[chatId]) { delete downloads._extract[chatId]; dirty = true; }
+    if (dirty) await saveDownloads(env, downloads);
     await sendMessage(
       env,
       chatId,
@@ -2231,6 +2545,7 @@ async function processUpdate(update, env) {
     if (downloads._search && downloads._search[chatId]) delete downloads._search[chatId];
     if (downloads._req_draft && downloads._req_draft[chatId]) delete downloads._req_draft[chatId];
     if (downloads._gallery && downloads._gallery[chatId]) delete downloads._gallery[chatId];
+    if (downloads._extract && downloads._extract[chatId]) delete downloads._extract[chatId];
     await saveDownloads(env, downloads);
 
     const state = await loadState(env);
@@ -2416,10 +2731,10 @@ async function processUpdate(update, env) {
     await sendMessage(env, chatId, '🏠 منوی اصلی\n\nچه کاری انجام بدهیم؟', mainMenuKeyboard(isAdmin));
   } else if (command === '/menu') {
     const downloads = await loadDownloads(env);
-    if (downloads._gallery && downloads._gallery[chatId]) {
-      delete downloads._gallery[chatId];
-      await saveDownloads(env, downloads);
-    }
+    let dirty = false;
+    if (downloads._gallery && downloads._gallery[chatId]) { delete downloads._gallery[chatId]; dirty = true; }
+    if (downloads._extract && downloads._extract[chatId]) { delete downloads._extract[chatId]; dirty = true; }
+    if (dirty) await saveDownloads(env, downloads);
     await sendMessage(env, chatId, '🏠 منوی اصلی\n\nچه کاری انجام بدهیم؟', mainMenuKeyboard(isAdmin));
   } else if (command === '/admin') {
     if (!isAdmin) { await sendMessage(env, chatId, 'Not allowed.'); return; }
@@ -2438,7 +2753,7 @@ async function processUpdate(update, env) {
     const view = buildChaptersPage(seriesMap, 1, botUsername);
     await sendMessage(env, chatId, view.text, view.markup, 'HTML');
   } else if (command === '/help') {
-    let helpText = 'Commands:\n\n/menu\n/start\n/stop\n/chapters\n/searchwork\n/stitchmenu';
+    let helpText = 'Commands:\n\n/menu\n/start\n/stop\n/chapters\n/searchwork\n/stitchmenu\n/extractpdf';
     if (isAdmin) helpText += '\n\nAdmin only:\n/admin\n/requests\n/add Title | URL\n/remove key\n/poster key (send as photo caption)\n/testdl URL';
     await sendMessage(env, chatId, helpText);
   } else if (command === '/addhelp') {
