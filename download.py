@@ -271,6 +271,13 @@ def clean_filename(text):
     return text[:80] or "chapter"
 
 
+def preserve_base_filename(file_name, fallback="extracted"):
+    name = (file_name or "").strip()
+    name = re.sub(r"\.(?:pdf|cbz)$", "", name, flags=re.I).strip()
+    name = re.sub(r'[\\/:*?"<>|\r\n\t]+', "_", name).strip(" .")
+    return name[:120] or fallback
+
+
 def guess_title_from_url(url):
     p = urlparse(url)
     if "naver.com" in p.netloc.lower():
@@ -1173,6 +1180,120 @@ def download_all_images(img_urls, referer, cookies=None):
     return downloaded
 
 
+def fetch_raw_file_from_telegram(file_id):
+    try:
+        r = requests.get(f"{TG_BASE}/getFile", params={"file_id": file_id}, timeout=30)
+        data = r.json()
+        if not data.get("ok"):
+            return None, "حجم بالای ۲۰ مگابایت یا خطای تلگرام"
+        file_path = data["result"]["file_path"]
+        dl = requests.get(f"{TG_FILE_BASE}/{file_path}", timeout=180)
+        if dl.status_code != 200 or not dl.content:
+            return None, f"خطا در دانلود (کد {dl.status_code})"
+        return dl.content, None
+    except Exception as e:
+        return None, str(e)[:60]
+
+
+def extract_pdf_images(raw_bytes):
+    import fitz
+
+    try:
+        doc = fitz.open(stream=raw_bytes, filetype="pdf")
+    except Exception:
+        return [], "فایل PDF معتبر نیست یا خراب است"
+
+    try:
+        if doc.is_encrypted and not doc.authenticate(""):
+            return [], "فایل PDF رمزدار است"
+
+        images = []
+        seen_xrefs = set()
+
+        for page in doc:
+            smasks = set()
+            raw_imgs = page.get_images(full=True)
+            for info in raw_imgs:
+                if len(info) > 1 and info[1]:
+                    smasks.add(info[1])
+
+            ordered_xrefs = []
+            try:
+                img_infos = page.get_image_info(xrefs=True)
+                img_infos.sort(key=lambda d: (round(d["bbox"][1], 1), round(d["bbox"][0], 1)))
+                for d in img_infos:
+                    xr = d.get("xref", 0)
+                    if xr and xr not in ordered_xrefs:
+                        ordered_xrefs.append(xr)
+            except Exception:
+                pass
+
+            for info in raw_imgs:
+                xr = info[0]
+                if xr and xr not in ordered_xrefs:
+                    ordered_xrefs.append(xr)
+
+            for xref in ordered_xrefs:
+                if xref in seen_xrefs or xref in smasks:
+                    continue
+                seen_xrefs.add(xref)
+                try:
+                    base = doc.extract_image(xref)
+                except Exception:
+                    continue
+                if not base or not base.get("image"):
+                    continue
+                w = base.get("width", 0)
+                h = base.get("height", 0)
+                if w < 10 or h < 10:
+                    continue
+
+                img_bytes = base["image"]
+                ext = (base.get("ext") or "jpg").lower()
+                if ext == "jpeg":
+                    ext = "jpg"
+
+                if ext in ("jpg", "png", "webp"):
+                    images.append((f"{len(images) + 1:03d}.{ext}", img_bytes))
+                else:
+                    try:
+                        pix = fitz.Pixmap(doc, xref)
+                        if pix.n - pix.alpha > 3:
+                            pix = fitz.Pixmap(fitz.csRGB, pix)
+                        images.append((f"{len(images) + 1:03d}.png", pix.tobytes("png")))
+                        pix = None
+                    except Exception:
+                        continue
+
+        return images, None
+    finally:
+        doc.close()
+
+
+def extract_cbz_images(raw_bytes):
+    images = []
+    try:
+        with zipfile.ZipFile(io.BytesIO(raw_bytes), "r") as zf:
+            names = [
+                n for n in zf.namelist()
+                if not n.endswith("/")
+                and "__MACOSX" not in n
+                and re.search(r"\.(?:jpe?g|png|webp|bmp|avif|gif)$", n, re.I)
+            ]
+            names.sort(key=natural_sort_key)
+            for idx, name in enumerate(names, start=1):
+                data = zf.read(name)
+                if not data:
+                    continue
+                ext = Path(name).suffix.lower() or ".jpg"
+                if ext == ".jpeg":
+                    ext = ".jpg"
+                images.append((f"{idx:03d}{ext}", data))
+    except zipfile.BadZipFile:
+        return [], "فایل CBZ معتبر نیست یا خراب است"
+    return images, None
+
+
 def fetch_images_from_telegram(file_ids):
     images = []
     for fid in file_ids:
@@ -1552,11 +1673,81 @@ def run_batch(use_browser, is_stitch, target_width, target_height):
 
 def main():
     use_browser = "--browser" in sys.argv
-    is_stitch, is_single_jpg, target_width, target_height = parse_stitch_spec(STITCH_WIDTH)
 
     if ADMIN_ONLY and str(CHAT_ID) != ADMIN_CHAT_ID:
         send_message(CHAT_ID, "این قابلیت فعلاً فقط برای مدیر فعال است.")
         return
+
+    if CHAPTER_URL.startswith("tgextract:"):
+        job_id = CHAPTER_URL[len("tgextract:"):].strip()
+        dl_data = load_downloads()
+        jobs = dl_data.get("_extract_jobs") or {}
+        job = jobs.get(job_id)
+        if not isinstance(job, dict) or not job.get("files"):
+            delete_messages(CHAT_ID, CLEANUP_MSG_IDS)
+            send_message(CHAT_ID, "❌ لیست فایل‌ها پیدا نشد یا منقضی شده است. لطفاً دوباره امتحان کن.")
+            sys.exit(1)
+
+        items = list(job["files"])[:10]
+        del jobs[job_id]
+        dl_data["_extract_jobs"] = jobs
+        try:
+            save_downloads(dl_data)
+        except Exception as e:
+            print(f"[extract] cleanup warning: {e}")
+
+        failed = []
+        delivered = 0
+
+        for idx, item in enumerate(items, start=1):
+            fid = (item.get("file_id") or "").strip()
+            orig_name = (item.get("file_name") or f"file_{idx}").strip()
+            if not fid:
+                failed.append(f"{orig_name} (شناسه نامعتبر)")
+                continue
+
+            raw_bytes, dl_err = fetch_raw_file_from_telegram(fid)
+            if dl_err or not raw_bytes:
+                failed.append(f"{orig_name} ({dl_err or 'خطا در دانلود'})")
+                continue
+
+            low_name = orig_name.lower()
+            is_pdf = low_name.endswith(".pdf") or raw_bytes[:5] == b"%PDF-"
+            is_cbz = low_name.endswith(".cbz") or raw_bytes[:4] in (b"PK\x03\x04", b"PK\x05\x06")
+
+            if is_pdf:
+                images, ext_err = extract_pdf_images(raw_bytes)
+            elif is_cbz:
+                images, ext_err = extract_cbz_images(raw_bytes)
+            else:
+                failed.append(f"{orig_name} (فرمت پشتیبانی نمی‌شود)")
+                continue
+
+            if ext_err:
+                failed.append(f"{orig_name} ({ext_err})")
+                continue
+            if not images:
+                failed.append(f"{orig_name} (تصویری داخل فایل پیدا نشد)")
+                continue
+
+            base_name = preserve_base_filename(orig_name, fallback=f"extracted_{idx}")
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                zip_paths = build_zip_parts(images, base_name, tmp_dir)
+                total_parts = len(zip_paths)
+                for p_idx, zpath in enumerate(zip_paths, start=1):
+                    part_note = f" (پارت {p_idx} از {total_parts})" if total_parts > 1 else ""
+                    caption = f"📂 {base_name}{part_note}\n🖼 {len(images)} تصویر استخراج‌شده"
+                    send_document(CHAT_ID, zpath, caption, reply_markup=None)
+            delivered += 1
+            time.sleep(0.4)
+
+        delete_messages(CHAT_ID, CLEANUP_MSG_IDS)
+        if failed:
+            send_message(CHAT_ID, "⚠️ این فایل‌ها استخراج نشدند:\n• " + "\n• ".join(failed))
+        print(f"Done! Extracted {delivered}/{len(items)} files.")
+        return
+
+    is_stitch, is_single_jpg, target_width, target_height = parse_stitch_spec(STITCH_WIDTH)
 
     if is_single_jpg and CHAPTER_URL.startswith("tggallery:"):
         job_id = CHAPTER_URL[len("tggallery:"):].strip()
