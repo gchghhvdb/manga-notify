@@ -9,6 +9,7 @@ import base64
 import hashlib
 import zipfile
 import tempfile
+import unicodedata
 from pathlib import Path
 from urllib.parse import urlparse, urljoin, parse_qs, quote
 
@@ -176,8 +177,45 @@ def build_chapter_url(base_url, ch_num):
     return None
 
 
+PERSIAN_ARABIC_DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
+
+
+def _is_zip_junk(name):
+    norm_path = str(name or "").replace("\\", "/").strip("/")
+    if not norm_path:
+        return True
+    segs = norm_path.split("/")
+    return any(s == "__MACOSX" or s.startswith(".") for s in segs)
+
+
+def _nat_tokens(text):
+    s = unicodedata.normalize("NFKC", str(text or "")).translate(PERSIAN_ARABIC_DIGITS).lower().strip()
+    parts = re.split(r"([0-9]+)", s)
+    out = []
+    for p in parts:
+        if p.isdigit():
+            out.append((0, int(p)))
+        else:
+            cleaned = re.sub(r"[\s\-_.()\[\]{}]+", " ", p).strip()
+            out.append((1, cleaned))
+    while out and out[-1] == (1, ""):
+        out.pop()
+    return tuple(out)
+
+
 def natural_sort_key(text):
-    return [int(t) if t.isdigit() else t.lower() for t in re.split(r"(\d+)", text)]
+    norm_path = str(text or "").replace("\\", "/").strip("/")
+    segs = [s for s in norm_path.split("/") if s]
+    if not segs:
+        return ((), (), "", "")
+    dirs = tuple(_nat_tokens(d) for d in segs[:-1])
+    filename = segs[-1]
+    dot = filename.rfind(".")
+    if dot > 0:
+        stem, ext = filename[:dot], filename[dot + 1:].lower()
+    else:
+        stem, ext = filename, ""
+    return (dirs, _nat_tokens(stem), ext, norm_path.lower())
 
 
 def load_downloads():
@@ -1277,8 +1315,8 @@ def extract_cbz_images(raw_bytes):
             names = [
                 n for n in zf.namelist()
                 if not n.endswith("/")
-                and "__MACOSX" not in n
-                and re.search(r"\.(?:jpe?g|png|webp|bmp|avif|gif)$", n, re.I)
+                and not _is_zip_junk(n)
+                and re.search(r"\.(?:jpe?g|jfif|png|webp|bmp|avif|gif)$", n, re.I)
             ]
             names.sort(key=natural_sort_key)
             for idx, name in enumerate(names, start=1):
@@ -1310,10 +1348,12 @@ def fetch_images_from_telegram(file_ids):
             names = [
                 n for n in zf.namelist()
                 if not n.endswith("/")
-                and "__MACOSX" not in n
-                and re.search(r"\.(jpe?g|png|webp|bmp|avif)$", n, re.I)
+                and not _is_zip_junk(n)
+                and re.search(r"\.(?:jpe?g|jfif|png|webp|bmp|avif|gif)$", n, re.I)
             ]
             names.sort(key=natural_sort_key)
+            if names:
+                print(f"[tg-zip] sorted {len(names)} images: {names[:5]} ... {names[-3:]}")
             for name in names:
                 images.append((name, zf.read(name)))
     return images if len(images) >= 2 else None
@@ -1414,6 +1454,7 @@ def stitch_images_balanced(images, target_width=0, target_height=STITCH_TARGET_H
     N = max(1, round(total / safe_h))
     H = math.ceil(total / N)
 
+    pad = max(3, len(str(N)))
     stitched = []
     for k in range(N):
         a = k * H
@@ -1439,7 +1480,7 @@ def stitch_images_balanced(images, target_width=0, target_height=STITCH_TARGET_H
 
         buf = io.BytesIO()
         canvas.save(buf, format="JPEG", quality=STITCH_JPEG_QUALITY, optimize=True)
-        stitched.append((f"manhwa_page_{k + 1:02d}.jpg", buf.getvalue()))
+        stitched.append((f"manhwa_page_{k + 1:0{pad}d}.jpg", buf.getvalue()))
         canvas.close()
 
     for p in pil_pages:
