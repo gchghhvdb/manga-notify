@@ -25,16 +25,6 @@ const DOWNLOAD_SITES = [
   'naver.com',
 ];
 
-const GLOBAL_SEARCH_SITES_TEXT =
-  '• asurascans.com/comics\n' +
-  '• omegascans.org\n' +
-  '• vortexscans.org\n' +
-  '• templecomic.com\n' +
-  '• rawkuma.net\n' +
-  '• asterscans.com\n' +
-  '• kingofshojo.com\n' +
-  '• gomuraw.space';
-
 let cachedBotUsername = null;
 const galleryBurst = new Map();
 const galleryWriteChain = new Map();
@@ -102,7 +92,6 @@ const REQ_FULFILL_CANCEL_MARKUP = {
 const BUTTON_MAP = {
   '📌 آخرین چپترها': '/chapters',
   '🔍 جستجو در کارها': '/searchwork',
-  '🌐 جستجوی سراسری': '/globalsearch',
   '✂️ چسباندن فایل': '/stitchmenu',
   '✂️ چسباندن فایل زیپ': '/stitchmenu',
   '📂 استخراج PDF/CBZ': '/extractpdf',
@@ -124,18 +113,17 @@ function mainMenuKeyboard(isAdmin) {
     return {
       keyboard: [
         [
+          { text: '📌 آخرین چپترها', style: 'primary' },
           { text: '🔍 جستجو در کارها', style: 'primary' },
-          { text: '🌐 جستجوی سراسری', style: 'primary' },
         ],
         [
           { text: '✂️ چسباندن فایل', style: 'primary' },
           { text: '📂 استخراج PDF/CBZ', style: 'primary' },
         ],
         [
-          { text: '📌 آخرین چپترها', style: 'primary' },
           { text: '📬 اعلان درخواست‌ها', style: 'primary' },
+          { text: '🛠 پنل مدیریت', style: 'primary' },
         ],
-        [{ text: '🛠 پنل مدیریت', style: 'primary' }],
         [{ text: '❓ راهنما' }],
       ],
       resize_keyboard: true,
@@ -144,14 +132,13 @@ function mainMenuKeyboard(isAdmin) {
   }
   const rows = [
     [
+      { text: '📌 آخرین چپترها', style: 'primary' },
       { text: '🔍 جستجو در کارها', style: 'primary' },
-      { text: '🌐 جستجوی سراسری', style: 'primary' },
     ],
     [
       { text: '✂️ چسباندن فایل', style: 'primary' },
       { text: '📂 استخراج PDF/CBZ', style: 'primary' },
     ],
-    [{ text: '📌 آخرین چپترها', style: 'primary' }],
     [{ text: '❓ راهنما' }],
   ];
   return { keyboard: rows, resize_keyboard: true, is_persistent: false };
@@ -1243,54 +1230,6 @@ async function handleCallback(cb, env) {
     return;
   }
 
-  if (data.startsWith('gsel:')) {
-    const pickId = data.slice(5);
-    const downloads = await loadDownloads(env);
-    const now = Math.floor(Date.now() / 1000);
-    const resultsMap = (downloads._gsearch_results && typeof downloads._gsearch_results === 'object') ? downloads._gsearch_results : {};
-    const item = resultsMap[pickId];
-
-    if (!item || !item.url || (now - (item.updated_at || 0)) > 3600) {
-      await answerCallback(env, cb.id, 'این نتیجه منقضی شده است؛ دوباره جستجوی سراسری را بزن.', true);
-      return;
-    }
-
-    const cooldowns = (downloads._cooldowns && typeof downloads._cooldowns === 'object') ? downloads._cooldowns : {};
-    if (!isAdmin) {
-      const waitLeft = USER_COOLDOWN_SEC - (now - (cooldowns[fromId] || 0));
-      if (waitLeft > 0) {
-        await answerCallback(env, cb.id, '⏳ لطفاً ' + waitLeft + ' ثانیه صبر کن و دوباره امتحان کن.', true);
-        return;
-      }
-      cooldowns[fromId] = now;
-      downloads._cooldowns = cooldowns;
-      await saveDownloads(env, downloads);
-    }
-
-    await answerCallback(env, cb.id, '⏳ در حال دریافت آخرین چپتر...');
-    const statusMsg = await sendMessage(
-      env,
-      chatId,
-      '⏳ در حال دریافت آخرین چپتر «' + (item.title || 'کار') + '» از ' + (item.site || 'سایت') + '...'
-    );
-
-    const res = await triggerDownloadWorkflow(env, {
-      url: 'tgsearchpick:' + pickId,
-      chatId: chatId,
-      seriesTitle: item.title || '',
-      chapterLabel: '',
-      cacheKey: '__nocache__',
-      stitchWidth: '',
-      cleanupMsgIds: statusMsg && statusMsg.message_id ? String(statusMsg.message_id) : '',
-    });
-
-    if (!res.ok) {
-      await deleteMessage(env, chatId, statusMsg && statusMsg.message_id);
-      await sendMessage(env, chatId, '❌ خطا در دریافت مشخصات چپتر (کد ' + res.status + ')');
-    }
-    return;
-  }
-
   if (data === 'ext:cancel') {
     await runSerialExtract(chatId, async function () {
       const downloads = await loadDownloads(env);
@@ -1680,7 +1619,6 @@ async function handleCallback(cb, env) {
     downloads._req_draft = drafts;
     if (downloads._search && downloads._search[chatId]) delete downloads._search[chatId];
     if (downloads._worksearch && downloads._worksearch[chatId]) delete downloads._worksearch[chatId];
-    if (downloads._gsearch && downloads._gsearch[chatId]) delete downloads._gsearch[chatId];
     if (downloads._gallery && downloads._gallery[chatId]) delete downloads._gallery[chatId];
     if (downloads._extract && downloads._extract[chatId]) delete downloads._extract[chatId];
     await saveDownloads(env, downloads);
@@ -2193,7 +2131,6 @@ async function handleCallback(cb, env) {
     };
     downloads._search = searchMap;
     if (downloads._worksearch && downloads._worksearch[chatId]) delete downloads._worksearch[chatId];
-    if (downloads._gsearch && downloads._gsearch[chatId]) delete downloads._gsearch[chatId];
     if (downloads._req_draft && downloads._req_draft[chatId]) delete downloads._req_draft[chatId];
     if (downloads._gallery && downloads._gallery[chatId]) delete downloads._gallery[chatId];
     if (downloads._extract && downloads._extract[chatId]) delete downloads._extract[chatId];
@@ -2312,7 +2249,6 @@ async function processUpdate(update, env) {
   if (!message) return;
   const chat = message.chat || {};
   const chatId = String(chat.id);
-  const fromId = String((message.from && message.from.id) || chatId);
   const isAdmin = chatId === String(env.ADMIN_CHAT_ID);
 
   if (message.document) {
@@ -2492,7 +2428,6 @@ async function processUpdate(update, env) {
     let dirty = false;
     if (downloads._search && downloads._search[chatId]) { delete downloads._search[chatId]; dirty = true; }
     if (downloads._worksearch && downloads._worksearch[chatId]) { delete downloads._worksearch[chatId]; dirty = true; }
-    if (downloads._gsearch && downloads._gsearch[chatId]) { delete downloads._gsearch[chatId]; dirty = true; }
     if (downloads._batch && downloads._batch[chatId]) { delete downloads._batch[chatId]; dirty = true; }
     if (downloads._req_draft && downloads._req_draft[chatId]) { delete downloads._req_draft[chatId]; dirty = true; }
     if (downloads._req_fulfill && downloads._req_fulfill[chatId]) { delete downloads._req_fulfill[chatId]; dirty = true; }
@@ -2514,29 +2449,6 @@ async function processUpdate(update, env) {
     return;
   }
 
-  if (command === '/globalsearch') {
-    const downloads = await loadDownloads(env);
-    const gs = (downloads._gsearch && typeof downloads._gsearch === 'object') ? downloads._gsearch : {};
-    gs[chatId] = { updated_at: Math.floor(Date.now() / 1000) };
-    downloads._gsearch = gs;
-    if (downloads._search && downloads._search[chatId]) delete downloads._search[chatId];
-    if (downloads._worksearch && downloads._worksearch[chatId]) delete downloads._worksearch[chatId];
-    if (downloads._req_draft && downloads._req_draft[chatId]) delete downloads._req_draft[chatId];
-    if (downloads._gallery && downloads._gallery[chatId]) delete downloads._gallery[chatId];
-    if (downloads._extract && downloads._extract[chatId]) delete downloads._extract[chatId];
-    await saveDownloads(env, downloads);
-
-    await sendMessage(
-      env,
-      chatId,
-      '🌐 جستجوی سراسری\n\n' +
-      'جستجو فقط داخل این سایت‌های پشتیبانی‌شده انجام می‌شود:\n' +
-      GLOBAL_SEARCH_SITES_TEXT + '\n\n' +
-      'اسم مانهوا یا مانگا رو بنویس و بفرست (لغو: /cancel):'
-    );
-    return;
-  }
-
   if (command === '/extractpdf') {
     await runSerialExtract(chatId, async function () {
       const downloads = await loadDownloads(env);
@@ -2547,7 +2459,6 @@ async function processUpdate(update, env) {
       }
       if (downloads._search && downloads._search[chatId]) delete downloads._search[chatId];
       if (downloads._worksearch && downloads._worksearch[chatId]) delete downloads._worksearch[chatId];
-      if (downloads._gsearch && downloads._gsearch[chatId]) delete downloads._gsearch[chatId];
       if (downloads._req_draft && downloads._req_draft[chatId]) delete downloads._req_draft[chatId];
       if (downloads._gallery && downloads._gallery[chatId]) delete downloads._gallery[chatId];
 
@@ -2593,7 +2504,6 @@ async function processUpdate(update, env) {
       }
       if (downloads._search && downloads._search[chatId]) delete downloads._search[chatId];
       if (downloads._worksearch && downloads._worksearch[chatId]) delete downloads._worksearch[chatId];
-      if (downloads._gsearch && downloads._gsearch[chatId]) delete downloads._gsearch[chatId];
       if (downloads._req_draft && downloads._req_draft[chatId]) delete downloads._req_draft[chatId];
       if (downloads._extract && downloads._extract[chatId]) delete downloads._extract[chatId];
 
@@ -2619,7 +2529,6 @@ async function processUpdate(update, env) {
     let dirty = false;
     if (downloads._gallery && downloads._gallery[chatId]) { delete downloads._gallery[chatId]; dirty = true; }
     if (downloads._extract && downloads._extract[chatId]) { delete downloads._extract[chatId]; dirty = true; }
-    if (downloads._gsearch && downloads._gsearch[chatId]) { delete downloads._gsearch[chatId]; dirty = true; }
     if (dirty) await saveDownloads(env, downloads);
     await sendMessage(
       env,
@@ -2635,7 +2544,6 @@ async function processUpdate(update, env) {
     ws[chatId] = { updated_at: Math.floor(Date.now() / 1000) };
     downloads._worksearch = ws;
     if (downloads._search && downloads._search[chatId]) delete downloads._search[chatId];
-    if (downloads._gsearch && downloads._gsearch[chatId]) delete downloads._gsearch[chatId];
     if (downloads._req_draft && downloads._req_draft[chatId]) delete downloads._req_draft[chatId];
     if (downloads._gallery && downloads._gallery[chatId]) delete downloads._gallery[chatId];
     if (downloads._extract && downloads._extract[chatId]) delete downloads._extract[chatId];
@@ -2650,55 +2558,6 @@ async function processUpdate(update, env) {
   if (!text.startsWith('/')) {
     const downloads = await loadDownloads(env);
     const now = Math.floor(Date.now() / 1000);
-
-    const pendingGlobal = downloads._gsearch && downloads._gsearch[chatId];
-    if (pendingGlobal && (now - (pendingGlobal.updated_at || 0)) < 600) {
-      const queryText = text.trim().slice(0, 120);
-      if (!queryText) return;
-
-      if (!isAdmin) {
-        const cooldowns = (downloads._cooldowns && typeof downloads._cooldowns === 'object') ? downloads._cooldowns : {};
-        const waitLeft = USER_COOLDOWN_SEC - (now - (cooldowns[fromId] || 0));
-        if (waitLeft > 0) {
-          await sendMessage(env, chatId, '⏳ لطفاً ' + waitLeft + ' ثانیه صبر کن و دوباره امتحان کن.');
-          return;
-        }
-        cooldowns[fromId] = now;
-        downloads._cooldowns = cooldowns;
-      }
-
-      delete downloads._gsearch[chatId];
-      const jobId = makeRequestId();
-      const jobs = (downloads._gsearch_jobs && typeof downloads._gsearch_jobs === 'object') ? downloads._gsearch_jobs : {};
-      for (const [jk, jv] of Object.entries(jobs)) {
-        if (!jv || (now - (jv.updated_at || 0)) > 3600) delete jobs[jk];
-      }
-      jobs[jobId] = { query: queryText, updated_at: now };
-      downloads._gsearch_jobs = jobs;
-      await saveDownloads(env, downloads);
-
-      const statusMsg = await sendMessage(
-        env,
-        chatId,
-        '🌐 در حال جستجوی «' + queryText + '»...\nحدود ۱۵ تا ۲۵ ثانیه صبر کن.'
-      );
-
-      const res = await triggerDownloadWorkflow(env, {
-        url: 'tggsearch:' + jobId,
-        chatId: chatId,
-        seriesTitle: queryText,
-        chapterLabel: '',
-        cacheKey: '__nocache__',
-        stitchWidth: '',
-        cleanupMsgIds: statusMsg && statusMsg.message_id ? String(statusMsg.message_id) : '',
-      });
-
-      if (!res.ok) {
-        await deleteMessage(env, chatId, statusMsg && statusMsg.message_id);
-        await sendMessage(env, chatId, '❌ خطا در شروع جستجوی سراسری (کد ' + res.status + ')');
-      }
-      return;
-    }
 
     const pendingReq = downloads._req_draft && downloads._req_draft[chatId];
     if (pendingReq && pendingReq.step === 'chapter' && (now - (pendingReq.updated_at || 0)) < 600) {
@@ -2876,7 +2735,6 @@ async function processUpdate(update, env) {
     let dirty = false;
     if (downloads._gallery && downloads._gallery[chatId]) { delete downloads._gallery[chatId]; dirty = true; }
     if (downloads._extract && downloads._extract[chatId]) { delete downloads._extract[chatId]; dirty = true; }
-    if (downloads._gsearch && downloads._gsearch[chatId]) { delete downloads._gsearch[chatId]; dirty = true; }
     if (dirty) await saveDownloads(env, downloads);
     await sendMessage(env, chatId, '🏠 منوی اصلی\n\nچه کاری انجام بدهیم؟', mainMenuKeyboard(isAdmin));
   } else if (command === '/admin') {
@@ -2896,7 +2754,7 @@ async function processUpdate(update, env) {
     const view = buildChaptersPage(seriesMap, 1, botUsername);
     await sendMessage(env, chatId, view.text, view.markup, 'HTML');
   } else if (command === '/help') {
-    let helpText = 'Commands:\n\n/menu\n/start\n/stop\n/chapters\n/searchwork\n/globalsearch\n/stitchmenu\n/extractpdf';
+    let helpText = 'Commands:\n\n/menu\n/start\n/stop\n/chapters\n/searchwork\n/stitchmenu\n/extractpdf';
     if (isAdmin) helpText += '\n\nAdmin only:\n/admin\n/requests\n/add Title | URL\n/remove key\n/poster key (send as photo caption)\n/testdl URL';
     await sendMessage(env, chatId, helpText);
   } else if (command === '/addhelp') {
