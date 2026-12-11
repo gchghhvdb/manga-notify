@@ -30,7 +30,6 @@ const GLOBAL_SEARCH_SITES_TEXT =
   '• omegascans.org\n' +
   '• vortexscans.org\n' +
   '• templecomic.com\n' +
-  '• en-thunderscans.com\n' +
   '• rawkuma.net\n' +
   '• asterscans.com\n' +
   '• kingofshojo.com\n' +
@@ -157,7 +156,6 @@ function mainMenuKeyboard(isAdmin) {
   ];
   return { keyboard: rows, resize_keyboard: true, is_persistent: false };
 }
-
 
 function stitchMenuKeyboard() {
   return {
@@ -878,7 +876,7 @@ function buildPosterPage(seriesMap, page) {
 
   const sorted = entries.sort(function (a, b) {
     const tA = String((a[1] && a[1].title) || a[0]).toLowerCase();
-    const tB = String((b[1] && a[1].title) || b[0]).toLowerCase();
+    const tB = String((b[1] && b[1].title) || b[0]).toLowerCase();
     return tA.localeCompare(tB);
   });
 
@@ -1269,11 +1267,11 @@ async function handleCallback(cb, env) {
       await saveDownloads(env, downloads);
     }
 
-    await answerCallback(env, cb.id, '⏳ در حال دریافت آخرین چپتر...');
+    await answerCallback(env, cb.id, '⏳ در حال دریافت مشخصات و آخرین چپتر...');
     const statusMsg = await sendMessage(
       env,
       chatId,
-      '⏳ در حال دریافت آخرین چپتر «' + (item.title || 'کار') + '» از ' + (item.site || 'سایت') + '...'
+      '⏳ در حال دریافت مشخصات و آخرین چپتر رایگان «' + (item.title || 'کار') + '» از ' + (item.site || 'سایت') + '...'
     );
 
     const res = await triggerDownloadWorkflow(env, {
@@ -2314,6 +2312,7 @@ async function processUpdate(update, env) {
   if (!message) return;
   const chat = message.chat || {};
   const chatId = String(chat.id);
+  const fromId = String((message.from && message.from.id) || chatId);
   const isAdmin = chatId === String(env.ADMIN_CHAT_ID);
 
   if (message.document) {
@@ -2678,12 +2677,11 @@ async function processUpdate(update, env) {
       downloads._gsearch_jobs = jobs;
       await saveDownloads(env, downloads);
 
-            const statusMsg = await sendMessage(
+      const statusMsg = await sendMessage(
         env,
         chatId,
         '🌐 در حال جستجوی «' + queryText + '»...\nحدود ۱۵ تا ۲۵ ثانیه صبر کن.'
       );
-
 
       const res = await triggerDownloadWorkflow(env, {
         url: 'tggsearch:' + jobId,
