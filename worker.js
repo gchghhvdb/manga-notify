@@ -1267,11 +1267,11 @@ async function handleCallback(cb, env) {
       await saveDownloads(env, downloads);
     }
 
-    await answerCallback(env, cb.id, '⏳ در حال دریافت مشخصات و آخرین چپتر...');
+    await answerCallback(env, cb.id, '⏳ در حال دریافت آخرین چپتر...');
     const statusMsg = await sendMessage(
       env,
       chatId,
-      '⏳ در حال دریافت مشخصات و آخرین چپتر رایگان «' + (item.title || 'کار') + '» از ' + (item.site || 'سایت') + '...'
+      '⏳ در حال دریافت آخرین چپتر «' + (item.title || 'کار') + '» از ' + (item.site || 'سایت') + '...'
     );
 
     const res = await triggerDownloadWorkflow(env, {
