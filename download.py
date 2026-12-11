@@ -10,6 +10,7 @@ import hashlib
 import zipfile
 import tempfile
 from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from urllib.parse import urlparse, urljoin, parse_qs, quote
 
 import requests
@@ -43,6 +44,18 @@ MAX_JPEG_DIM = 65000
 MAX_CACHE_ENTRIES = 2000
 STITCH_TARGET_HEIGHT = 10000
 STITCH_JPEG_QUALITY = 92
+
+GLOBAL_SEARCH_TARGETS = [
+    ("Asura", "https://asurascans.com/comics", "https://asurascans.com"),
+    ("Omega", "https://omegascans.org", "https://omegascans.org"),
+    ("Vortex", "https://vortexscans.org", "https://vortexscans.org"),
+    ("Temple", "https://templecomic.com", "https://templecomic.com"),
+    ("Thunder", "https://en-thunderscans.com", "https://en-thunderscans.com"),
+    ("RawKuma", "https://rawkuma.net", "https://rawkuma.net"),
+    ("Aster", "https://asterscans.com", "https://asterscans.com"),
+    ("KingOfShojo", "https://kingofshojo.com", "https://kingofshojo.com"),
+    ("GomuRaw", "https://gomuraw.space", "https://gomuraw.space"),
+]
 
 GIST_API = f"https://api.github.com/gists/{GIST_ID}"
 GIST_HEADERS = {
@@ -93,6 +106,11 @@ MIME_EXT = {
     "image/png": ".png",
     "image/avif": ".avif",
 }
+
+CHAPTER_LINK_RE = re.compile(
+    r"(?:chapter|chap|ch|episode|ep)[\s\-_.:#/]*(\d{1,5}(?:\.\d+)?)",
+    re.I,
+)
 
 
 def parse_stitch_spec(spec):
@@ -214,12 +232,11 @@ def save_downloads(data):
     r.raise_for_status()
 
 
-def send_message(chat_id, text):
-    requests.post(
-        f"{TG_BASE}/sendMessage",
-        json={"chat_id": str(chat_id), "text": text},
-        timeout=30,
-    )
+def send_message(chat_id, text, reply_markup=None):
+    payload = {"chat_id": str(chat_id), "text": text, "disable_web_page_preview": True}
+    if reply_markup:
+        payload["reply_markup"] = reply_markup
+    requests.post(f"{TG_BASE}/sendMessage", json=payload, timeout=30)
 
 
 def delete_messages(chat_id, msg_ids_str):
@@ -276,6 +293,295 @@ def preserve_base_filename(file_name, fallback="extracted"):
     name = re.sub(r"\.(?:pdf|cbz)$", "", name, flags=re.I).strip()
     name = re.sub(r'[\\/:*?"<>|\r\n\t]+', "_", name).strip(" .")
     return name[:120] or fallback
+
+
+def _search_tokens(query):
+    clean = re.sub(r"[^\w\s]+", " ", (query or "").lower(), flags=re.U)
+    return [t for t in clean.split() if len(t) >= 2]
+
+
+def _matches_query(title, url, query):
+    q_low = (query or "").lower().strip()
+    if not q_low:
+        return False
+    t_low = (title or "").lower().strip()
+    u_low = (url or "").lower()
+    if q_low in t_low:
+        return True
+    tokens = _search_tokens(q_low)
+    if not tokens:
+        return q_low in u_low
+    return all(tok in t_low or tok in u_low for tok in tokens)
+
+
+def _is_series_candidate_url(url, origin):
+    try:
+        p = urlparse(url)
+        if p.scheme not in ("http", "https"):
+            return False
+        if urlparse(origin).netloc.lower() not in p.netloc.lower():
+            return False
+        path_low = p.path.lower()
+        if any(
+            x in path_low
+            for x in (
+                "/chapter", "/chap-", "/ch-", "/ep-", "/episode",
+                "/login", "/register", "/dmca", "/privacy", "/terms",
+                "/contact", "/bookmark", "/search", "/page/", "/tag/",
+                "/genre/", "/genres/", "/author/", "/artist/", "/feed",
+            )
+        ):
+            return False
+        if re.search(r"-(?:chapter|chap|ch|ep)-\d+", path_low):
+            return False
+        segs = [s for s in p.path.split("/") if s]
+        return len(segs) >= 1
+    except Exception:
+        return False
+
+
+def _clean_candidate_title(raw_title):
+    t = re.sub(r"\s+", " ", (raw_title or "")).strip()
+    t = re.sub(r"\s*[-|–—]\s*(?:chapter|chap|ch|ep)\.?\s*\d+.*$", "", t, flags=re.I).strip()
+    return t[:90]
+
+
+def _extract_search_matches_from_html(html, origin, query):
+    soup = BeautifulSoup(html, "html.parser")
+    found = []
+    seen = set()
+
+    for a in soup.find_all("a"):
+        href = (a.get("href") or "").strip()
+        if not href or href.startswith("#") or href.lower().startswith("javascript:"):
+            continue
+        full_url = urljoin(origin + "/", href)
+        if not _is_series_candidate_url(full_url, origin):
+            continue
+
+        title_cand = (
+            a.get("title")
+            or a.get("data-title")
+            or a.get("aria-label")
+            or ""
+        ).strip()
+        if not title_cand:
+            img = a.find("img")
+            if img:
+                title_cand = (img.get("alt") or img.get("title") or "").strip()
+        if not title_cand:
+            title_cand = a.get_text(" ", strip=True)
+
+        title_clean = _clean_candidate_title(title_cand)
+        if len(title_clean) < 2:
+            continue
+
+        if _matches_query(title_clean, full_url, query):
+            norm_u = full_url.rstrip("/").lower()
+            if norm_u not in seen:
+                seen.add(norm_u)
+                found.append({"title": title_clean, "url": full_url})
+                if len(found) >= 5:
+                    break
+
+    return found
+
+
+def _search_single_site(site_label, base_url, origin, query):
+    session = creq.Session(impersonate="chrome124")
+    q_enc = quote(query)
+    search_urls = [
+        f"{origin}/?s={q_enc}",
+        f"{base_url.rstrip('/')}/?s={q_enc}",
+        f"{origin}/series?search={q_enc}",
+        f"{origin}/comics?search={q_enc}",
+        f"{origin}/manga?search={q_enc}",
+        f"{base_url.rstrip('/')}/?search={q_enc}",
+        f"{origin}/?q={q_enc}",
+    ]
+    seen_req = set()
+    for s_url in search_urls:
+        if s_url in seen_req:
+            continue
+        seen_req.add(s_url)
+        try:
+            r = session.get(
+                s_url,
+                headers={**PAGE_HEADERS, "Referer": origin + "/"},
+                timeout=18,
+            )
+            if r.status_code != 200 or not r.text:
+                continue
+            matches = _extract_search_matches_from_html(r.text, origin, query)
+            if matches:
+                return [
+                    {"site": site_label, "title": m["title"], "url": m["url"]}
+                    for m in matches[:4]
+                ]
+        except Exception:
+            continue
+    return []
+
+
+def run_global_search_job(job_id):
+    dl_data = load_downloads()
+    jobs = dl_data.get("_gsearch_jobs") or {}
+    job = jobs.get(job_id)
+    if not isinstance(job, dict) or not (job.get("query") or "").strip():
+        delete_messages(CHAT_ID, CLEANUP_MSG_IDS)
+        send_message(CHAT_ID, "❌ درخواست جستجو پیدا نشد یا منقضی شده است.")
+        sys.exit(1)
+
+    query = job["query"].strip()
+    del jobs[job_id]
+    dl_data["_gsearch_jobs"] = jobs
+    try:
+        save_downloads(dl_data)
+    except Exception as e:
+        print(f"[gsearch] cleanup warning: {e}")
+
+    all_hits = []
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        futures = [
+            pool.submit(_search_single_site, label, b_url, orig, query)
+            for label, b_url, orig in GLOBAL_SEARCH_TARGETS
+        ]
+        for fut in as_completed(futures):
+            try:
+                res_list = fut.result()
+                if res_list:
+                    all_hits.extend(res_list)
+            except Exception as e:
+                print(f"[gsearch] worker err: {e}")
+
+    delete_messages(CHAT_ID, CLEANUP_MSG_IDS)
+
+    if not all_hits:
+        send_message(
+            CHAT_ID,
+            f"❌ نتیجه‌ای برای «{query}» در سایت‌های پشتیبانی‌شده پیدا نشد."
+        )
+        return
+
+    shown = all_hits[:12]
+    results_store = dl_data.get("_gsearch_results")
+    if not isinstance(results_store, dict):
+        results_store = {}
+
+    now_ts = int(time.time())
+    for k in [k for k, v in results_store.items() if not isinstance(v, dict) or (now_ts - v.get("updated_at", 0)) > 3600]:
+        del results_store[k]
+
+    kb = []
+    for item in shown:
+        pick_id = hashlib.md5(f"{item['site']}|{item['url']}|{now_ts}".encode()).hexdigest()[:10]
+        results_store[pick_id] = {
+            "site": item["site"],
+            "title": item["title"],
+            "url": item["url"],
+            "updated_at": now_ts,
+        }
+        btn_txt = f"{item['site']} • {item['title']}"
+        if len(btn_txt) > 58:
+            btn_txt = btn_txt[:57] + "…"
+        kb.append([{"text": btn_txt, "callback_data": f"gsel:{pick_id}"}])
+
+    dl_data["_gsearch_results"] = results_store
+    try:
+        save_downloads(dl_data)
+    except Exception as e:
+        print(f"[gsearch] save results warning: {e}")
+
+    send_message(
+        CHAT_ID,
+        f"🌐 نتایج جستجوی سراسری برای «{query}» ({len(shown)} مورد):\nروی کار مورد نظرت بزن تا آخرین چپترش دریافت شود:",
+        reply_markup={"inline_keyboard": kb},
+    )
+
+
+def _extract_latest_chapter_from_series(series_url):
+    session = creq.Session(impersonate="chrome124")
+    try:
+        r = session.get(
+            series_url,
+            headers={**PAGE_HEADERS, "Referer": series_url},
+            timeout=25,
+        )
+        if r.status_code != 200 or not r.text:
+            return None
+    except Exception:
+        return None
+
+    soup = BeautifulSoup(r.text, "html.parser")
+    slug = urlparse(series_url).path.rstrip("/").split("/")[-1].lower()
+    cands = []
+
+    for a in soup.find_all("a"):
+        href = (a.get("href") or "").strip()
+        if not href or href.startswith("#") or href.lower().startswith("javascript:"):
+            continue
+        full = urljoin(series_url, href)
+        txt = a.get_text(" ", strip=True)
+        m = CHAPTER_LINK_RE.search(txt) or CHAPTER_LINK_RE.search(full)
+        if not m:
+            continue
+        if slug and len(slug) >= 4 and slug not in full.lower() and "chapter" not in full.lower() and "/ch" not in full.lower():
+            continue
+        try:
+            num_val = float(m.group(1))
+        except Exception:
+            continue
+        cands.append((num_val, m.group(1), full))
+
+    if not cands:
+        return None
+
+    best = max(cands, key=lambda x: x[0])
+    return {"chapter": f"Chapter {best[1]}", "url": best[2]}
+
+
+def handle_global_search_pick(pick_id):
+    dl_data = load_downloads()
+    results_store = dl_data.get("_gsearch_results") or {}
+    item = results_store.get(pick_id)
+
+    delete_messages(CHAT_ID, CLEANUP_MSG_IDS)
+
+    if not isinstance(item, dict) or not item.get("url"):
+        send_message(CHAT_ID, "❌ این نتیجه منقضی شده است؛ دوباره جستجوی سراسری را بزن.")
+        return
+
+    series_url = item["url"]
+    title = item.get("title") or "Manga"
+    site = item.get("site") or ""
+
+    latest = _extract_latest_chapter_from_series(series_url)
+    target_url = latest["url"] if latest else series_url
+    chap_label = latest["chapter"] if latest else "صفحه کار"
+
+    site_line = f" ({site})" if site else ""
+    card_text = f"📚 مشخصات کار{site_line}\n\n{title}\n{chap_label}"
+
+    rows = [[{"text": "📖 مطالعه", "url": target_url}]]
+    low_host = urlparse(target_url).netloc.lower()
+    if any(
+        s in low_host
+        for s in (
+            "asura", "omega", "vortex", "templetoons", "templecomic",
+            "thunderscans", "rawkuma", "asterscans", "kingofshojo", "gomuraw",
+        )
+    ):
+        if "rawkuma" in low_host:
+            rows.append([{"text": "📥 دانلود چپتر", "callback_data": "dl:asura"}])
+        else:
+            rows.append([
+                {"text": "📥 دانلود چپتر", "callback_data": "dl:asura"},
+                {"text": "🔍 سرچ چپتر", "callback_data": "search:ch"},
+            ])
+    else:
+        rows.append([{"text": "📩 درخواست آپلود به ادمین", "callback_data": "req:start"}])
+
+    send_message(CHAT_ID, card_text, reply_markup={"inline_keyboard": rows})
 
 
 def guess_title_from_url(url):
@@ -1676,6 +1982,16 @@ def main():
 
     if ADMIN_ONLY and str(CHAT_ID) != ADMIN_CHAT_ID:
         send_message(CHAT_ID, "این قابلیت فعلاً فقط برای مدیر فعال است.")
+        return
+
+    if CHAPTER_URL.startswith("tggsearch:"):
+        job_id = CHAPTER_URL[len("tggsearch:"):].strip()
+        run_global_search_job(job_id)
+        return
+
+    if CHAPTER_URL.startswith("tgsearchpick:"):
+        pick_id = CHAPTER_URL[len("tgsearchpick:"):].strip()
+        handle_global_search_pick(pick_id)
         return
 
     if CHAPTER_URL.startswith("tgextract:"):
