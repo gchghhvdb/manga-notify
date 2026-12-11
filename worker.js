@@ -125,10 +125,6 @@ function mainMenuKeyboard(isAdmin) {
     return {
       keyboard: [
         [
-          { text: '📌 آخرین چپترها', style: 'primary' },
-          { text: '❓ راهنما' },
-        ],
-        [
           { text: '🔍 جستجو در کارها', style: 'primary' },
           { text: '🌐 جستجوی سراسری', style: 'primary' },
         ],
@@ -137,19 +133,17 @@ function mainMenuKeyboard(isAdmin) {
           { text: '📂 استخراج PDF/CBZ', style: 'primary' },
         ],
         [
+          { text: '📌 آخرین چپترها', style: 'primary' },
           { text: '📬 اعلان درخواست‌ها', style: 'primary' },
-          { text: '🛠 پنل مدیریت', style: 'primary' },
         ],
+        [{ text: '🛠 پنل مدیریت', style: 'primary' }],
+        [{ text: '❓ راهنما' }],
       ],
       resize_keyboard: true,
       is_persistent: false,
     };
   }
   const rows = [
-    [
-      { text: '📌 آخرین چپترها', style: 'primary' },
-      { text: '❓ راهنما' },
-    ],
     [
       { text: '🔍 جستجو در کارها', style: 'primary' },
       { text: '🌐 جستجوی سراسری', style: 'primary' },
@@ -158,9 +152,12 @@ function mainMenuKeyboard(isAdmin) {
       { text: '✂️ چسباندن فایل', style: 'primary' },
       { text: '📂 استخراج PDF/CBZ', style: 'primary' },
     ],
+    [{ text: '📌 آخرین چپترها', style: 'primary' }],
+    [{ text: '❓ راهنما' }],
   ];
   return { keyboard: rows, resize_keyboard: true, is_persistent: false };
 }
+
 
 function stitchMenuKeyboard() {
   return {
