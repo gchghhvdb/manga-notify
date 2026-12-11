@@ -8,6 +8,7 @@ const MAX_BATCH_ADMIN = 10;
 const CHAPTERS_PER_PAGE = 8;
 const REQUESTS_PER_PAGE = 6;
 const CACHE_PER_PAGE = 6;
+const MEMBERS_PER_PAGE = 6;
 const MAX_STORED_REQUESTS = 50;
 const MAX_GALLERY_IMAGES = 10;
 const MAX_EXTRACT_FILES = 10;
@@ -31,6 +32,7 @@ const galleryBurst = new Map();
 const galleryWriteChain = new Map();
 const extractBurst = new Map();
 const extractWriteChain = new Map();
+const unapprovedNoticeMap = new Map();
 
 const STITCH_BUTTON_MARKUP = {
   inline_keyboard: [
@@ -90,6 +92,12 @@ const REQ_FULFILL_CANCEL_MARKUP = {
   ],
 };
 
+const JOIN_REQUEST_MARKUP = {
+  inline_keyboard: [
+    [{ text: '📩 درخواست عضویت', callback_data: 'join:req' }],
+  ],
+};
+
 const BUTTON_MAP = {
   '📌 آخرین چپترها': '/chapters',
   '🔍 جستجو در کارها': '/searchwork',
@@ -108,6 +116,7 @@ const BUTTON_MAP = {
   '🖼 تنظیم پوستر': '/posterhelp',
   '📥 دانلود با لینک': '/testdlhelp',
   '🗑 مدیریت کش': '/cache',
+  '👥 مدیریت اعضا': '/members',
 };
 
 function mainMenuKeyboard(isAdmin) {
@@ -170,7 +179,10 @@ function adminMenuKeyboard() {
       { text: '🖼 تنظیم پوستر', style: 'primary' },
       { text: '📥 دانلود با لینک', style: 'primary' },
     ],
-    [{ text: '🗑 مدیریت کش', style: 'danger' }],
+    [
+      { text: '🗑 مدیریت کش', style: 'danger' },
+      { text: '👥 مدیریت اعضا', style: 'primary' },
+    ],
     [{ text: '🏠 منوی اصلی' }],
   ];
   return { keyboard: rows, resize_keyboard: true, is_persistent: false };
@@ -846,6 +858,182 @@ function buildCachePage(downloads, page) {
   };
 }
 
+function ensureAccessState(state, adminId) {
+  let dirty = false;
+  if (!Array.isArray(state.subscribers)) {
+    state.subscribers = [];
+    dirty = true;
+  }
+  if (!state.join_requests || typeof state.join_requests !== 'object' || Array.isArray(state.join_requests)) {
+    state.join_requests = {};
+    dirty = true;
+  }
+  if (!state.approved_users || typeof state.approved_users !== 'object' || Array.isArray(state.approved_users)) {
+    const approved = {};
+    const adminStr = String(adminId || '');
+    const now = Math.floor(Date.now() / 1000);
+    state.subscribers.map(String).forEach(function (uid) {
+      if (uid && uid !== adminStr) {
+        approved[uid] = {
+          id: uid,
+          name: 'عضو قبلی',
+          username: '',
+          approved_at: now,
+        };
+      }
+    });
+    state.approved_users = approved;
+    dirty = true;
+  }
+  return dirty;
+}
+
+function isUserApproved(state, userId, adminId) {
+  const uid = String(userId || '');
+  if (!uid) return false;
+  if (uid === String(adminId || '')) return true;
+  return Boolean(state && state.approved_users && state.approved_users[uid]);
+}
+
+function syncApprovedUserProfile(state, userId, from) {
+  const uid = String(userId || '');
+  if (!uid || !from || !state || !state.approved_users || !state.approved_users[uid]) {
+    return false;
+  }
+  const entry = state.approved_users[uid];
+  const info = formatUserDisplay(from);
+  if (entry.name !== info.name || (entry.username || '') !== info.username) {
+    entry.name = info.name;
+    entry.username = info.username;
+    return true;
+  }
+  return false;
+}
+
+function buildMembersPage(state, tab, page, adminId) {
+  const adminStr = String(adminId || '');
+  const pendingList = Object.values((state && state.join_requests) || {})
+    .filter(function (u) { return u && u.id && String(u.id) !== adminStr; })
+    .sort(function (a, b) { return (Number(b.requested_at) || 0) - (Number(a.requested_at) || 0); });
+
+  const approvedList = Object.values((state && state.approved_users) || {})
+    .filter(function (u) { return u && u.id && String(u.id) !== adminStr; })
+    .sort(function (a, b) { return (Number(b.approved_at) || 0) - (Number(a.approved_at) || 0); });
+
+  const subscribersSet = new Set(((state && state.subscribers) || []).map(String));
+  const activeTab = (tab === 'pending' || tab === 'approved')
+    ? tab
+    : (pendingList.length > 0 ? 'pending' : 'approved');
+
+  const tabRow = [
+    {
+      text: (activeTab === 'pending' ? '• ' : '') + '⏳ در انتظار (' + pendingList.length + ')',
+      callback_data: 'mem:tab:pending:1',
+    },
+    {
+      text: (activeTab === 'approved' ? '• ' : '') + '✅ اعضا (' + approvedList.length + ')',
+      callback_data: 'mem:tab:approved:1',
+    },
+  ];
+
+  const keyboard = [tabRow];
+
+  if (activeTab === 'pending') {
+    if (pendingList.length === 0) {
+      return {
+        text: '👥 <b>مدیریت اعضا</b>\n\n⏳ هیچ درخواست عضویتی در انتظار تایید نیست.',
+        markup: { inline_keyboard: keyboard },
+      };
+    }
+
+    const totalPages = Math.max(1, Math.ceil(pendingList.length / MEMBERS_PER_PAGE));
+    const curPage = Math.min(Math.max(1, page || 1), totalPages);
+    const start = (curPage - 1) * MEMBERS_PER_PAGE;
+    const slice = pendingList.slice(start, start + MEMBERS_PER_PAGE);
+
+    const lines = [
+      '👥 <b>مدیریت اعضا — درخواست‌های در انتظار (' + pendingList.length + ' مورد)</b>',
+      'صفحه ' + curPage + ' از ' + totalPages,
+      '',
+    ];
+
+    slice.forEach(function (u, i) {
+      const num = start + i + 1;
+      const uid = String(u.id);
+      const who = escapeHtml(u.name || 'کاربر') +
+        (u.username ? ' (' + escapeHtml(u.username) + ')' : '');
+      lines.push('<b>' + num + '. ' + who + '</b>\n└ 🆔 <code>' + escapeHtml(uid) + '</code>');
+      keyboard.push([
+        { text: '✅ تایید #' + num, callback_data: 'mem:approve:' + uid + ':' + curPage },
+        { text: '❌ رد #' + num, callback_data: 'mem:reject:' + uid + ':' + curPage },
+      ]);
+    });
+
+    if (totalPages > 1) {
+      const navRow = [];
+      if (curPage > 1) navRow.push({ text: '◀️ قبلی', callback_data: 'mem:tab:pending:' + (curPage - 1) });
+      navRow.push({ text: curPage + ' / ' + totalPages, callback_data: 'noop' });
+      if (curPage < totalPages) navRow.push({ text: 'بعدی ▶️', callback_data: 'mem:tab:pending:' + (curPage + 1) });
+      keyboard.push(navRow);
+    }
+
+    return {
+      text: lines.join('\n'),
+      markup: { inline_keyboard: keyboard },
+    };
+  }
+
+  if (approvedList.length === 0) {
+    return {
+      text: '👥 <b>مدیریت اعضا</b>\n\n✅ هنوز هیچ عضو تاییدشده‌ای (به جز ادمین) وجود ندارد.',
+      markup: { inline_keyboard: keyboard },
+    };
+  }
+
+  const totalPages = Math.max(1, Math.ceil(approvedList.length / MEMBERS_PER_PAGE));
+  const curPage = Math.min(Math.max(1, page || 1), totalPages);
+  const start = (curPage - 1) * MEMBERS_PER_PAGE;
+  const slice = approvedList.slice(start, start + MEMBERS_PER_PAGE);
+
+  const lines = [
+    '👥 <b>مدیریت اعضا — اعضای تاییدشده (' + approvedList.length + ' نفر)</b>',
+    'صفحه ' + curPage + ' از ' + totalPages + ' • (🔔 اعلان فعال | 🔕 اعلان متوقف)',
+    '',
+  ];
+
+  let kickRow = [];
+  slice.forEach(function (u, i) {
+    const num = start + i + 1;
+    const uid = String(u.id);
+    const who = escapeHtml(u.name || 'کاربر') +
+      (u.username ? ' (' + escapeHtml(u.username) + ')' : '');
+    const bell = subscribersSet.has(uid) ? '🔔' : '🔕';
+    lines.push('<b>' + num + '. ' + who + '</b>\n└ 🆔 <code>' + escapeHtml(uid) + '</code> • ' + bell);
+    kickRow.push({ text: '🚫 لغو دسترسی #' + num, callback_data: 'mem:kickask:' + uid + ':' + curPage });
+    if (kickRow.length === 2) {
+      keyboard.push(kickRow);
+      kickRow = [];
+    }
+  });
+
+  if (kickRow.length > 0) {
+    keyboard.push(kickRow);
+  }
+
+  if (totalPages > 1) {
+    const navRow = [];
+    if (curPage > 1) navRow.push({ text: '◀️ قبلی', callback_data: 'mem:tab:approved:' + (curPage - 1) });
+    navRow.push({ text: curPage + ' / ' + totalPages, callback_data: 'noop' });
+    if (curPage < totalPages) navRow.push({ text: 'بعدی ▶️', callback_data: 'mem:tab:approved:' + (curPage + 1) });
+    keyboard.push(navRow);
+  }
+
+  return {
+    text: lines.join('\n'),
+    markup: { inline_keyboard: keyboard },
+  };
+}
+
 function buildChaptersPage(seriesMap, page, botUsername) {
   const entries = Object.entries(seriesMap || {});
   if (entries.length === 0) {
@@ -1383,6 +1571,289 @@ async function handleCallback(cb, env) {
   if (data === 'noop') {
     await answerCallback(env, cb.id);
     return;
+  }
+
+  if (data === 'join:req') {
+    const uid = fromId || chatId;
+    const state = await loadState(env);
+    ensureAccessState(state, env.ADMIN_CHAT_ID);
+    const now = Math.floor(Date.now() / 1000);
+
+    if (isUserApproved(state, uid, env.ADMIN_CHAT_ID)) {
+      await answerCallback(env, cb.id, '✅ شما هم‌اکنون عضو تاییدشده هستید.');
+      if (messageId) {
+        await editMessageText(env, chatId, messageId, '✅ دسترسی شما به ربات فعال است.', null);
+      }
+      await sendMessage(env, chatId, '🏠 منوی اصلی\n\nچه کاری انجام بدهیم؟', mainMenuKeyboard(isAdmin));
+      return;
+    }
+
+    if (state.join_requests[uid]) {
+      await answerCallback(env, cb.id, '⏳ درخواست عضویت شما قبلاً ارسال شده و در انتظار تایید ادمین است.', true);
+      return;
+    }
+
+    const userInfo = formatUserDisplay(cb.from);
+    state.join_requests[uid] = {
+      id: uid,
+      name: userInfo.name,
+      username: userInfo.username,
+      requested_at: now,
+    };
+    await saveState(env, state);
+
+    await answerCallback(env, cb.id, '✅ درخواست عضویت ارسال شد');
+    if (messageId) {
+      await editMessageText(
+        env,
+        chatId,
+        messageId,
+        '✅ درخواست عضویت شما برای ادمین ارسال شد.\n\n⏳ لطفاً منتظر تایید ادمین بمانید؛ به محض تایید همینجا به شما اطلاع داده می‌شود.',
+        null
+      );
+    }
+
+    if (env.ADMIN_CHAT_ID) {
+      const alertText =
+        '👤 درخواست عضویت جدید!\n\n' +
+        'نام: ' + userInfo.name + '\n' +
+        'یوزرنیم: ' + (userInfo.username || 'ندارد') + '\n' +
+        'آیدی عددی: ' + uid;
+      await sendMessage(env, env.ADMIN_CHAT_ID, alertText, {
+        inline_keyboard: [
+          [
+            { text: '✅ تایید عضویت', callback_data: 'join:approve:' + uid },
+            { text: '❌ رد درخواست', callback_data: 'join:reject:' + uid },
+          ],
+        ],
+      });
+    }
+    return;
+  }
+
+  if (data.startsWith('join:approve:') || data.startsWith('mem:approve:')) {
+    if (!isAdmin) {
+      await answerCallback(env, cb.id, 'Not allowed.', true);
+      return;
+    }
+    const isPanel = data.startsWith('mem:approve:');
+    const parts = data.split(':');
+    const targetId = String(parts[2] || '').trim();
+    const page = isPanel ? (parseInt(parts[3], 10) || 1) : 1;
+    if (!targetId) {
+      await answerCallback(env, cb.id, 'شناسه نامعتبر است.', true);
+      return;
+    }
+
+    const state = await loadState(env);
+    ensureAccessState(state, env.ADMIN_CHAT_ID);
+    const req = state.join_requests[targetId];
+    const alreadyApproved = Boolean(state.approved_users[targetId]);
+    const now = Math.floor(Date.now() / 1000);
+
+    if (alreadyApproved && !req) {
+      if (isPanel && messageId) {
+        const view = buildMembersPage(state, 'pending', page, env.ADMIN_CHAT_ID);
+        await editMessageText(env, chatId, messageId, view.text, view.markup, 'HTML');
+      } else if (messageId && cb.message && cb.message.text) {
+        await editMessageText(env, chatId, messageId, cb.message.text + '\n\n✅ قبلاً تایید شده بود.', null);
+      }
+      await answerCallback(env, cb.id, 'این کاربر قبلاً تایید شده است.');
+      return;
+    }
+
+    state.approved_users[targetId] = {
+      id: targetId,
+      name: (req && req.name) || (alreadyApproved ? state.approved_users[targetId].name : 'کاربر'),
+      username: (req && req.username) || (alreadyApproved ? state.approved_users[targetId].username : ''),
+      approved_at: now,
+    };
+    delete state.join_requests[targetId];
+    const subs = (state.subscribers || []).map(String);
+    if (!subs.includes(targetId)) {
+      subs.push(targetId);
+      state.subscribers = subs;
+    }
+    await saveState(env, state);
+
+    await sendMessage(
+      env,
+      targetId,
+      '🎉 درخواست عضویت شما توسط ادمین تایید شد!\n\n🏠 به ربات خوش آمدید. از منوی پایین می‌تونید از امکانات ربات استفاده کنید:',
+      mainMenuKeyboard(false)
+    );
+
+    if (isPanel && messageId) {
+      const view = buildMembersPage(state, 'pending', page, env.ADMIN_CHAT_ID);
+      await editMessageText(env, chatId, messageId, view.text, view.markup, 'HTML');
+    } else if (messageId && cb.message && cb.message.text) {
+      await editMessageText(
+        env,
+        chatId,
+        messageId,
+        cb.message.text + '\n\n✅ تایید شد و دسترسی کاربر فعال گردید.',
+        null
+      );
+    }
+    await answerCallback(env, cb.id, '✅ عضویت کاربر تایید شد');
+    return;
+  }
+
+  if (data.startsWith('join:reject:') || data.startsWith('mem:reject:')) {
+    if (!isAdmin) {
+      await answerCallback(env, cb.id, 'Not allowed.', true);
+      return;
+    }
+    const isPanel = data.startsWith('mem:reject:');
+    const parts = data.split(':');
+    const targetId = String(parts[2] || '').trim();
+    const page = isPanel ? (parseInt(parts[3], 10) || 1) : 1;
+
+    const state = await loadState(env);
+    ensureAccessState(state, env.ADMIN_CHAT_ID);
+    const hadReq = Boolean(state.join_requests[targetId]);
+    if (hadReq) {
+      delete state.join_requests[targetId];
+      await saveState(env, state);
+      await sendMessage(env, targetId, '❌ درخواست عضویت شما توسط ادمین تایید نشد.');
+    }
+
+    if (isPanel && messageId) {
+      const view = buildMembersPage(state, 'pending', page, env.ADMIN_CHAT_ID);
+      await editMessageText(env, chatId, messageId, view.text, view.markup, 'HTML');
+    } else if (messageId && cb.message && cb.message.text) {
+      await editMessageText(
+        env,
+        chatId,
+        messageId,
+        cb.message.text + '\n\n❌ درخواست رد شد.',
+        null
+      );
+    }
+    await answerCallback(env, cb.id, hadReq ? '❌ درخواست رد شد' : 'این درخواست قبلاً بررسی شده است.');
+    return;
+  }
+
+  if (data.startsWith('mem:tab:')) {
+    if (!isAdmin) {
+      await answerCallback(env, cb.id, 'Not allowed.', true);
+      return;
+    }
+    const parts = data.split(':');
+    const tab = parts[2] === 'pending' ? 'pending' : 'approved';
+    const page = parseInt(parts[3], 10) || 1;
+    const state = await loadState(env);
+    if (ensureAccessState(state, env.ADMIN_CHAT_ID)) {
+      await saveState(env, state);
+    }
+    const view = buildMembersPage(state, tab, page, env.ADMIN_CHAT_ID);
+    if (messageId) {
+      await editMessageText(env, chatId, messageId, view.text, view.markup, 'HTML');
+    }
+    await answerCallback(env, cb.id);
+    return;
+  }
+
+  if (data.startsWith('mem:kickask:')) {
+    if (!isAdmin) {
+      await answerCallback(env, cb.id, 'Not allowed.', true);
+      return;
+    }
+    const parts = data.split(':');
+    const targetId = String(parts[2] || '').trim();
+    const page = parseInt(parts[3], 10) || 1;
+    const state = await loadState(env);
+    ensureAccessState(state, env.ADMIN_CHAT_ID);
+    const target = state.approved_users[targetId];
+
+    if (!target) {
+      if (messageId) {
+        const view = buildMembersPage(state, 'approved', page, env.ADMIN_CHAT_ID);
+        await editMessageText(env, chatId, messageId, view.text, view.markup, 'HTML');
+      }
+      await answerCallback(env, cb.id, 'این کاربر دیگر در لیست اعضا نیست.');
+      return;
+    }
+
+    const who = escapeHtml(target.name || 'کاربر') +
+      (target.username ? ' (' + escapeHtml(target.username) + ')' : '');
+    const confirmText =
+      '⚠️ <b>تایید لغو دسترسی عضو</b>\n\n' +
+      'آیا مطمئنی می‌خوای دسترسی <b>' + who + '</b> (🆔 <code>' + escapeHtml(targetId) + '</code>) را لغو کنی؟\n\n' +
+      'این کاربر دیگر نمی‌تواند از ربات استفاده کند و از لیست دریافت اعلان چپترها هم حذف می‌شود.';
+    const confirmMarkup = {
+      inline_keyboard: [
+        [
+          { text: '✅ بله، دسترسی لغو شود', callback_data: 'mem:kick:' + targetId + ':' + page },
+          { text: '❌ انصراف', callback_data: 'mem:tab:approved:' + page },
+        ],
+      ],
+    };
+    if (messageId) {
+      await editMessageText(env, chatId, messageId, confirmText, confirmMarkup, 'HTML');
+    }
+    await answerCallback(env, cb.id);
+    return;
+  }
+
+  if (data.startsWith('mem:kick:')) {
+    if (!isAdmin) {
+      await answerCallback(env, cb.id, 'Not allowed.', true);
+      return;
+    }
+    const parts = data.split(':');
+    const targetId = String(parts[2] || '').trim();
+    const page = parseInt(parts[3], 10) || 1;
+    if (!targetId || targetId === String(env.ADMIN_CHAT_ID)) {
+      await answerCallback(env, cb.id, 'امکان حذف ادمین وجود ندارد.', true);
+      return;
+    }
+
+    const state = await loadState(env);
+    ensureAccessState(state, env.ADMIN_CHAT_ID);
+    delete state.approved_users[targetId];
+    delete state.join_requests[targetId];
+    state.subscribers = (state.subscribers || []).map(String).filter(function (x) {
+      return x !== targetId;
+    });
+    await saveState(env, state);
+
+    await sendMessage(
+      env,
+      targetId,
+      '🚫 دسترسی شما به این ربات توسط ادمین لغو شد.',
+      { remove_keyboard: true }
+    );
+
+    if (messageId) {
+      const view = buildMembersPage(state, 'approved', page, env.ADMIN_CHAT_ID);
+      await editMessageText(env, chatId, messageId, view.text, view.markup, 'HTML');
+    }
+    await answerCallback(env, cb.id, '🚫 دسترسی کاربر لغو شد');
+    return;
+  }
+
+  if (!isAdmin) {
+    const uid = fromId || chatId;
+    const accessState = await loadState(env);
+    let stateDirty = ensureAccessState(accessState, env.ADMIN_CHAT_ID);
+    if (!isUserApproved(accessState, uid, env.ADMIN_CHAT_ID)) {
+      if (stateDirty) await saveState(env, accessState);
+      const isPending = Boolean(accessState.join_requests && accessState.join_requests[uid]);
+      await answerCallback(
+        env,
+        cb.id,
+        isPending
+          ? '⏳ درخواست عضویت شما در انتظار تایید ادمین است.'
+          : '🔒 این ربات خصوصی است. ابتدا /start بزنید و درخواست عضویت بدهید.',
+        true
+      );
+      return;
+    }
+    if (syncApprovedUserProfile(accessState, uid, cb.from)) {
+      stateDirty = true;
+    }
+    if (stateDirty) await saveState(env, accessState);
   }
 
   if (data.startsWith('cachep:')) {
@@ -2522,7 +2993,44 @@ async function processUpdate(update, env) {
   if (!message) return;
   const chat = message.chat || {};
   const chatId = String(chat.id);
+  const fromId = String((message.from && message.from.id) || chatId);
   const isAdmin = chatId === String(env.ADMIN_CHAT_ID);
+
+  let preloadedState = null;
+  if (!isAdmin) {
+    preloadedState = await loadState(env);
+    let stateDirty = ensureAccessState(preloadedState, env.ADMIN_CHAT_ID);
+    if (!isUserApproved(preloadedState, fromId, env.ADMIN_CHAT_ID)) {
+      if (stateDirty) await saveState(env, preloadedState);
+      const nowMs = Date.now();
+      const lastNotice = unapprovedNoticeMap.get(chatId) || 0;
+      if (nowMs - lastNotice < 3000) {
+        return;
+      }
+      unapprovedNoticeMap.set(chatId, nowMs);
+      const isPending = Boolean(preloadedState.join_requests && preloadedState.join_requests[fromId]);
+      if (isPending) {
+        await sendMessage(
+          env,
+          chatId,
+          '🔒 این ربات خصوصی است.\n\n⏳ درخواست عضویت شما قبلاً ثبت شده و در انتظار تایید ادمین است.\nپس از تایید، از همینجا به شما اطلاع داده می‌شود.',
+          { remove_keyboard: true }
+        );
+      } else {
+        await sendMessage(
+          env,
+          chatId,
+          '🔒 این ربات خصوصی است و استفاده از آن فقط برای اعضای تاییدشده امکان‌پذیر است.\n\nبرای درخواست عضویت روی دکمه زیر بزنید:',
+          JOIN_REQUEST_MARKUP
+        );
+      }
+      return;
+    }
+    if (syncApprovedUserProfile(preloadedState, fromId, message.from)) {
+      stateDirty = true;
+    }
+    if (stateDirty) await saveState(env, preloadedState);
+  }
 
   if (message.document) {
     const doc = message.document;
@@ -2733,6 +3241,20 @@ async function processUpdate(update, env) {
     return;
   }
 
+  if (command === '/members') {
+    if (!isAdmin) {
+      await sendMessage(env, chatId, 'Not allowed.');
+      return;
+    }
+    const st = await loadState(env);
+    if (ensureAccessState(st, env.ADMIN_CHAT_ID)) {
+      await saveState(env, st);
+    }
+    const view = buildMembersPage(st, 'auto', 1, env.ADMIN_CHAT_ID);
+    await sendMessage(env, chatId, view.text, view.markup, 'HTML');
+    return;
+  }
+
   if (command === '/extractpdf') {
     await runSerialExtract(chatId, async function () {
       const downloads = await loadDownloads(env);
@@ -2833,7 +3355,7 @@ async function processUpdate(update, env) {
     if (downloads._extract && downloads._extract[chatId]) delete downloads._extract[chatId];
     await saveDownloads(env, downloads);
 
-    const state = await loadState(env);
+    const state = preloadedState || await loadState(env);
     const view = buildSearchWorkPage(state.series || {}, 1);
     await sendMessage(env, chatId, view.text, view.markup, 'HTML');
     return;
@@ -2983,7 +3505,7 @@ async function processUpdate(update, env) {
     return;
   }
 
-  const state = await loadState(env);
+  const state = preloadedState || await loadState(env);
   let subscribers = (state.subscribers || []).map(String);
   const seriesMap = state.series || {};
   let changed = false;
@@ -3039,7 +3561,7 @@ async function processUpdate(update, env) {
     await sendMessage(env, chatId, view.text, view.markup, 'HTML');
   } else if (command === '/help') {
     let helpText = 'Commands:\n\n/menu\n/start\n/stop\n/chapters\n/searchwork\n/stitchmenu\n/extractpdf';
-    if (isAdmin) helpText += '\n\nAdmin only:\n/admin\n/requests\n/cache\n/add Title | URL\n/remove key\n/poster key (send as photo caption)\n/testdl URL';
+    if (isAdmin) helpText += '\n\nAdmin only:\n/admin\n/requests\n/cache\n/members\n/add Title | URL\n/remove key\n/poster key (send as photo caption)\n/testdl URL';
     await sendMessage(env, chatId, helpText);
   } else if (command === '/addhelp') {
     if (!isAdmin) { await sendMessage(env, chatId, 'Not allowed.'); return; }
