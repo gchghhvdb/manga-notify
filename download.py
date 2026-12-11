@@ -61,6 +61,32 @@ NOISE_TITLES_RE = re.compile(
     re.I,
 )
 
+GSEARCH_PAID_RE = re.compile(
+    r"(?<![a-z])(?:lock(?:ed)?|coins?|premium|paywall|early[\s_-]*access|"
+    r"vip|paid|asura\+|asuraplus)(?![a-z])"
+    r"|data-price\s*=\s*[\"'][1-9]"
+    r"|lucide-lock|fa-lock|bi-lock|icon-lock|ti-lock"
+    r"|\U0001F512|\U0001F510|\U0001FA99|\U0001F4B0|\U0001F48E|\U0001F451",
+    re.I,
+)
+
+GSEARCH_OPEN_RE = re.compile(r"[\w-]*(?:unlock(?:ed)?|lock[\w-]*open)[\w-]*", re.I)
+GSEARCH_HREF_RE = re.compile(r'\bhref\s*=\s*["\'][^"\']*["\']', re.I)
+GSEARCH_STATUS_WORDS = (
+    "Ongoing",
+    "Completed",
+    "Hiatus",
+    "Dropped",
+    "Season End",
+    "Coming Soon",
+    "Cancelled",
+    "Canceled",
+)
+GSEARCH_STATUS_RE = re.compile(
+    r"\b(" + "|".join(re.escape(w) for w in GSEARCH_STATUS_WORDS) + r")\b",
+    re.I,
+)
+
 GIST_API = f"https://api.github.com/gists/{GIST_ID}"
 GIST_HEADERS = {
     "Authorization": f"token {GIST_TOKEN}",
@@ -85,6 +111,13 @@ BAD_URL_RE = re.compile(
     r"banner|thumb|thumbnail|spinner|loading|placeholder|badge|"
     r"emoji|widget|/ads?/|/ads?\.|/_next/static/|blank\.|pixel\.|"
     r"\.svg(?:\?|$)|\.gif(?:\?|$))",
+    re.I,
+)
+
+COVER_BAD_RE = re.compile(
+    r"(?:logo|avatar|icon|favicon|discord|patreon|ko-?fi|paypal|"
+    r"spinner|loading|placeholder|badge|emoji|widget|/ads?/|/ads?\.|"
+    r"/_next/static/|blank\.|pixel\.|\.svg(?:\?|$)|\.gif(?:\?|$))",
     re.I,
 )
 
@@ -241,6 +274,30 @@ def send_message(chat_id, text, reply_markup=None):
     if reply_markup:
         payload["reply_markup"] = reply_markup
     requests.post(f"{TG_BASE}/sendMessage", json=payload, timeout=30)
+
+
+def send_photo_bytes(chat_id, img_bytes, caption, reply_markup=None):
+    form_data = {
+        "chat_id": str(chat_id),
+        "caption": (caption or "")[:1020],
+    }
+    if reply_markup:
+        form_data["reply_markup"] = json.dumps(reply_markup, ensure_ascii=False)
+    try:
+        r = requests.post(
+            f"{TG_BASE}/sendPhoto",
+            data=form_data,
+            files={"photo": ("cover.jpg", img_bytes, "image/jpeg")},
+            timeout=60,
+        )
+        data = r.json()
+        if not data.get("ok"):
+            print(f"[photo] sendPhoto failed: {data.get('description')}")
+            return False
+        return True
+    except Exception as e:
+        print(f"[photo] sendPhoto error: {e}")
+        return False
 
 
 def delete_messages(chat_id, msg_ids_str):
@@ -506,60 +563,402 @@ def run_global_search_job(job_id):
 
     send_message(
         CHAT_ID,
-        f"🌐 نتایج جستجوی سراسری برای «{query}» ({len(shown)} مورد):\nروی کار مورد نظرت بزن تا آخرین چپترش دریافت شود:",
+        f"🌐 نتایج جستجوی سراسری برای «{query}» ({len(shown)} مورد):\nروی کار مورد نظرت بزن تا مشخصات و آخرین چپتر رایگانش دریافت شود:",
         reply_markup={"inline_keyboard": kb},
     )
 
 
-def _extract_latest_chapter_from_series(series_url):
-    session = creq.Session(impersonate="chrome124")
+def _fmt_ch_num(val):
     try:
-        r = session.get(
-            series_url,
-            headers={**PAGE_HEADERS, "Referer": series_url},
-            timeout=25,
-        )
-        if r.status_code != 200 or not r.text:
-            return None
+        f = float(val)
+        if f.is_integer():
+            return str(int(f))
+        return f"{f:g}"
     except Exception:
-        return None
+        return str(val)
 
-    soup = BeautifulSoup(r.text, "html.parser")
+
+def _has_lock_svg(el):
+    for svg in el.find_all("svg"):
+        s_html = str(svg).lower()
+        if "unlock" in s_html:
+            continue
+        if "lock" in s_html:
+            return True
+        if "<rect" in s_html and re.search(
+            r"m7\s*11v7|v7a5\s*5|a5\s*5\s*0\s*0\s*1\s*10|m8\s*11v7|a4\s*4\s*0\s*0\s*1\s*8",
+            s_html,
+        ):
+            return True
+        if re.search(
+            r"m12\s*15v2|m16\.5\s*10\.5v6\.75|m18\s*8h-1v-2|m12\s*1a5\s*5|m144\s*144v48|m80\s*192v-48",
+            s_html,
+        ):
+            return True
+        parent_cls = " ".join(svg.parent.get("class") or []).lower() if svg.parent else ""
+        combined = s_html + " " + parent_cls
+        if (
+            not re.search(r"star|flame|fire|sparkle|eye|clock|calendar", combined)
+            and re.search(
+                r"(?:text|stroke|fill|bg)-(?:yellow|amber|gold)-|#(?:eab308|f59e0b|fbbf24|d97706|facc15)",
+                combined,
+            )
+        ):
+            return True
+    return False
+
+
+def _extract_json_locked_chapters(html):
+    locked = set()
+    unescaped = html.replace('\\"', '"').replace("\\/", "/")
+    paid_flag_re = re.compile(
+        r'"(?:is_locked|locked|is_premium|premium|early_access|is_paid|is_early_access)"\s*:\s*true'
+        r'|"(?:price|coins?|coin_cost|unlock_price)"\s*:\s*[1-9]\d*',
+        re.I,
+    )
+    num_field_re = re.compile(
+        r'"(?:chapter_number|number|chap_num|index)"\s*:\s*"?(\d{1,5}(?:\.\d+)?)"?'
+        r'|"(?:name|title|slug)"\s*:\s*"[^"]*(?:chapter|chap|ch|ep)[\s\-_]*(\d{1,5}(?:\.\d+)?)"',
+        re.I,
+    )
+    for m in re.finditer(r"\{[^{}]{10,1200}\}", unescaped):
+        chunk = m.group(0)
+        if not paid_flag_re.search(chunk):
+            continue
+        nm = num_field_re.search(chunk)
+        if nm:
+            raw_num = nm.group(1) or nm.group(2)
+            try:
+                locked.add(float(raw_num))
+            except Exception:
+                pass
+    return locked
+
+
+def _parse_gsearch_chapters_from_html(html, series_url):
+    soup = BeautifulSoup(html, "html.parser")
     slug = urlparse(series_url).path.rstrip("/").split("/")[-1].lower()
-    cands = []
+    json_locked = _extract_json_locked_chapters(html)
+
+    # num_val -> {"num_str": str, "url": str, "paid": bool}
+    by_num = {}
 
     for a in soup.find_all("a"):
         href = (a.get("href") or "").strip()
-        if not href or href.startswith("#") or href.lower().startswith("javascript:"):
-            continue
-        full = urljoin(series_url, href)
         txt = a.get_text(" ", strip=True)
-        m = CHAPTER_LINK_RE.search(txt) or CHAPTER_LINK_RE.search(full)
+        txt_low = txt.lower()
+
+        # Skip generic hero buttons like "First Chapter" / "Latest Chapter"
+        if txt_low in ("first chapter", "latest chapter", "read first", "read last", "start reading"):
+            continue
+
+        full = urljoin(series_url, href) if href and not href.startswith("#") and not href.lower().startswith("javascript:") else ""
+        m = CHAPTER_LINK_RE.search(txt) or (CHAPTER_LINK_RE.search(full) if full else None)
         if not m:
             continue
-        if slug and len(slug) >= 4 and slug not in full.lower() and "chapter" not in full.lower() and "/ch" not in full.lower():
-            continue
+
+        if full and slug and len(slug) >= 4:
+            low_full = full.lower()
+            if slug not in low_full and "chapter" not in low_full and "/ch" not in low_full:
+                continue
+
+        num_str = m.group(1)
         try:
-            num_val = float(m.group(1))
+            num_val = float(num_str)
         except Exception:
             continue
-        cands.append((num_val, m.group(1), full))
 
-    if not cands:
+        row_el = a
+        if a.parent and a.parent.name in ("li", "div", "article", "tr"):
+            if len(a.parent.find_all("a", href=True)) <= 2:
+                row_el = a.parent
+
+        row_html_clean = GSEARCH_OPEN_RE.sub(" ", GSEARCH_HREF_RE.sub("", str(row_el)))
+        is_paid = (
+            num_val in json_locked
+            or bool(GSEARCH_PAID_RE.search(row_html_clean))
+            or _has_lock_svg(row_el)
+            or not full
+            or any(x in full.lower() for x in ("/login", "/subscribe", "/premium"))
+        )
+
+        prev = by_num.get(num_val)
+        if prev:
+            prev["paid"] = prev["paid"] or is_paid
+            if not prev["url"] and full:
+                prev["url"] = full
+        else:
+            by_num[num_val] = {
+                "num_val": num_val,
+                "num_str": _fmt_ch_num(num_val),
+                "url": full,
+                "paid": is_paid,
+            }
+
+    return list(by_num.values())
+
+
+def _extract_cover_candidates(soup, base_url, title=""):
+    cands = []
+
+    def add_url(raw):
+        raw = (raw or "").strip()
+        if not raw or raw.startswith("data:"):
+            return
+        full = urljoin(base_url, raw)
+        if full.startswith("http") and not COVER_BAD_RE.search(full):
+            if full not in cands:
+                cands.append(full)
+
+    cover_selectors = [
+        ".summary_image img",
+        ".thumb img",
+        ".series-thumb img",
+        ".comic-cover img",
+        ".post-thumb img",
+        "img.wp-post-image",
+        'img[alt*="poster" i]',
+        'img[alt*="cover" i]',
+        'img[class*="cover" i]',
+        'img[class*="poster" i]',
+    ]
+    for sel in cover_selectors:
+        for img in soup.select(sel):
+            for attr in ("data-src", "data-lazy-src", "data-original", "src"):
+                val = img.get(attr)
+                if val:
+                    add_url(val)
+                    break
+
+    title_words = [w for w in re.split(r"\W+", (title or "").lower()) if len(w) >= 4][:3]
+    if title_words:
+        for img in soup.find_all("img"):
+            alt = (img.get("alt") or "").lower()
+            if any(w in alt for w in title_words):
+                for attr in ("data-src", "data-lazy-src", "data-original", "src"):
+                    val = img.get(attr)
+                    if val:
+                        add_url(val)
+                        break
+
+    for prop in ("og:image", "twitter:image"):
+        meta = soup.find("meta", attrs={"property": prop}) or soup.find("meta", attrs={"name": prop})
+        if meta and meta.get("content"):
+            add_url(meta.get("content"))
+
+    return cands[:6]
+
+
+def _download_cover_jpeg(cover_urls, referer, cookies=None):
+    if not cover_urls:
         return None
+    session = creq.Session(impersonate="chrome124")
+    if cookies:
+        session.cookies.update(cookies)
+    parsed = urlparse(referer)
+    headers = {
+        "Referer": referer,
+        "Origin": f"{parsed.scheme}://{parsed.netloc}",
+        "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+    }
 
-    best = max(cands, key=lambda x: x[0])
-    return {"chapter": f"Chapter {best[1]}", "url": best[2]}
+    for img_url in cover_urls:
+        try:
+            r = session.get(img_url, headers=headers, timeout=20)
+            if r.status_code != 200 or len(r.content) < 3000:
+                continue
+            if r.content[:20].lstrip().lower().startswith((b"<!doctype", b"<html")):
+                continue
+            im = Image.open(io.BytesIO(r.content))
+            w, h = im.size
+            if w < 100 or h < 100:
+                im.close()
+                continue
+            if im.mode in ("RGBA", "LA", "P"):
+                bg = Image.new("RGB", im.size, (255, 255, 255))
+                if im.mode == "P":
+                    im = im.convert("RGBA")
+                bg.paste(im, mask=im.split()[-1] if im.mode in ("RGBA", "LA") else None)
+                im = bg
+            elif im.mode != "RGB":
+                im = im.convert("RGB")
+            if max(im.size) > 1600:
+                im.thumbnail((1600, 1600), Image.Resampling.LANCZOS)
+            buf = io.BytesIO()
+            im.save(buf, format="JPEG", quality=90, optimize=True)
+            im.close()
+            return buf.getvalue()
+        except Exception:
+            continue
+    return None
 
 
-def handle_global_search_pick(pick_id):
+def _extract_series_meta_info(soup, html):
+    rating = ""
+    status = ""
+    unescaped = html.replace('\\"', '"')
+
+    # Rating extraction
+    for pat in (
+        r'"ratingValue"\s*:\s*"?(\d(?:\.\d{1,2})?|10(?:\.0)?)"?',
+        r'"rating"\s*:\s*"?(\d(?:\.\d{1,2})?|10(?:\.0)?)"?',
+    ):
+        m = re.search(pat, unescaped, re.I)
+        if m:
+            try:
+                val = float(m.group(1))
+                if 0.5 <= val <= 10.0:
+                    rating = f"{val:g}"
+                    break
+            except Exception:
+                pass
+
+    if not rating:
+        for sel in ('[itemprop="ratingValue"]', ".numscore", ".rating-prc .num", ".score"):
+            el = soup.select_one(sel)
+            if el:
+                m = re.search(r"(\d(?:\.\d{1,2})?|10(?:\.0)?)", el.get_text(" ", strip=True))
+                if m:
+                    try:
+                        val = float(m.group(1))
+                        if 0.5 <= val <= 10.0:
+                            rating = f"{val:g}"
+                            break
+                    except Exception:
+                        pass
+
+    if not rating:
+        page_txt = soup.get_text(" ", strip=True)[:5000]
+        for pat in (
+            r"★\s*(\d(?:\.\d{1,2})?|10(?:\.0)?)\b",
+            r"\b(\d\.\d{1,2})\s*(?:/\s*10)?\s*Rating\b",
+            r"\bRating\s*[:\-]?\s*(\d(?:\.\d{1,2})?|10(?:\.0)?)\b",
+        ):
+            m = re.search(pat, page_txt, re.I)
+            if m:
+                try:
+                    val = float(m.group(1))
+                    if 0.5 <= val <= 10.0:
+                        rating = f"{val:g}"
+                        break
+                except Exception:
+                    pass
+
+    # Status extraction
+    m_st = re.search(
+        r'"status"\s*:\s*"(' + "|".join(re.escape(w) for w in GSEARCH_STATUS_WORDS) + r')"',
+        unescaped,
+        re.I,
+    )
+    if m_st:
+        status = m_st.group(1).title()
+
+    if not status:
+        page_txt = soup.get_text(" ", strip=True)[:5000]
+        m_st2 = re.search(
+            r"\bStatus\s*[:\-]?\s*(" + "|".join(re.escape(w) for w in GSEARCH_STATUS_WORDS) + r")\b",
+            page_txt,
+            re.I,
+        )
+        if m_st2:
+            status = m_st2.group(1).title()
+
+    if not status:
+        for sel in (".status", ".imptdt", ".tsinfo .imptdt", ".post-status"):
+            for el in soup.select(sel):
+                txt = el.get_text(" ", strip=True)
+                if "status" in txt.lower() or len(txt) <= 25:
+                    m_st3 = GSEARCH_STATUS_RE.search(txt)
+                    if m_st3:
+                        status = m_st3.group(1).title()
+                        break
+            if status:
+                break
+
+    return rating, status
+
+
+def _fetch_series_details(series_url, title, use_browser=False):
+    html = None
+    cookies = None
+
+    if use_browser:
+        try:
+            from camoufox.sync_api import Camoufox
+            with Camoufox(headless=True, geoip=True) as browser:
+                page = browser.new_page()
+                safe_goto(page, series_url, timeout=60000)
+                page.wait_for_timeout(5000)
+                html = page.content()
+                cookies = {c["name"]: c["value"] for c in page.context.cookies()}
+                page.close()
+        except Exception as e:
+            print(f"[gsearch-pick][browser] error: {e}")
+    else:
+        session = creq.Session(impersonate="chrome124")
+        try:
+            r = session.get(
+                series_url,
+                headers={**PAGE_HEADERS, "Referer": series_url},
+                timeout=25,
+            )
+            if r.status_code == 200 and r.text:
+                html = r.text
+                cookies = dict(session.cookies)
+        except Exception as e:
+            print(f"[gsearch-pick][fast] error: {e}")
+
+    if not html:
+        return None, True
+
+    head_soup = BeautifulSoup(html[:4000], "html.parser")
+    page_title = (head_soup.title.get_text(strip=True) if head_soup.title else "").lower()
+    if any(x in page_title for x in ("just a moment", "attention required", "access denied")):
+        return None, True
+
+    soup = BeautifulSoup(html, "html.parser")
+    chapters = _parse_gsearch_chapters_from_html(html, series_url)
+
+    # Madara AJAX chapters fallback if none found in main HTML
+    if not chapters and not use_browser:
+        try:
+            ajax_headers = {**PAGE_HEADERS, "X-Requested-With": "XMLHttpRequest", "Referer": series_url}
+            r_ajax = creq.post(
+                series_url.rstrip("/") + "/ajax/chapters/",
+                headers=ajax_headers,
+                impersonate="chrome124",
+                timeout=20,
+            )
+            if r_ajax.status_code == 200 and r_ajax.text.strip():
+                chapters = _parse_gsearch_chapters_from_html(r_ajax.text, series_url)
+        except Exception:
+            pass
+
+    rating, status = _extract_series_meta_info(soup, html)
+    cover_cands = _extract_cover_candidates(soup, series_url, title=title)
+    cover_bytes = _download_cover_jpeg(cover_cands, series_url, cookies=cookies)
+
+    free_chs = [c for c in chapters if not c["paid"] and c["url"]]
+    paid_chs = [c for c in chapters if c["paid"]]
+
+    return {
+        "free_chs": free_chs,
+        "paid_chs": paid_chs,
+        "all_chs": chapters,
+        "rating": rating,
+        "status": status,
+        "cover_bytes": cover_bytes,
+    }, False
+
+
+def handle_global_search_pick(pick_id, use_browser=False):
     dl_data = load_downloads()
     results_store = dl_data.get("_gsearch_results") or {}
     item = results_store.get(pick_id)
 
-    delete_messages(CHAT_ID, CLEANUP_MSG_IDS)
-
     if not isinstance(item, dict) or not item.get("url"):
+        delete_messages(CHAT_ID, CLEANUP_MSG_IDS)
         send_message(CHAT_ID, "❌ این نتیجه منقضی شده است؛ دوباره جستجوی سراسری را بزن.")
         return
 
@@ -567,12 +966,72 @@ def handle_global_search_pick(pick_id):
     title = item.get("title") or "Manga"
     site = item.get("site") or ""
 
-    latest = _extract_latest_chapter_from_series(series_url)
-    target_url = latest["url"] if latest else series_url
-    chap_label = latest["chapter"] if latest else "صفحه کار"
+    details, blocked = _fetch_series_details(series_url, title, use_browser=use_browser)
+    if blocked and not use_browser:
+        print("[gsearch-pick] blocked or failed in fast mode; triggering browser fallback.")
+        set_github_output("need_browser", "true")
+        return
+
+    delete_messages(CHAT_ID, CLEANUP_MSG_IDS)
+
+    free_chs = (details or {}).get("free_chs") or []
+    paid_chs = (details or {}).get("paid_chs") or []
+    all_chs = (details or {}).get("all_chs") or []
+    rating = (details or {}).get("rating") or ""
+    status = (details or {}).get("status") or ""
+    cover_bytes = (details or {}).get("cover_bytes")
+
+    if free_chs:
+        best_free = max(free_chs, key=lambda x: x["num_val"])
+        target_url = best_free["url"]
+        chap_label = f"Chapter {best_free['num_str']}"
+    elif all_chs:
+        with_url = [c for c in all_chs if c["url"]]
+        best_any = max(with_url, key=lambda x: x["num_val"]) if with_url else None
+        target_url = best_any["url"] if best_any else series_url
+        chap_label = f"Chapter {best_any['num_str']}" if best_any else "صفحه کار"
+    else:
+        target_url = series_url
+        chap_label = "صفحه کار"
 
     site_line = f" ({site})" if site else ""
-    card_text = f"📚 مشخصات کار{site_line}\n\n{title}\n{chap_label}"
+    lines = [
+        f"📚 مشخصات کار{site_line}",
+        "",
+        title,
+        chap_label,
+    ]
+
+    info_lines = []
+    if free_chs:
+        min_f = min(free_chs, key=lambda x: x["num_val"])["num_str"]
+        max_f = max(free_chs, key=lambda x: x["num_val"])["num_str"]
+        if min_f == max_f:
+            info_lines.append(f"🆓 رایگان: چپتر {max_f}")
+        else:
+            info_lines.append(f"🆓 رایگان: {min_f} تا {max_f}")
+
+    if paid_chs:
+        min_p = min(paid_chs, key=lambda x: x["num_val"])["num_str"]
+        max_p = max(paid_chs, key=lambda x: x["num_val"])["num_str"]
+        if min_p == max_p:
+            info_lines.append(f"🔒 پولی: چپتر {max_p}")
+        else:
+            info_lines.append(f"🔒 پولی: {min_p} تا {max_p}")
+
+    meta_parts = []
+    if rating:
+        meta_parts.append(f"⭐ امتیاز: {rating}")
+    if status:
+        meta_parts.append(f"📌 وضعیت: {status}")
+    if meta_parts:
+        info_lines.append(" | ".join(meta_parts))
+
+    if info_lines:
+        lines.append("")
+        lines.extend(info_lines)
+
+    card_text = "\n".join(lines)
 
     rows = [[{"text": "📖 مطالعه", "url": target_url}]]
     low_host = urlparse(target_url).netloc.lower()
@@ -593,7 +1052,10 @@ def handle_global_search_pick(pick_id):
     else:
         rows.append([{"text": "📩 درخواست آپلود به ادمین", "callback_data": "req:start"}])
 
-    send_message(CHAT_ID, card_text, reply_markup={"inline_keyboard": rows})
+    markup = {"inline_keyboard": rows}
+    if cover_bytes and send_photo_bytes(CHAT_ID, cover_bytes, card_text, reply_markup=markup):
+        return
+    send_message(CHAT_ID, card_text, reply_markup=markup)
 
 
 def guess_title_from_url(url):
@@ -1425,793 +1887,4 @@ def download_hivetoon_images(img_urls, referer, cookies=None):
                     ctype = (r.headers.get("content-type") or "").split(";")[0].strip().lower()
                     if ctype.startswith("image/") or not r.content[:20].lstrip().lower().startswith((b"<!doctype", b"<html")):
                         content = r.content
-                        ext = MIME_EXT.get(ctype) or Path(urlparse(url).path).suffix.lower() or ".jpg"
-                        if ext not in (".jpg", ".jpeg", ".png", ".webp", ".avif"):
-                            ext = ".jpg"
-                        break
-            except Exception:
-                pass
-            time.sleep(0.5)
-
-        if content:
-            downloaded.append((f"{idx:03d}{ext}", content))
-
-    return downloaded
-
-
-def download_all_images(img_urls, referer, cookies=None):
-    if img_urls and (
-        "hivetoon" in urlparse(referer).netloc.lower()
-        or "hivetoon" in img_urls[0].lower()
-    ):
-        return download_hivetoon_images(img_urls, referer, cookies=cookies)
-
-    session = creq.Session(impersonate="chrome124")
-    if cookies:
-        session.cookies.update(cookies)
-
-    parsed_ref = urlparse(referer)
-    headers = {
-        "Referer": referer,
-        "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
-        "Accept-Language": "en-US,en;q=0.9",
-    }
-    if "naver.com" not in parsed_ref.netloc.lower():
-        headers["Origin"] = f"{parsed_ref.scheme}://{parsed_ref.netloc}"
-
-    downloaded = []
-    for idx, url in enumerate(img_urls, start=1):
-        content = None
-        ext = ".webp"
-        last_status = None
-        for attempt in range(3):
-            try:
-                hdrs = headers if attempt < 2 else {
-                    "Referer": f"{parsed_ref.scheme}://{parsed_ref.netloc}/",
-                    "Accept": headers["Accept"],
-                    "Accept-Language": headers["Accept-Language"],
-                }
-                r = session.get(url, headers=hdrs, timeout=30)
-                last_status = r.status_code
-                if r.status_code == 200 and len(r.content) >= 3000:
-                    ctype = (r.headers.get("content-type") or "").split(";")[0].strip().lower()
-                    if ctype.startswith("image/") or not r.content[:20].lstrip().lower().startswith((b"<!doctype", b"<html")):
-                        content = r.content
-                        ext = MIME_EXT.get(ctype) or Path(urlparse(url).path).suffix.lower() or ".jpg"
-                        if ext not in (".jpg", ".jpeg", ".png", ".webp", ".avif"):
-                            ext = ".jpg"
-                        break
-            except Exception as e:
-                last_status = str(e)[:40]
-            if attempt < 2:
-                time.sleep(1 + attempt)
-
-        if content:
-            downloaded.append((f"{idx:03d}{ext}", content))
-        else:
-            if idx <= 3:
-                print(f"[dl] img {idx} failed (status={last_status}): {url[:90]}")
-            if idx >= 3 and len(downloaded) == 0:
-                print("[dl] first 3 images failed; stopping fast download early.")
-                break
-
-    return downloaded
-
-
-def fetch_raw_file_from_telegram(file_id):
-    try:
-        r = requests.get(f"{TG_BASE}/getFile", params={"file_id": file_id}, timeout=30)
-        data = r.json()
-        if not data.get("ok"):
-            return None, "حجم بالای ۲۰ مگابایت یا خطای تلگرام"
-        file_path = data["result"]["file_path"]
-        dl = requests.get(f"{TG_FILE_BASE}/{file_path}", timeout=180)
-        if dl.status_code != 200 or not dl.content:
-            return None, f"خطا در دانلود (کد {dl.status_code})"
-        return dl.content, None
-    except Exception as e:
-        return None, str(e)[:60]
-
-
-def extract_pdf_images(raw_bytes):
-    import fitz
-
-    try:
-        doc = fitz.open(stream=raw_bytes, filetype="pdf")
-    except Exception:
-        return [], "فایل PDF معتبر نیست یا خراب است"
-
-    try:
-        if doc.is_encrypted and not doc.authenticate(""):
-            return [], "فایل PDF رمزدار است"
-
-        images = []
-        seen_xrefs = set()
-
-        for page in doc:
-            smasks = set()
-            raw_imgs = page.get_images(full=True)
-            for info in raw_imgs:
-                if len(info) > 1 and info[1]:
-                    smasks.add(info[1])
-
-            ordered_xrefs = []
-            try:
-                img_infos = page.get_image_info(xrefs=True)
-                img_infos.sort(key=lambda d: (round(d["bbox"][1], 1), round(d["bbox"][0], 1)))
-                for d in img_infos:
-                    xr = d.get("xref", 0)
-                    if xr and xr not in ordered_xrefs:
-                        ordered_xrefs.append(xr)
-            except Exception:
-                pass
-
-            for info in raw_imgs:
-                xr = info[0]
-                if xr and xr not in ordered_xrefs:
-                    ordered_xrefs.append(xr)
-
-            for xref in ordered_xrefs:
-                if xref in seen_xrefs or xref in smasks:
-                    continue
-                seen_xrefs.add(xref)
-                try:
-                    base = doc.extract_image(xref)
-                except Exception:
-                    continue
-                if not base or not base.get("image"):
-                    continue
-                w = base.get("width", 0)
-                h = base.get("height", 0)
-                if w < 10 or h < 10:
-                    continue
-
-                img_bytes = base["image"]
-                ext = (base.get("ext") or "jpg").lower()
-                if ext == "jpeg":
-                    ext = "jpg"
-
-                if ext in ("jpg", "png", "webp"):
-                    images.append((f"{len(images) + 1:03d}.{ext}", img_bytes))
-                else:
-                    try:
-                        pix = fitz.Pixmap(doc, xref)
-                        if pix.n - pix.alpha > 3:
-                            pix = fitz.Pixmap(fitz.csRGB, pix)
-                        images.append((f"{len(images) + 1:03d}.png", pix.tobytes("png")))
-                        pix = None
-                    except Exception:
-                        continue
-
-        return images, None
-    finally:
-        doc.close()
-
-
-def extract_cbz_images(raw_bytes):
-    images = []
-    try:
-        with zipfile.ZipFile(io.BytesIO(raw_bytes), "r") as zf:
-            names = [
-                n for n in zf.namelist()
-                if not n.endswith("/")
-                and "__MACOSX" not in n
-                and re.search(r"\.(?:jpe?g|png|webp|bmp|avif|gif)$", n, re.I)
-            ]
-            names.sort(key=natural_sort_key)
-            for idx, name in enumerate(names, start=1):
-                data = zf.read(name)
-                if not data:
-                    continue
-                ext = Path(name).suffix.lower() or ".jpg"
-                if ext == ".jpeg":
-                    ext = ".jpg"
-                images.append((f"{idx:03d}{ext}", data))
-    except zipfile.BadZipFile:
-        return [], "فایل CBZ معتبر نیست یا خراب است"
-    return images, None
-
-
-def fetch_images_from_telegram(file_ids):
-    images = []
-    for fid in file_ids:
-        r = requests.get(f"{TG_BASE}/getFile", params={"file_id": fid}, timeout=30)
-        data = r.json()
-        if not data.get("ok"):
-            print(f"[tg-zip] getFile failed (probably >20MB): {data.get('description')}")
-            return None
-        file_path = data["result"]["file_path"]
-        dl = requests.get(f"{TG_FILE_BASE}/{file_path}", timeout=120)
-        if dl.status_code != 200:
-            return None
-        with zipfile.ZipFile(io.BytesIO(dl.content), "r") as zf:
-            names = [
-                n for n in zf.namelist()
-                if not n.endswith("/")
-                and "__MACOSX" not in n
-                and re.search(r"\.(jpe?g|png|webp|bmp|avif)$", n, re.I)
-            ]
-            names.sort(key=natural_sort_key)
-            for name in names:
-                images.append((name, zf.read(name)))
-    return images if len(images) >= 2 else None
-
-
-def fetch_single_images_from_telegram(file_ids):
-    images = []
-    for idx, fid in enumerate(file_ids, start=1):
-        try:
-            r = requests.get(f"{TG_BASE}/getFile", params={"file_id": fid}, timeout=30)
-            data = r.json()
-            if not data.get("ok"):
-                print(f"[tg-img] getFile failed for #{idx}: {data.get('description')}")
-                continue
-            file_path = data["result"]["file_path"]
-            dl = requests.get(f"{TG_FILE_BASE}/{file_path}", timeout=120)
-            if dl.status_code == 200 and len(dl.content) > 0:
-                images.append((f"{idx:03d}.img", dl.content))
-        except Exception as e:
-            print(f"[tg-img] download error for #{idx}: {e}")
-    return images if len(images) >= 2 else None
-
-
-def _open_rgb_pages(images):
-    pil_pages = []
-    for _, raw in images:
-        try:
-            im = Image.open(io.BytesIO(raw))
-            if im.mode in ("RGBA", "LA", "P"):
-                bg = Image.new("RGB", im.size, (255, 255, 255))
-                if im.mode == "P":
-                    im = im.convert("RGBA")
-                bg.paste(im, mask=im.split()[-1] if im.mode in ("RGBA", "LA") else None)
-                im = bg
-            elif im.mode != "RGB":
-                im = im.convert("RGB")
-            pil_pages.append(im)
-        except Exception as e:
-            print(f"[stitch] skip invalid image: {e}")
-    return pil_pages
-
-
-def stitch_images_single_jpg(images):
-    pil_pages = _open_rgb_pages(images)
-    if len(pil_pages) < 1:
-        raise RuntimeError("No valid images to stitch.")
-
-    W = max(p.width for p in pil_pages)
-    scaled_heights = [max(1, round(W * p.height / p.width)) for p in pil_pages]
-    total = sum(scaled_heights)
-
-    if total > MAX_JPEG_DIM:
-        scale = MAX_JPEG_DIM / total
-        W = max(1, round(W * scale))
-        scaled_heights = [max(1, round(W * p.height / p.width)) for p in pil_pages]
-        total = sum(scaled_heights)
-
-    canvas = Image.new("RGB", (W, total), (255, 255, 255))
-    y = 0
-    for p, sh in zip(pil_pages, scaled_heights):
-        if p.width != W or p.height != sh:
-            resized = p.resize((W, sh), Image.Resampling.LANCZOS)
-            canvas.paste(resized, (0, y))
-            resized.close()
-        else:
-            canvas.paste(p, (0, y))
-        y += sh
-        p.close()
-
-    result_bytes = None
-    for q, subsamp in ((98, 0), (95, 0), (92, 2), (88, 2)):
-        buf = io.BytesIO()
-        canvas.save(buf, format="JPEG", quality=q, subsampling=subsamp, optimize=True)
-        data = buf.getvalue()
-        result_bytes = data
-        if len(data) <= MAX_SINGLE_JPG_BYTES:
-            break
-
-    canvas.close()
-    return result_bytes, W, total
-
-
-def stitch_images_balanced(images, target_width=0, target_height=STITCH_TARGET_HEIGHT):
-    pil_pages = _open_rgb_pages(images)
-    if len(pil_pages) < 1:
-        raise RuntimeError("No valid images to stitch.")
-
-    W = target_width if target_width > 0 else max(p.width for p in pil_pages)
-    y = 0.0
-    items = []
-    for p in pil_pages:
-        sh = W * p.height / p.width
-        items.append({"img": p, "s": y, "e": y + sh, "sh": sh, "oh": p.height, "ow": p.width})
-        y += sh
-
-    total = round(y)
-    safe_h = max(1000, int(target_height or STITCH_TARGET_HEIGHT))
-    N = max(1, round(total / safe_h))
-    H = math.ceil(total / N)
-
-    stitched = []
-    for k in range(N):
-        a = k * H
-        b = total if k == N - 1 else (k + 1) * H
-        ch = max(1, round(b - a))
-        canvas = Image.new("RGB", (W, ch), (255, 255, 255))
-
-        for it in items:
-            os_y = max(it["s"], a)
-            oe_y = min(it["e"], b)
-            if os_y < oe_y:
-                sy = (os_y - it["s"]) / it["sh"] * it["oh"]
-                ey = (oe_y - it["s"]) / it["sh"] * it["oh"]
-                sy_i = max(0, int(math.floor(sy)))
-                ey_i = min(it["oh"], int(math.ceil(ey)))
-                if ey_i <= sy_i:
-                    continue
-                crop = it["img"].crop((0, sy_i, it["ow"], ey_i))
-                dest_h = max(1, round(oe_y - os_y))
-                if crop.width != W or crop.height != dest_h:
-                    crop = crop.resize((W, dest_h), Image.Resampling.LANCZOS)
-                canvas.paste(crop, (0, round(os_y - a)))
-
-        buf = io.BytesIO()
-        canvas.save(buf, format="JPEG", quality=STITCH_JPEG_QUALITY, optimize=True)
-        stitched.append((f"manhwa_page_{k + 1:02d}.jpg", buf.getvalue()))
-        canvas.close()
-
-    for p in pil_pages:
-        p.close()
-
-    return stitched, W, total
-
-
-def build_zip_parts(images, base_name, tmp_dir):
-    parts = []
-    current = []
-    current_size = 0
-
-    for fname, data in images:
-        if current and current_size + len(data) > MAX_ZIP_BYTES:
-            parts.append(current)
-            current = []
-            current_size = 0
-        current.append((fname, data))
-        current_size += len(data)
-
-    if current:
-        parts.append(current)
-
-    zip_paths = []
-    total = len(parts)
-    for idx, part_imgs in enumerate(parts, start=1):
-        suffix = f"_part{idx}" if total > 1 else ""
-        zpath = Path(tmp_dir) / f"{base_name}{suffix}.zip"
-        with zipfile.ZipFile(zpath, "w", compression=zipfile.ZIP_STORED) as zf:
-            for fname, data in part_imgs:
-                zf.writestr(fname, data)
-        zip_paths.append(zpath)
-
-    return zip_paths
-
-
-def deliver_and_cache(
-    downloads,
-    ch_url,
-    item_cache_key,
-    title,
-    chap,
-    images,
-    is_stitch,
-    target_width,
-    target_height=STITCH_TARGET_HEIGHT,
-):
-    base_name = clean_filename(f"{title}_{chap}" if chap else title)
-    skip_cache = (item_cache_key == "__nocache__")
-
-    if is_stitch:
-        stitched_imgs, final_w, _ = stitch_images_balanced(
-            images,
-            target_width=target_width,
-            target_height=target_height,
-        )
-        w_tag = f"{final_w}px" if target_width > 0 else "orig"
-        out_base = f"{base_name}_stitched_{w_tag}"
-        file_ids = []
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            zip_paths = build_zip_parts(stitched_imgs, out_base, tmp_dir)
-            total_parts = len(zip_paths)
-            for i, zpath in enumerate(zip_paths, start=1):
-                part_note = f" (پارت {i} از {total_parts})" if total_parts > 1 else ""
-                chap_line = f"\n{chap}" if chap else ""
-                h_note = f" • طول ~{target_height}px" if target_height != STITCH_TARGET_HEIGHT else ""
-                caption = (
-                    f"✂️ {title}{chap_line}{part_note}\n"
-                    f"🖼 {len(stitched_imgs)} صفحه متوازن • عرض {final_w}px{h_note}"
-                )
-                fid = send_document(CHAT_ID, zpath, caption)
-                file_ids.append(fid)
-
-        if not skip_cache:
-            downloads[item_cache_key] = {
-                "status": "done",
-                "file_ids": file_ids,
-                "pages": len(stitched_imgs),
-                "title": f"{title} - {chap} (چسبیده {final_w}px)",
-                "updated_at": int(time.time()),
-            }
-            save_downloads(downloads)
-        return
-
-    file_ids = []
-    with tempfile.TemporaryDirectory() as tmp_dir:
-        zip_paths = build_zip_parts(images, base_name, tmp_dir)
-        total_parts = len(zip_paths)
-        for i, zpath in enumerate(zip_paths, start=1):
-            part_note = f" (پارت {i} از {total_parts})" if total_parts > 1 else ""
-            caption = f"📥 {title}\n{chap}{part_note}\n🖼 {len(images)} صفحه"
-            fid = send_document(CHAT_ID, zpath, caption, reply_markup=STITCH_MARKUP)
-            file_ids.append(fid)
-
-    if not skip_cache:
-        downloads[item_cache_key] = {
-            "status": "done",
-            "url": ch_url,
-            "file_ids": file_ids,
-            "pages": len(images),
-            "title": f"{title} - {chap}",
-            "updated_at": int(time.time()),
-        }
-        save_downloads(downloads)
-
-
-def send_cached_entry(entry, is_stitch):
-    fids = entry.get("file_ids") or []
-    total = len(fids)
-    for i, fid in enumerate(fids):
-        part_note = f" (پارت {i + 1} از {total})" if total > 1 else ""
-        if is_stitch:
-            cap = f"✂️ {entry.get('title', '')}{part_note}"
-            if entry.get("pages"):
-                cap += f"\n🖼 {entry['pages']} صفحه متوازن"
-            send_document_by_id(CHAT_ID, fid, cap)
-        else:
-            cap = f"📥 {entry.get('title', '')}{part_note}"
-            if entry.get("pages"):
-                cap += f"\n🖼 {entry['pages']} صفحه"
-            send_document_by_id(CHAT_ID, fid, cap, reply_markup=STITCH_MARKUP)
-
-
-def run_batch(use_browser, is_stitch, target_width, target_height):
-    m = re.match(r"^\s*(\d+)\s*-\s*(\d+)\s*$", CHAPTER_RANGE)
-    if not m:
-        send_message(CHAT_ID, "❌ فرمت بازه چپترها نامعتبر است.")
-        sys.exit(1)
-
-    start_ch, end_ch = int(m.group(1)), int(m.group(2))
-    if start_ch > end_ch:
-        start_ch, end_ch = end_ch, start_ch
-    ch_list = list(range(start_ch, end_ch + 1))[:15]
-
-    downloads = load_downloads()
-    guessed_series, _ = guess_title_from_url(CHAPTER_URL) if CHAPTER_URL.startswith("http") else ("Manga", "Chapter")
-    title = SERIES_TITLE or guessed_series
-
-    if not use_browser:
-        need_browser_chs = []
-        for ch_num in ch_list:
-            ch_url = build_chapter_url(CHAPTER_URL, str(ch_num))
-            if not ch_url:
-                continue
-            raw_key = normalize_cache_key(ch_url)
-            item_key = f"{raw_key}::stitch:{target_width}" if is_stitch else raw_key
-
-            cached = downloads.get(item_key)
-            if isinstance(cached, dict) and cached.get("status") == "done" and cached.get("file_ids"):
-                print(f"[batch] ch {ch_num} served from cache.")
-                send_cached_entry(cached, is_stitch)
-                time.sleep(0.4)
-                continue
-
-            images = None
-            if is_stitch:
-                raw_cached = downloads.get(raw_key)
-                if isinstance(raw_cached, dict) and raw_cached.get("status") == "done" and raw_cached.get("file_ids"):
-                    images = fetch_images_from_telegram(raw_cached["file_ids"])
-
-            if not images and not is_browser_required_url(ch_url):
-                html = fetch_html_fast(ch_url)
-                if html:
-                    img_urls = extract_json_pages(html) or extract_dom_images(html, ch_url)
-                    if len(img_urls) >= 2:
-                        images = download_all_images(img_urls, ch_url)
-
-            if not images or len(images) < 2:
-                need_browser_chs.append(ch_num)
-                continue
-
-            deliver_and_cache(
-                downloads, ch_url, item_key, title, f"Chapter {ch_num}", images, is_stitch, target_width, target_height
-            )
-            time.sleep(0.5)
-
-        if need_browser_chs:
-            print(f"[batch] triggering browser fallback for chapters: {need_browser_chs}")
-            set_github_output("need_browser", "true")
-            return
-
-        if CACHE_KEY and CACHE_KEY in downloads:
-            del downloads[CACHE_KEY]
-            save_downloads(downloads)
-        delete_messages(CHAT_ID, CLEANUP_MSG_IDS)
-        return
-
-    todo = []
-    for ch_num in ch_list:
-        ch_url = build_chapter_url(CHAPTER_URL, str(ch_num))
-        if not ch_url:
-            continue
-        raw_key = normalize_cache_key(ch_url)
-        item_key = f"{raw_key}::stitch:{target_width}" if is_stitch else raw_key
-        cached = downloads.get(item_key)
-        if not (isinstance(cached, dict) and cached.get("status") == "done" and cached.get("file_ids")):
-            todo.append((ch_num, ch_url, item_key))
-
-    failed_chs = []
-    if todo:
-        from camoufox.sync_api import Camoufox
-        with Camoufox(headless=True, geoip=True) as browser:
-            page = browser.new_page()
-            for ch_num, ch_url, item_key in todo:
-                try:
-                    _, img_urls, cookies, browser_images = fetch_browser_on_page(page, ch_url)
-                    images = browser_images if len(browser_images) >= 2 else (
-                        download_all_images(img_urls, ch_url, cookies=cookies) if len(img_urls) >= 2 else []
-                    )
-                    if len(images) < 2:
-                        failed_chs.append(ch_num)
-                        continue
-                    deliver_and_cache(
-                        downloads, ch_url, item_key, title, f"Chapter {ch_num}", images, is_stitch, target_width, target_height
-                    )
-                    time.sleep(0.5)
-                except Exception as e:
-                    print(f"[batch-browser] ch {ch_num} failed: {e}")
-                    failed_chs.append(ch_num)
-            page.close()
-
-    if CACHE_KEY and CACHE_KEY in downloads:
-        del downloads[CACHE_KEY]
-        save_downloads(downloads)
-    delete_messages(CHAT_ID, CLEANUP_MSG_IDS)
-
-    if failed_chs:
-        send_message(CHAT_ID, "⚠️ این چپترها پیدا یا دانلود نشدند: " + ", ".join(str(x) for x in failed_chs))
-
-
-def main():
-    use_browser = "--browser" in sys.argv
-
-    if ADMIN_ONLY and str(CHAT_ID) != ADMIN_CHAT_ID:
-        send_message(CHAT_ID, "این قابلیت فعلاً فقط برای مدیر فعال است.")
-        return
-
-    if CHAPTER_URL.startswith("tggsearch:"):
-        job_id = CHAPTER_URL[len("tggsearch:"):].strip()
-        run_global_search_job(job_id)
-        return
-
-    if CHAPTER_URL.startswith("tgsearchpick:"):
-        pick_id = CHAPTER_URL[len("tgsearchpick:"):].strip()
-        handle_global_search_pick(pick_id)
-        return
-
-    if CHAPTER_URL.startswith("tgextract:"):
-        job_id = CHAPTER_URL[len("tgextract:"):].strip()
-        dl_data = load_downloads()
-        jobs = dl_data.get("_extract_jobs") or {}
-        job = jobs.get(job_id)
-        if not isinstance(job, dict) or not job.get("files"):
-            delete_messages(CHAT_ID, CLEANUP_MSG_IDS)
-            send_message(CHAT_ID, "❌ لیست فایل‌ها پیدا نشد یا منقضی شده است. لطفاً دوباره امتحان کن.")
-            sys.exit(1)
-
-        items = list(job["files"])[:10]
-        del jobs[job_id]
-        dl_data["_extract_jobs"] = jobs
-        try:
-            save_downloads(dl_data)
-        except Exception as e:
-            print(f"[extract] cleanup warning: {e}")
-
-        failed = []
-        delivered = 0
-
-        for idx, item in enumerate(items, start=1):
-            fid = (item.get("file_id") or "").strip()
-            orig_name = (item.get("file_name") or f"file_{idx}").strip()
-            if not fid:
-                failed.append(f"{orig_name} (شناسه نامعتبر)")
-                continue
-
-            raw_bytes, dl_err = fetch_raw_file_from_telegram(fid)
-            if dl_err or not raw_bytes:
-                failed.append(f"{orig_name} ({dl_err or 'خطا در دانلود'})")
-                continue
-
-            low_name = orig_name.lower()
-            is_pdf = low_name.endswith(".pdf") or raw_bytes[:5] == b"%PDF-"
-            is_cbz = low_name.endswith(".cbz") or raw_bytes[:4] in (b"PK\x03\x04", b"PK\x05\x06")
-
-            if is_pdf:
-                images, ext_err = extract_pdf_images(raw_bytes)
-            elif is_cbz:
-                images, ext_err = extract_cbz_images(raw_bytes)
-            else:
-                failed.append(f"{orig_name} (فرمت پشتیبانی نمی‌شود)")
-                continue
-
-            if ext_err:
-                failed.append(f"{orig_name} ({ext_err})")
-                continue
-            if not images:
-                failed.append(f"{orig_name} (تصویری داخل فایل پیدا نشد)")
-                continue
-
-            base_name = preserve_base_filename(orig_name, fallback=f"extracted_{idx}")
-            with tempfile.TemporaryDirectory() as tmp_dir:
-                zip_paths = build_zip_parts(images, base_name, tmp_dir)
-                total_parts = len(zip_paths)
-                for p_idx, zpath in enumerate(zip_paths, start=1):
-                    part_note = f" (پارت {p_idx} از {total_parts})" if total_parts > 1 else ""
-                    caption = f"📂 {base_name}{part_note}\n🖼 {len(images)} تصویر استخراج‌شده"
-                    send_document(CHAT_ID, zpath, caption, reply_markup=None)
-            delivered += 1
-            time.sleep(0.4)
-
-        delete_messages(CHAT_ID, CLEANUP_MSG_IDS)
-        if failed:
-            send_message(CHAT_ID, "⚠️ این فایل‌ها استخراج نشدند:\n• " + "\n• ".join(failed))
-        print(f"Done! Extracted {delivered}/{len(items)} files.")
-        return
-
-    is_stitch, is_single_jpg, target_width, target_height = parse_stitch_spec(STITCH_WIDTH)
-
-    if is_single_jpg and CHAPTER_URL.startswith("tggallery:"):
-        job_id = CHAPTER_URL[len("tggallery:"):].strip()
-        dl_data = load_downloads()
-        jobs = dl_data.get("_gallery_jobs") or {}
-        job = jobs.get(job_id)
-        if not isinstance(job, dict) or not job.get("file_ids"):
-            delete_messages(CHAT_ID, CLEANUP_MSG_IDS)
-            send_message(CHAT_ID, "❌ لیست تصاویر پیدا نشد یا منقضی شده است. لطفاً دوباره امتحان کن.")
-            sys.exit(1)
-
-        file_ids = list(job["file_ids"])[:10]
-        del jobs[job_id]
-        dl_data["_gallery_jobs"] = jobs
-        try:
-            save_downloads(dl_data)
-        except Exception as e:
-            print(f"[gallery] cleanup warning: {e}")
-
-        images = fetch_single_images_from_telegram(file_ids)
-        if not images or len(images) < 2:
-            delete_messages(CHAT_ID, CLEANUP_MSG_IDS)
-            send_message(CHAT_ID, "❌ دانلود تصاویر ناموفق بود (مطمئن شو حجم هر تصویر زیر ۲۰ مگابایت است).")
-            sys.exit(1)
-
-        jpg_bytes, final_w, final_h = stitch_images_single_jpg(images)
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            out_path = Path(tmp_dir) / "stitched_image.jpg"
-            out_path.write_bytes(jpg_bytes)
-            caption = (
-                f"🖼 تصویر چسبیده (۱ واحد)\n"
-                f"📐 ابعاد: {final_w}×{final_h}px • {len(images)} تصویر"
-            )
-            send_document(CHAT_ID, out_path, caption, mime_type="image/jpeg")
-
-        delete_messages(CHAT_ID, CLEANUP_MSG_IDS)
-        print(f"Done! Delivered single stitched JPG ({final_w}x{final_h}).")
-        return
-
-    if CHAPTER_RANGE:
-        run_batch(use_browser, is_stitch, target_width, target_height)
-        return
-
-    if not CHAPTER_URL and not is_stitch:
-        print("CHAPTER_URL is empty.")
-        sys.exit(1)
-
-    cache_key = CACHE_KEY or normalize_cache_key(CHAPTER_URL)
-    skip_cache = (cache_key == "__nocache__")
-    downloads = {} if skip_cache else load_downloads()
-
-    if not skip_cache:
-        cached = downloads.get(cache_key)
-        if isinstance(cached, dict) and cached.get("status") == "done" and cached.get("file_ids"):
-            send_cached_entry(cached, is_stitch)
-            delete_messages(CHAT_ID, CLEANUP_MSG_IDS)
-            return
-
-    images = None
-
-    if is_stitch and SOURCE_CACHE_KEY and not skip_cache:
-        src_entry = downloads.get(SOURCE_CACHE_KEY)
-        if isinstance(src_entry, dict) and src_entry.get("file_ids"):
-            print(f"[stitch] trying Telegram ZIP from {SOURCE_CACHE_KEY}...")
-            images = fetch_images_from_telegram(src_entry["file_ids"])
-            if images:
-                print(f"[stitch] loaded {len(images)} images directly from Telegram.")
-
-    if is_stitch and not images and CHAPTER_URL.startswith("tgfile:"):
-        direct_fid = CHAPTER_URL[len("tgfile:"):].strip()
-        if direct_fid:
-            print("[stitch] trying direct Telegram file_id...")
-            images = fetch_images_from_telegram([direct_fid])
-
-    if not images:
-        if not CHAPTER_URL.startswith("http"):
-            if not skip_cache and cache_key in downloads and downloads[cache_key].get("status") == "pending":
-                del downloads[cache_key]
-                save_downloads(downloads)
-            send_message(CHAT_ID, "❌ فایل اصلی بالای ۲۰ مگابایت است و لینک چپتر در کش ثبت نشده. لطفاً یک‌بار دیگر «دانلود چپتر» را بزن.")
-            sys.exit(1)
-
-        if not use_browser and is_browser_required_url(CHAPTER_URL):
-            print("Site requires browser rendering; triggering browser fallback.")
-            set_github_output("need_browser", "true")
-            return
-
-        cookies = None
-        img_urls = []
-        browser_images = []
-
-        if use_browser:
-            html, img_urls, cookies, browser_images = fetch_browser_data(CHAPTER_URL)
-        else:
-            html = fetch_html_fast(CHAPTER_URL)
-            if html:
-                img_urls = extract_json_pages(html) or extract_dom_images(html, CHAPTER_URL)
-
-        if len(img_urls) < 2 and len(browser_images) < 2:
-            if not use_browser:
-                print("Fast method did not find enough images; triggering browser fallback.")
-                set_github_output("need_browser", "true")
-                return
-            if not skip_cache and cache_key in downloads and downloads[cache_key].get("status") == "pending":
-                del downloads[cache_key]
-                save_downloads(downloads)
-            send_message(CHAT_ID, "❌ نتوانستم صفحات این چپتر را استخراج کنم.")
-            sys.exit(1)
-
-        if len(browser_images) >= 2:
-            images = browser_images
-        else:
-            print(f"Found {len(img_urls)} chapter pages.")
-            images = download_all_images(img_urls, CHAPTER_URL, cookies=cookies)
-
-        if len(images) < 2:
-            if not use_browser:
-                print("Fast image download failed; triggering browser fallback.")
-                set_github_output("need_browser", "true")
-                return
-            if not skip_cache and cache_key in downloads and downloads[cache_key].get("status") == "pending":
-                del downloads[cache_key]
-                save_downloads(downloads)
-            send_message(CHAT_ID, "❌ دانلود تصاویر چپتر ناموفق بود.")
-            sys.exit(1)
-
-    guessed_series, guessed_chap = guess_title_from_url(CHAPTER_URL) if CHAPTER_URL.startswith("http") else ("Manga", "")
-    title = SERIES_TITLE or guessed_series
-    chap = CHAPTER_LABEL or guessed_chap
-
-    deliver_and_cache(
-        downloads, CHAPTER_URL, cache_key, title, chap, images, is_stitch, target_width, target_height
-    )
-    delete_messages(CHAT_ID, CLEANUP_MSG_IDS)
-    print(f"Done! Delivered {title} - {chap}.")
-
-
-if __name__ == "__main__":
-    main()
+                        ext = MIME_EXT.get(ctype) or Path(urlparse(url).path).suffix.lower
