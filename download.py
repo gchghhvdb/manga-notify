@@ -9,7 +9,6 @@ import base64
 import hashlib
 import zipfile
 import tempfile
-import unicodedata
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from urllib.parse import urlparse, urljoin, parse_qs, quote
@@ -89,13 +88,6 @@ BAD_URL_RE = re.compile(
     re.I,
 )
 
-BAD_COVER_RE = re.compile(
-    r"(?:logo|avatar|icon|favicon|discord|patreon|ko-?fi|paypal|"
-    r"spinner|loading|placeholder|badge|emoji|widget|/ads?/|/ads?\.|"
-    r"/_next/static/|blank\.|pixel\.|\.svg(?:\?|$)|\.gif(?:\?|$))",
-    re.I,
-)
-
 IMG_EXT_RE = re.compile(r"\.(?:webp|jpe?g|png|avif)(?:\?|$)", re.I)
 
 READER_SELECTORS = [
@@ -120,31 +112,7 @@ MIME_EXT = {
 }
 
 CHAPTER_LINK_RE = re.compile(
-    r"(?<![a-z])(?:chapter|chap|ch|episode|ep)[\s\-_.:#/]*(\d{1,5}(?:\.\d+)?)(?!\d)",
-    re.I,
-)
-
-GSEARCH_PAID_RE = re.compile(
-    r"(?<![a-z])(?:lock(?:ed)?|coins?|premium|paywall|early[\s_-]*access|"
-    r"vip|paid)(?![a-z])"
-    r"|asura\+|lucide-lock|fa-lock|bi-lock|bi-coin|fa-coins?|icon-lock|lock-icon"
-    r"|data-locked\s*=\s*[\"']true[\"']|data-paid\s*=\s*[\"']true[\"']"
-    r"|data-price\s*=\s*[\"'][1-9]"
-    r"|M7\s+11V7a5\s+5|M16\.5\s+10\.5V6\.75|M12\s+1\.5a5\.25|M6\s+10V8a6\s+6|M8\s+11V7a4\s+4"
-    r"|\U0001F512|\U0001FA99|\U0001F4B0|\U0001F48E|\U0001F451",
-    re.I,
-)
-
-GSEARCH_OPEN_RE = re.compile(r"[\w-]*(?:unlock(?:ed)?|lock[\w-]*open)[\w-]*", re.I)
-GSEARCH_HREF_RE = re.compile(r'\bhref\s*=\s*["\'][^"\']*["\']', re.I)
-
-SHORTCUT_BTN_RE = re.compile(
-    r"^(?:first\s*chapter|latest\s*chapter|read\s*first|read\s*latest|start\s*reading|continue\s*reading)$",
-    re.I,
-)
-
-STATUS_VALUE_RE = re.compile(
-    r"\b(Ongoing|Completed|Complete|Hiatus|Dropped|Season\s*End|Coming\s*Soon|Cancelled|Canceled|Publishing|Finished)\b",
+    r"(?:chapter|chap|ch|episode|ep)[\s\-_.:#/]*(\d{1,5}(?:\.\d+)?)",
     re.I,
 )
 
@@ -273,24 +241,6 @@ def send_message(chat_id, text, reply_markup=None):
     if reply_markup:
         payload["reply_markup"] = reply_markup
     requests.post(f"{TG_BASE}/sendMessage", json=payload, timeout=30)
-
-
-def send_photo_bytes(chat_id, photo_bytes, caption, reply_markup=None):
-    form_data = {"chat_id": str(chat_id), "caption": caption[:1024]}
-    if reply_markup:
-        form_data["reply_markup"] = json.dumps(reply_markup, ensure_ascii=False)
-    try:
-        r = requests.post(
-            f"{TG_BASE}/sendPhoto",
-            data=form_data,
-            files={"photo": ("cover.jpg", photo_bytes, "image/jpeg")},
-            timeout=45,
-        )
-        data = r.json()
-        return bool(data.get("ok"))
-    except Exception as e:
-        print(f"[tg-photo] sendPhoto error: {e}")
-        return False
 
 
 def delete_messages(chat_id, msg_ids_str):
@@ -561,295 +511,7 @@ def run_global_search_job(job_id):
     )
 
 
-def _format_ch_num(num_str):
-    try:
-        val = float(num_str)
-        if val.is_integer():
-            return str(int(val))
-        return f"{val:g}"
-    except Exception:
-        return str(num_str).strip()
-
-
-def _extract_embedded_paid_numbers(html):
-    """Detect paid/locked chapter numbers from inline JSON/Next.js scripts."""
-    paid_nums = set()
-    unescaped = html.replace('\\"', '"').replace("\\/", "/")
-
-    lock_flag_patterns = (
-        r'"(?:is_?locked|early_?access|is_?premium|locked|is_?paid)"\s*:\s*true',
-        r'"(?:price|coin_?cost|coins)"\s*:\s*[1-9]\d*',
-    )
-    num_pattern = re.compile(
-        r'"(?:number|chapter_?number|chapter_?num|chap_?num|name|slug|title)"\s*:\s*"?(?:chapter[\s\-_]*)?(\d{1,5}(?:\.\d+)?)"?',
-        re.I,
-    )
-
-    for obj_match in re.finditer(r"\{[^{}]{10,700}\}", unescaped):
-        chunk = obj_match.group(0)
-        if any(re.search(pat, chunk, re.I) for pat in lock_flag_patterns):
-            nm = num_pattern.search(chunk)
-            if nm:
-                try:
-                    paid_nums.add(float(nm.group(1)))
-                except Exception:
-                    pass
-
-    return paid_nums
-
-
-def _row_has_lock_svg(container):
-    """Check if a chapter row contains a padlock/amber-styled SVG icon."""
-    if not container:
-        return False
-    for svg in container.find_all("svg"):
-        svg_html = str(svg)
-        if GSEARCH_PAID_RE.search(GSEARCH_OPEN_RE.sub(" ", svg_html)):
-            return True
-        classes = " ".join(svg.get("class") or []).lower()
-        parent_cls = " ".join((svg.parent.get("class") or []) if svg.parent else []).lower()
-        aria = (svg.get("aria-label") or svg.get("data-lucide") or "").lower()
-        combined = f"{classes} {parent_cls} {aria}"
-        if any(tok in combined for tok in ("lock", "coin", "amber", "yellow", "gold", "premium")):
-            return True
-    return False
-
-
-def _row_looks_paid(row_el, href):
-    if not href or href == "#" or href.lower().startswith("javascript:"):
-        return True
-    raw_html = GSEARCH_HREF_RE.sub("", str(row_el))
-    if GSEARCH_PAID_RE.search(GSEARCH_OPEN_RE.sub(" ", raw_html)):
-        return True
-    if _row_has_lock_svg(row_el):
-        return True
-    return False
-
-
-def _collect_chapters_from_soup(soup, series_url, embedded_paid):
-    slug = urlparse(series_url).path.rstrip("/").split("/")[-1].lower()
-    by_num = {}
-
-    def register(num_val, num_str, full_url, is_paid):
-        clean_str = _format_ch_num(num_str)
-        existing = by_num.get(num_val)
-        if existing:
-            existing["paid"] = existing["paid"] or is_paid
-            if (not existing["url"] or existing["url"] == series_url) and full_url and full_url != series_url:
-                existing["url"] = full_url
-        else:
-            by_num[num_val] = {
-                "num_val": num_val,
-                "num_str": clean_str,
-                "url": full_url,
-                "paid": is_paid,
-            }
-
-    for a in soup.find_all("a"):
-        a_text = unicodedata.normalize("NFKC", a.get_text(" ", strip=True))
-        if SHORTCUT_BTN_RE.match(a_text):
-            continue
-
-        href = (a.get("href") or "").strip()
-        full_url = urljoin(series_url, href) if href and href != "#" and not href.lower().startswith("javascript:") else series_url
-        low_url = full_url.lower()
-
-        row_el = a
-        if a.parent and a.parent.name in ("li", "div", "article", "tr"):
-            if len(a.parent.find_all("a")) <= 2:
-                row_el = a.parent
-
-        row_text = unicodedata.normalize("NFKC", row_el.get_text(" ", strip=True))
-        m = CHAPTER_LINK_RE.search(a_text) or CHAPTER_LINK_RE.search(row_text) or CHAPTER_LINK_RE.search(href)
-        if not m:
-            continue
-
-        if (
-            full_url != series_url
-            and slug
-            and len(slug) >= 4
-            and slug not in low_url
-            and "chapter" not in low_url
-            and "/ch" not in low_url
-            and "ep" not in low_url
-        ):
-            continue
-
-        try:
-            num_val = float(m.group(1))
-        except Exception:
-            continue
-
-        is_paid = (num_val in embedded_paid) or _row_looks_paid(row_el, href)
-        register(num_val, m.group(1), full_url, is_paid)
-
-    for el in soup.find_all(["li", "div", "button"]):
-        if el.find("a"):
-            continue
-        if len(el.find_all(["li", "div"])) > 6:
-            continue
-        el_text = unicodedata.normalize("NFKC", el.get_text(" ", strip=True))
-        if len(el_text) > 180 or SHORTCUT_BTN_RE.match(el_text):
-            continue
-        m = CHAPTER_LINK_RE.search(el_text)
-        if not m:
-            continue
-        try:
-            num_val = float(m.group(1))
-        except Exception:
-            continue
-        if num_val in by_num:
-            continue
-        if (num_val in embedded_paid) or _row_looks_paid(el, "#"):
-            register(num_val, m.group(1), series_url, True)
-
-    return list(by_num.values())
-
-
-def _extract_cover_url(soup, series_url, title=""):
-    title_tokens = _search_tokens(title)
-
-    def valid_cover(raw_url):
-        if not raw_url or raw_url.startswith("data:"):
-            return ""
-        full = urljoin(series_url, raw_url.strip())
-        if not full.startswith("http") or BAD_COVER_RE.search(full):
-            return ""
-        return full
-
-    cover_selectors = [
-        ".summary_image img",
-        ".thumb img",
-        ".series-thumb img",
-        ".seriestucontl img",
-        ".info-left img",
-        ".wp-post-image",
-        "img[alt*='poster' i]",
-        "img[alt*='cover' i]",
-        "img[class*='cover' i]",
-        "img[class*='poster' i]",
-    ]
-    for sel in cover_selectors:
-        for img in soup.select(sel):
-            for attr in ("data-src", "data-lazy-src", "data-original", "src"):
-                u = valid_cover(img.get(attr) or "")
-                if u:
-                    return u
-
-    if title_tokens:
-        for img in soup.find_all("img"):
-            alt = (img.get("alt") or img.get("title") or "").lower()
-            if alt and sum(1 for t in title_tokens if t in alt) >= max(1, min(2, len(title_tokens))):
-                for attr in ("data-src", "data-lazy-src", "data-original", "src"):
-                    u = valid_cover(img.get(attr) or "")
-                    if u:
-                        return u
-
-    for attr_key, attr_val in (("property", "og:image"), ("name", "twitter:image")):
-        meta = soup.find("meta", attrs={attr_key: attr_val})
-        if meta:
-            u = valid_cover(meta.get("content") or "")
-            if u:
-                return u
-
-    return ""
-
-
-def _download_cover_jpeg(session, cover_url, referer):
-    if not cover_url:
-        return None
-    try:
-        r = session.get(
-            cover_url,
-            headers={
-                "Referer": referer,
-                "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
-                "Accept-Language": "en-US,en;q=0.9",
-            },
-            timeout=20,
-        )
-        if r.status_code != 200 or len(r.content) < 2000:
-            return None
-        if r.content[:20].lstrip().lower().startswith((b"<!doctype", b"<html")):
-            return None
-
-        im = Image.open(io.BytesIO(r.content))
-        if im.width < 80 or im.height < 80:
-            im.close()
-            return None
-        if im.mode in ("RGBA", "LA", "P"):
-            bg = Image.new("RGB", im.size, (255, 255, 255))
-            if im.mode == "P":
-                im = im.convert("RGBA")
-            bg.paste(im, mask=im.split()[-1] if im.mode in ("RGBA", "LA") else None)
-            im = bg
-        elif im.mode != "RGB":
-            im = im.convert("RGB")
-        if max(im.width, im.height) > 1600:
-            im.thumbnail((1600, 1600), Image.Resampling.LANCZOS)
-        buf = io.BytesIO()
-        im.save(buf, format="JPEG", quality=90, optimize=True)
-        im.close()
-        return buf.getvalue()
-    except Exception as e:
-        print(f"[gsearch] cover download error: {e}")
-        return None
-
-
-def _extract_series_meta(soup, html):
-    """Extract basic info (rating and status only; no genres)."""
-    rating = ""
-    status = ""
-
-    for sel in ('[itemprop="ratingValue"]', ".rating .num", ".score", ".numscore", ".rating-prc .num"):
-        el = soup.select_one(sel)
-        if el:
-            m = re.search(r"\b(\d(?:\.\d{1,2})?|10(?:\.0)?)\b", el.get_text(" ", strip=True))
-            if m:
-                val = float(m.group(1))
-                if 0 < val <= 10:
-                    rating = m.group(1)
-                    break
-
-    if not rating:
-        m = re.search(r'"ratingValue"\s*:\s*"?(\d(?:\.\d{1,2})?|10(?:\.0)?)"?', html)
-        if m and 0 < float(m.group(1)) <= 10:
-            rating = m.group(1)
-
-    if not rating:
-        body_text = unicodedata.normalize("NFKC", soup.get_text("\n", strip=True))
-        m = re.search(
-            r"(?:★|⭐|rating)\s*[:\-]?\s*(\d(?:\.\d{1,2})?|10(?:\.0)?)\b"
-            r"|\b(\d(?:\.\d{1,2})?|10(?:\.0)?)\s*\n\s*rating\b",
-            body_text,
-            re.I,
-        )
-        if m:
-            raw_r = m.group(1) or m.group(2)
-            if raw_r and 0 < float(raw_r) <= 10:
-                rating = raw_r
-
-    for el in soup.select(".tsinfo .imptdt, .post-status .post-content_item, .spe span, .fmed, tr, div, p, li"):
-        txt = unicodedata.normalize("NFKC", el.get_text(" ", strip=True))
-        if len(txt) > 80 or "status" not in txt.lower():
-            continue
-        sm = STATUS_VALUE_RE.search(txt)
-        if sm:
-            status = sm.group(1).title()
-            break
-
-    if not status:
-        unescaped = html.replace('\\"', '"')
-        m = re.search(r'"status"\s*:\s*"([a-zA-Z\s]{3,20})"', unescaped, re.I)
-        if m:
-            sm = STATUS_VALUE_RE.search(m.group(1))
-            if sm:
-                status = sm.group(1).title()
-
-    return rating, status
-
-
-def _extract_series_details(series_url, title=""):
+def _extract_latest_chapter_from_series(series_url):
     session = creq.Session(impersonate="chrome124")
     try:
         r = session.get(
@@ -862,45 +524,32 @@ def _extract_series_details(series_url, title=""):
     except Exception:
         return None
 
-    html = r.text
-    soup = BeautifulSoup(html, "html.parser")
-    embedded_paid = _extract_embedded_paid_numbers(html)
-    chapters = _collect_chapters_from_soup(soup, series_url, embedded_paid)
+    soup = BeautifulSoup(r.text, "html.parser")
+    slug = urlparse(series_url).path.rstrip("/").split("/")[-1].lower()
+    cands = []
 
-    if not chapters:
+    for a in soup.find_all("a"):
+        href = (a.get("href") or "").strip()
+        if not href or href.startswith("#") or href.lower().startswith("javascript:"):
+            continue
+        full = urljoin(series_url, href)
+        txt = a.get_text(" ", strip=True)
+        m = CHAPTER_LINK_RE.search(txt) or CHAPTER_LINK_RE.search(full)
+        if not m:
+            continue
+        if slug and len(slug) >= 4 and slug not in full.lower() and "chapter" not in full.lower() and "/ch" not in full.lower():
+            continue
         try:
-            ajax_headers = {**PAGE_HEADERS, "Referer": series_url, "X-Requested-With": "XMLHttpRequest"}
-            ar = session.post(series_url.rstrip("/") + "/ajax/chapters/", headers=ajax_headers, timeout=20)
-            if ar.status_code == 200 and ar.text.strip():
-                ajax_soup = BeautifulSoup(ar.text, "html.parser")
-                chapters = _collect_chapters_from_soup(ajax_soup, series_url, embedded_paid)
+            num_val = float(m.group(1))
         except Exception:
-            pass
+            continue
+        cands.append((num_val, m.group(1), full))
 
-    free_chs = [c for c in chapters if not c["paid"]]
-    paid_chs = [c for c in chapters if c["paid"]]
+    if not cands:
+        return None
 
-    rating, status = _extract_series_meta(soup, html)
-    cover_url = _extract_cover_url(soup, series_url, title=title)
-    cover_bytes = _download_cover_jpeg(session, cover_url, series_url) if cover_url else None
-
-    return {
-        "free": free_chs,
-        "paid": paid_chs,
-        "rating": rating,
-        "status": status,
-        "cover_bytes": cover_bytes,
-    }
-
-
-def _format_range_line(icon, label, ch_list):
-    if not ch_list:
-        return ""
-    lo = min(ch_list, key=lambda x: x["num_val"])["num_str"]
-    hi = max(ch_list, key=lambda x: x["num_val"])["num_str"]
-    if lo == hi:
-        return f"{icon} {label}: {hi}"
-    return f"{icon} {label}: {lo} تا {hi}"
+    best = max(cands, key=lambda x: x[0])
+    return {"chapter": f"Chapter {best[1]}", "url": best[2]}
 
 
 def handle_global_search_pick(pick_id):
@@ -918,54 +567,12 @@ def handle_global_search_pick(pick_id):
     title = item.get("title") or "Manga"
     site = item.get("site") or ""
 
-    details = _extract_series_details(series_url, title=title) or {}
-    free_chs = details.get("free") or []
-    paid_chs = details.get("paid") or []
-    rating = details.get("rating") or ""
-    status = details.get("status") or ""
-    cover_bytes = details.get("cover_bytes")
-
-    if free_chs:
-        best_free = max(free_chs, key=lambda x: x["num_val"])
-        target_url = best_free["url"]
-        chap_label = f"Chapter {best_free['num_str']}"
-    elif paid_chs:
-        best_paid = max(paid_chs, key=lambda x: x["num_val"])
-        target_url = best_paid["url"] or series_url
-        chap_label = f"Chapter {best_paid['num_str']} (پولی)"
-    else:
-        target_url = series_url
-        chap_label = "صفحه کار"
+    latest = _extract_latest_chapter_from_series(series_url)
+    target_url = latest["url"] if latest else series_url
+    chap_label = latest["chapter"] if latest else "صفحه کار"
 
     site_line = f" ({site})" if site else ""
-    lines = [
-        f"📚 مشخصات کار{site_line}",
-        "",
-        title,
-        chap_label,
-    ]
-
-    extra_lines = []
-    if free_chs:
-        extra_lines.append(_format_range_line("🆓", "رایگان", free_chs))
-    elif paid_chs:
-        extra_lines.append("🆓 رایگان: ندارد")
-    if paid_chs:
-        extra_lines.append(_format_range_line("🔒", "پولی", paid_chs))
-
-    info_parts = []
-    if rating:
-        info_parts.append(f"⭐ امتیاز: {rating}")
-    if status:
-        info_parts.append(f"📌 وضعیت: {status}")
-    if info_parts:
-        extra_lines.append("  |  ".join(info_parts))
-
-    if extra_lines:
-        lines.append("")
-        lines.extend(extra_lines)
-
-    card_text = "\n".join(lines)
+    card_text = f"📚 مشخصات کار{site_line}\n\n{title}\n{chap_label}"
 
     rows = [[{"text": "📖 مطالعه", "url": target_url}]]
     low_host = urlparse(target_url).netloc.lower()
@@ -986,13 +593,7 @@ def handle_global_search_pick(pick_id):
     else:
         rows.append([{"text": "📩 درخواست آپلود به ادمین", "callback_data": "req:start"}])
 
-    markup = {"inline_keyboard": rows}
-    if cover_bytes:
-        sent_ok = send_photo_bytes(CHAT_ID, cover_bytes, card_text, reply_markup=markup)
-        if sent_ok:
-            return
-
-    send_message(CHAT_ID, card_text, reply_markup=markup)
+    send_message(CHAT_ID, card_text, reply_markup={"inline_keyboard": rows})
 
 
 def guess_title_from_url(url):
