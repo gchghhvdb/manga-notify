@@ -76,6 +76,12 @@ const REQ_CONFIRM_MARKUP = {
   ],
 };
 
+const REQ_FULFILL_CANCEL_MARKUP = {
+  inline_keyboard: [
+    [{ text: '❌ لغو انجام درخواست', callback_data: 'req:fulfill_cancel' }],
+  ],
+};
+
 const BUTTON_MAP = {
   '📌 آخرین چپترها': '/chapters',
   '🔍 جستجو در کارها': '/searchwork',
@@ -171,6 +177,27 @@ function formatUserDisplay(from) {
 
 function makeRequestId() {
   return Date.now().toString(36) + Math.floor(Math.random() * 1296).toString(36).padStart(2, '0');
+}
+
+function normalizeManualChapter(ch) {
+  let s = normalizeDigits(ch).toLowerCase().trim();
+  s = s.replace(/^(?:chapter|chap|ch\.?|ep\.?|episode|چپتر|فصل|#)\s*[-_:]?\s*/i, '');
+  s = s.replace(/\s+/g, ' ').trim();
+  return s || normalizeDigits(ch).toLowerCase().trim();
+}
+
+function makeManualCacheKey(title, chapter) {
+  const t = String(title || '').toLowerCase().trim().replace(/\s+/g, ' ');
+  const c = normalizeManualChapter(chapter);
+  return 'manual::' + t + '::' + c;
+}
+
+function formatChapterLabel(ch) {
+  const clean = normalizeDigits(ch).trim();
+  if (/^\d+(?:[.-]\d+)?(?:\s*[-–—]\s*\d+(?:[.-]\d+)?)?$/.test(clean)) {
+    return 'Chapter ' + clean;
+  }
+  return String(ch || '').trim();
 }
 
 function isDownloadableUrl(url) {
@@ -332,7 +359,6 @@ function buildRequestsPage(requestsList, page) {
   ];
 
   const keyboard = [];
-  let doneRow = [];
 
   slice.forEach(function (req, i) {
     const num = start + i + 1;
@@ -345,19 +371,11 @@ function buildRequestsPage(requestsList, page) {
       : '';
     lines.push('<b>' + num + '. ' + title + '</b> — ' + chap + linkPart + '\n└ 👤 ' + who);
 
-    doneRow.push({
-      text: '✅ انجام شد #' + num,
-      callback_data: 'req:del:' + req.id + ':' + curPage,
-    });
-    if (doneRow.length === 2) {
-      keyboard.push(doneRow);
-      doneRow = [];
-    }
+    keyboard.push([
+      { text: '📤 انجام دادن #' + num, callback_data: 'req:fulfill:' + req.id },
+      { text: '🗑 حذف #' + num, callback_data: 'req:del:' + req.id + ':' + curPage },
+    ]);
   });
-
-  if (doneRow.length > 0) {
-    keyboard.push(doneRow);
-  }
 
   if (totalPages > 1) {
     const navRow = [];
@@ -730,11 +748,17 @@ async function sendDocumentById(env, chatId, fileId, caption, markup) {
   const payload = { chat_id: String(chatId), document: fileId };
   if (caption) payload.caption = caption;
   if (markup) payload.reply_markup = markup;
-  await fetch('https://api.telegram.org/bot' + env.TELEGRAM_TOKEN + '/sendDocument', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
-  });
+  try {
+    const r = await fetch('https://api.telegram.org/bot' + env.TELEGRAM_TOKEN + '/sendDocument', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const d = await r.json();
+    return Boolean(d && d.ok);
+  } catch (e) {
+    return false;
+  }
 }
 
 async function editMessageReplyMarkup(env, chatId, messageId, markup) {
@@ -934,6 +958,9 @@ async function handleCallback(cb, env) {
     }
     const downloads = await loadDownloads(env);
     downloads._requests = [];
+    if (downloads._req_fulfill && downloads._req_fulfill[chatId]) {
+      delete downloads._req_fulfill[chatId];
+    }
     await saveDownloads(env, downloads);
     if (messageId) {
       await editMessageText(env, chatId, messageId, '📬 همه درخواست‌های آپلود پاک شدند.', null);
@@ -958,7 +985,73 @@ async function handleCallback(cb, env) {
     if (messageId) {
       await editMessageText(env, chatId, messageId, view.text, view.markup, 'HTML');
     }
-    await answerCallback(env, cb.id, '✅ از لیست حذف شد');
+    await answerCallback(env, cb.id, '🗑 از لیست حذف شد');
+    return;
+  }
+
+  if (data === 'req:fulfill_cancel') {
+    if (!isAdmin) {
+      await answerCallback(env, cb.id, 'Not allowed.', true);
+      return;
+    }
+    const downloads = await loadDownloads(env);
+    if (downloads._req_fulfill && downloads._req_fulfill[chatId]) {
+      delete downloads._req_fulfill[chatId];
+      await saveDownloads(env, downloads);
+    }
+    await deleteMessage(env, chatId, messageId);
+    await answerCallback(env, cb.id, 'لغو شد');
+    return;
+  }
+
+  if (data.startsWith('req:fulfill:')) {
+    if (!isAdmin) {
+      await answerCallback(env, cb.id, 'Not allowed.', true);
+      return;
+    }
+    const reqId = data.slice(12);
+    const downloads = await loadDownloads(env);
+    const list = Array.isArray(downloads._requests) ? downloads._requests : [];
+    const target = list.find(function (r) { return r && r.id === reqId; });
+    if (!target) {
+      await answerCallback(env, cb.id, 'این درخواست قبلاً انجام یا حذف شده است.', true);
+      return;
+    }
+
+    const now = Math.floor(Date.now() / 1000);
+    const who = (target.user_name || 'کاربر') +
+      (target.username ? ' (' + target.username + ')' : ' (ID: ' + (target.user_id || '-') + ')');
+    const isFromAlert = Boolean(cb.message && cb.message.text && cb.message.text.startsWith('📬 درخواست آپلود جدید!'));
+
+    await answerCallback(env, cb.id, 'فایل چپتر رو بفرست');
+    const promptMsg = await sendMessage(
+      env,
+      chatId,
+      '📤 در انتظار ارسال چپتر\n\n' +
+      '📚 کار: ' + target.title + '\n' +
+      '📖 چپتر: ' + target.chapter + '\n' +
+      '👤 کاربر: ' + who + '\n\n' +
+      'فایل این چپتر رو همینجا بفرست یا فوروارد کن تا برای کاربر ارسال و در کش ذخیره بشه.\n(برای لغو: /cancel)',
+      REQ_FULFILL_CANCEL_MARKUP
+    );
+
+    const fulfillMap = (downloads._req_fulfill && typeof downloads._req_fulfill === 'object') ? downloads._req_fulfill : {};
+    fulfillMap[chatId] = {
+      req_id: target.id,
+      title: target.title,
+      chapter: target.chapter,
+      url: target.url || '',
+      user_id: String(target.user_id || ''),
+      user_name: target.user_name || 'کاربر',
+      username: target.username || '',
+      cache_key: target.cache_key || makeManualCacheKey(target.title, target.chapter),
+      prompt_msg_id: promptMsg && promptMsg.message_id ? promptMsg.message_id : null,
+      alert_msg_id: isFromAlert ? messageId : null,
+      alert_text: isFromAlert ? cb.message.text : null,
+      updated_at: now,
+    };
+    downloads._req_fulfill = fulfillMap;
+    await saveDownloads(env, downloads);
     return;
   }
 
@@ -1097,12 +1190,41 @@ async function handleCallback(cb, env) {
       return;
     }
 
+    const displayChap = formatChapterLabel(draft.chapter);
+    const manualKey = makeManualCacheKey(draft.title, draft.chapter);
+    const cached = downloads[manualKey];
+
+    if (cached && cached.status === 'done' && Array.isArray(cached.file_ids) && cached.file_ids.length > 0) {
+      delete downloads._req_draft[chatId];
+      await saveDownloads(env, downloads);
+
+      await answerCallback(env, cb.id, '📤 این چپتر آماده است! در حال ارسال...');
+      const readyText =
+        '✅ این چپتر از قبل آماده بود و همین الان برایتان ارسال شد.\n\n' +
+        '📚 کار: ' + draft.title + '\n' +
+        '📖 چپتر: ' + displayChap;
+      if (messageId) {
+        await editMessageText(env, chatId, messageId, readyText, null);
+      } else {
+        await sendMessage(env, chatId, readyText);
+      }
+
+      const total = cached.file_ids.length;
+      for (let i = 0; i < total; i++) {
+        const partNote = total > 1 ? ' (پارت ' + (i + 1) + ' از ' + total + ')' : '';
+        const cap = '📥 ' + draft.title + '\n' + displayChap + partNote;
+        await sendDocumentById(env, chatId, cached.file_ids[i], cap, null);
+      }
+      return;
+    }
+
     const userInfo = formatUserDisplay(cb.from);
     const reqItem = {
       id: makeRequestId(),
       title: draft.title || 'نامشخص',
-      chapter: draft.chapter,
+      chapter: displayChap,
       url: draft.url || '',
+      cache_key: manualKey,
       user_id: fromId,
       user_name: userInfo.name,
       username: userInfo.username,
@@ -1119,7 +1241,8 @@ async function handleCallback(cb, env) {
     const doneText =
       '✅ درخواست آپلود شما با موفقیت ثبت و برای ادمین ارسال شد.\n\n' +
       '📚 کار: ' + reqItem.title + '\n' +
-      '📖 چپتر: ' + reqItem.chapter;
+      '📖 چپتر: ' + reqItem.chapter + '\n\n' +
+      '⏳ چپتر شما توسط ادمین آماده و همینجا برایتان ارسال می‌شود.';
     if (messageId) {
       await editMessageText(env, chatId, messageId, doneText, null);
     } else {
@@ -1138,7 +1261,7 @@ async function handleCallback(cb, env) {
       if (reqItem.url && reqItem.url.startsWith('http')) {
         alertRows.push([{ text: '📖 مشاهده لینک', url: reqItem.url }]);
       }
-      alertRows.push([{ text: '✅ انجام شد (حذف از لیست)', callback_data: 'req:done:' + reqItem.id }]);
+      alertRows.push([{ text: '📤 انجام دادن درخواست', callback_data: 'req:fulfill:' + reqItem.id }]);
       await sendMessage(env, env.ADMIN_CHAT_ID, alertText, { inline_keyboard: alertRows });
     }
     return;
@@ -1582,6 +1705,82 @@ async function processUpdate(update, env) {
 
   if (message.document) {
     const doc = message.document;
+
+    if (isAdmin) {
+      const downloads = await loadDownloads(env);
+      const now = Math.floor(Date.now() / 1000);
+      const pendingFulfill = downloads._req_fulfill && downloads._req_fulfill[chatId];
+
+      if (pendingFulfill && (now - (pendingFulfill.updated_at || 0)) < 1800) {
+        const cacheKey = pendingFulfill.cache_key || makeManualCacheKey(pendingFulfill.title, pendingFulfill.chapter);
+        const displayChap = formatChapterLabel(pendingFulfill.chapter);
+        const list = Array.isArray(downloads._requests) ? downloads._requests : [];
+
+        const recipients = new Set();
+        if (pendingFulfill.user_id) recipients.add(String(pendingFulfill.user_id));
+        list.forEach(function (r) {
+          if (!r) return;
+          const rk = r.cache_key || makeManualCacheKey(r.title, r.chapter);
+          if (r.id === pendingFulfill.req_id || rk === cacheKey) {
+            if (r.user_id) recipients.add(String(r.user_id));
+          }
+        });
+
+        const cap = '📥 ' + pendingFulfill.title + '\n' + displayChap;
+        let deliveredCount = 0;
+        for (const uid of recipients) {
+          const ok = await sendDocumentById(env, uid, doc.file_id, cap, null);
+          if (ok) deliveredCount++;
+        }
+
+        downloads[cacheKey] = {
+          status: 'done',
+          file_ids: [doc.file_id],
+          title: pendingFulfill.title + ' - ' + displayChap,
+          url: pendingFulfill.url || '',
+          manual: true,
+          updated_at: now,
+        };
+
+        downloads._requests = list.filter(function (r) {
+          if (!r) return false;
+          const rk = r.cache_key || makeManualCacheKey(r.title, r.chapter);
+          return r.id !== pendingFulfill.req_id && rk !== cacheKey;
+        });
+
+        delete downloads._req_fulfill[chatId];
+        await saveDownloads(env, downloads);
+
+        if (pendingFulfill.prompt_msg_id) {
+          await deleteMessage(env, chatId, pendingFulfill.prompt_msg_id);
+        }
+        if (pendingFulfill.alert_msg_id && pendingFulfill.alert_text) {
+          const keepMarkup = (pendingFulfill.url && String(pendingFulfill.url).startsWith('http'))
+            ? { inline_keyboard: [[{ text: '📖 مشاهده لینک', url: pendingFulfill.url }]] }
+            : null;
+          try {
+            await editMessageText(
+              env,
+              chatId,
+              pendingFulfill.alert_msg_id,
+              pendingFulfill.alert_text + '\n\n✅ انجام و ارسال شد.',
+              keepMarkup
+            );
+          } catch (e) {}
+        }
+
+        const extraNote = deliveredCount > 1 ? ' (برای ' + deliveredCount + ' کاربر ارسال شد)' : '';
+        await sendMessage(
+          env,
+          chatId,
+          '✅ فایل چپتر ارسال و در کش ذخیره شد' + extraNote + '.\n\n' +
+          '📚 کار: ' + pendingFulfill.title + '\n' +
+          '📖 چپتر: ' + displayChap
+        );
+        return;
+      }
+    }
+
     const fname = String(doc.file_name || '').toLowerCase();
     const mime = String(doc.mime_type || '').toLowerCase();
     if (fname.endsWith('.zip') || mime === 'application/zip' || mime === 'application/x-zip-compressed') {
@@ -1628,6 +1827,7 @@ async function processUpdate(update, env) {
     if (downloads._worksearch && downloads._worksearch[chatId]) { delete downloads._worksearch[chatId]; dirty = true; }
     if (downloads._batch && downloads._batch[chatId]) { delete downloads._batch[chatId]; dirty = true; }
     if (downloads._req_draft && downloads._req_draft[chatId]) { delete downloads._req_draft[chatId]; dirty = true; }
+    if (downloads._req_fulfill && downloads._req_fulfill[chatId]) { delete downloads._req_fulfill[chatId]; dirty = true; }
     if (dirty) await saveDownloads(env, downloads);
     await sendMessage(env, chatId, '✅ عملیات لغو شد.');
     return;
@@ -1683,7 +1883,7 @@ async function processUpdate(update, env) {
       const confirmText =
         '📋 تایید درخواست آپلود\n\n' +
         '📚 کار: ' + pendingReq.title + '\n' +
-        '📖 چپتر: ' + pendingReq.chapter + '\n\n' +
+        '📖 چپتر: ' + formatChapterLabel(pendingReq.chapter) + '\n\n' +
         'آیا این درخواست برای ادمین ارسال شود؟';
       await sendMessage(env, chatId, confirmText, REQ_CONFIRM_MARKUP);
       return;
