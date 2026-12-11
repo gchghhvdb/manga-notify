@@ -7,6 +7,7 @@ const MAX_BATCH_USER = 5;
 const MAX_BATCH_ADMIN = 10;
 const CHAPTERS_PER_PAGE = 8;
 const REQUESTS_PER_PAGE = 6;
+const CACHE_PER_PAGE = 6;
 const MAX_STORED_REQUESTS = 50;
 const MAX_GALLERY_IMAGES = 10;
 const MAX_EXTRACT_FILES = 10;
@@ -106,6 +107,7 @@ const BUTTON_MAP = {
   '➖ حذف مانگا': '/removehelp',
   '🖼 تنظیم پوستر': '/posterhelp',
   '📥 دانلود با لینک': '/testdlhelp',
+  '🗑 مدیریت کش': '/cache',
 };
 
 function mainMenuKeyboard(isAdmin) {
@@ -168,6 +170,7 @@ function adminMenuKeyboard() {
       { text: '🖼 تنظیم پوستر', style: 'primary' },
       { text: '📥 دانلود با لینک', style: 'primary' },
     ],
+    [{ text: '🗑 مدیریت کش', style: 'danger' }],
     [{ text: '🏠 منوی اصلی' }],
   ];
   return { keyboard: rows, resize_keyboard: true, is_persistent: false };
@@ -684,6 +687,158 @@ function buildRequestsPage(requestsList, page) {
   }
 
   keyboard.push([{ text: '🗑 پاک کردن همه درخواست‌ها', callback_data: 'req:clearall' }]);
+
+  return {
+    text: lines.join('\n'),
+    markup: { inline_keyboard: keyboard },
+  };
+}
+
+function cacheKeyHash(str) {
+  const s = String(str || '');
+  let h1 = 2166136261;
+  let h2 = 2654435769;
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    h1 ^= c;
+    h1 = Math.imul(h1, 16777619);
+    h2 ^= c + ((i + 1) * 31);
+    h2 = Math.imul(h2, 2246822519);
+  }
+  return (h1 >>> 0).toString(16).padStart(8, '0').slice(0, 6) +
+    (h2 >>> 0).toString(16).padStart(8, '0').slice(0, 6);
+}
+
+function buildCacheGroups(downloads) {
+  const map = downloads || {};
+  const regularKeys = Object.keys(map).filter(function (k) {
+    return !k.startsWith('_') && map[k] && typeof map[k] === 'object';
+  });
+  const regularSet = new Set(regularKeys);
+  const groupsMap = new Map();
+
+  regularKeys.forEach(function (k) {
+    const stitchIdx = k.indexOf('::stitch:');
+    const baseKey = stitchIdx !== -1 ? k.slice(0, stitchIdx) : k;
+    const hasBase = stitchIdx !== -1 && regularSet.has(baseKey);
+    const groupKey = hasBase ? baseKey : k;
+    const val = map[k] || {};
+
+    let grp = groupsMap.get(groupKey);
+    if (!grp) {
+      grp = {
+        baseKey: groupKey,
+        hash: cacheKeyHash(groupKey),
+        keys: [],
+        title: '',
+        status: '',
+        pages: 0,
+        manual: false,
+        stitchCount: 0,
+        isOrphanStitch: stitchIdx !== -1 && !hasBase,
+        updatedAt: 0,
+      };
+      groupsMap.set(groupKey, grp);
+    }
+
+    grp.keys.push(k);
+    const ts = Number(val.updated_at || 0);
+    if (ts > grp.updatedAt) grp.updatedAt = ts;
+
+    if (k === groupKey) {
+      grp.title = val.title || grp.title;
+      grp.status = val.status || grp.status;
+      grp.pages = Number(val.pages || 0) || grp.pages;
+      grp.manual = Boolean(val.manual) || groupKey.startsWith('manual::');
+    } else {
+      grp.stitchCount += 1;
+      if (!grp.title && val.title) grp.title = val.title;
+    }
+  });
+
+  return Array.from(groupsMap.values()).sort(function (a, b) {
+    if (b.updatedAt !== a.updatedAt) return b.updatedAt - a.updatedAt;
+    return a.baseKey.localeCompare(b.baseKey);
+  });
+}
+
+function buildCachePage(downloads, page) {
+  const groups = buildCacheGroups(downloads);
+  const totalRawKeys = Object.keys(downloads || {}).filter(function (k) {
+    return !k.startsWith('_');
+  }).length;
+
+  if (groups.length === 0) {
+    if (totalRawKeys > 0) {
+      return {
+        text: '🗑 <b>مدیریت کش دانلودها</b>\n\n' + totalRawKeys + ' کلید ناقص در کش وجود دارد.',
+        markup: {
+          inline_keyboard: [[{ text: '🔥 پاک کردن کل کش', callback_data: 'cache:clearask:1' }]],
+        },
+      };
+    }
+    return { text: '🗑 کش دانلودها خالی است.', markup: null };
+  }
+
+  const totalPages = Math.max(1, Math.ceil(groups.length / CACHE_PER_PAGE));
+  const curPage = Math.min(Math.max(1, page || 1), totalPages);
+  const start = (curPage - 1) * CACHE_PER_PAGE;
+  const slice = groups.slice(start, start + CACHE_PER_PAGE);
+
+  const lines = [
+    '🗑 <b>مدیریت کش دانلودها (' + groups.length + ' مورد • ' + totalRawKeys + ' فایل)</b>',
+    'صفحه ' + curPage + ' از ' + totalPages,
+    '',
+  ];
+
+  const keyboard = [];
+  let delRow = [];
+
+  slice.forEach(function (grp, i) {
+    const num = start + i + 1;
+    const rawLabel = grp.title || grp.baseKey;
+    const shortLabel = rawLabel.length > 52 ? rawLabel.slice(0, 51) + '…' : rawLabel;
+    const metaParts = [];
+    if (grp.manual) {
+      metaParts.push('📤 دستی');
+    } else if (grp.isOrphanStitch) {
+      metaParts.push('✂️ چسبیده');
+    } else if (grp.status === 'pending') {
+      metaParts.push('⏳ در حال دانلود');
+    }
+    if (grp.pages) {
+      metaParts.push(grp.pages + ' صفحه');
+    }
+    if (grp.stitchCount > 0) {
+      metaParts.push('✂️ +' + grp.stitchCount + ' چسبیده');
+    }
+    const metaLine = metaParts.length ? '\n└ ' + metaParts.join(' • ') : '';
+    lines.push('<b>' + num + '. ' + escapeHtml(shortLabel) + '</b>' + metaLine);
+
+    delRow.push({ text: '🗑 حذف #' + num, callback_data: 'cache:del:' + grp.hash + ':' + curPage });
+    if (delRow.length === 2) {
+      keyboard.push(delRow);
+      delRow = [];
+    }
+  });
+
+  if (delRow.length > 0) {
+    keyboard.push(delRow);
+  }
+
+  if (totalPages > 1) {
+    const navRow = [];
+    if (curPage > 1) {
+      navRow.push({ text: '◀️ قبلی', callback_data: 'cachep:' + (curPage - 1) });
+    }
+    navRow.push({ text: curPage + ' / ' + totalPages, callback_data: 'noop' });
+    if (curPage < totalPages) {
+      navRow.push({ text: 'بعدی ▶️', callback_data: 'cachep:' + (curPage + 1) });
+    }
+    keyboard.push(navRow);
+  }
+
+  keyboard.push([{ text: '🔥 پاک کردن کل کش', callback_data: 'cache:clearask:' + curPage }]);
 
   return {
     text: lines.join('\n'),
@@ -1229,6 +1384,124 @@ async function handleCallback(cb, env) {
     await answerCallback(env, cb.id);
     return;
   }
+
+  if (data.startsWith('cachep:')) {
+    if (!isAdmin) {
+      await answerCallback(env, cb.id, 'Not allowed.', true);
+      return;
+    }
+    const page = parseInt(data.slice(7), 10) || 1;
+    const downloads = await loadDownloads(env);
+    const view = buildCachePage(downloads, page);
+    if (messageId) {
+      await editMessageText(env, chatId, messageId, view.text, view.markup, 'HTML');
+    }
+    await answerCallback(env, cb.id);
+    return;
+  }
+
+  if (data.startsWith('cache:del:')) {
+    if (!isAdmin) {
+      await answerCallback(env, cb.id, 'Not allowed.', true);
+      return;
+    }
+    const parts = data.split(':');
+    const targetHash = parts[2] || '';
+    const page = parseInt(parts[3], 10) || 1;
+    const downloads = await loadDownloads(env);
+    const groups = buildCacheGroups(downloads);
+    const target = groups.find(function (g) { return g.hash === targetHash; });
+
+    let removed = 0;
+    if (target) {
+      target.keys.forEach(function (k) {
+        if (Object.prototype.hasOwnProperty.call(downloads, k)) {
+          delete downloads[k];
+          removed += 1;
+        }
+      });
+      await saveDownloads(env, downloads);
+    }
+
+    const view = buildCachePage(downloads, page);
+    if (messageId) {
+      await editMessageText(env, chatId, messageId, view.text, view.markup, 'HTML');
+    }
+    await answerCallback(
+      env,
+      cb.id,
+      removed > 1
+        ? ('🗑 از کش حذف شد (' + removed + ' نسخه)')
+        : (removed === 1 ? '🗑 از کش حذف شد' : 'این مورد قبلاً حذف شده است.')
+    );
+    return;
+  }
+
+  if (data.startsWith('cache:clearask:')) {
+    if (!isAdmin) {
+      await answerCallback(env, cb.id, 'Not allowed.', true);
+      return;
+    }
+    const page = parseInt(data.slice(15), 10) || 1;
+    const downloads = await loadDownloads(env);
+    const totalRawKeys = Object.keys(downloads || {}).filter(function (k) {
+      return !k.startsWith('_');
+    }).length;
+
+    if (totalRawKeys === 0) {
+      if (messageId) {
+        await editMessageText(env, chatId, messageId, '🗑 کش دانلودها هم‌اکنون خالی است.', null);
+      }
+      await answerCallback(env, cb.id, 'کش خالی است');
+      return;
+    }
+
+    const confirmText =
+      '⚠️ <b>تایید پاک کردن کل کش</b>\n\n' +
+      'آیا مطمئنی می‌خوای تمام <b>' + totalRawKeys + '</b> فایل ذخیره‌شده در کش (شامل فایل‌های دانلودی، چسبیده و آپلود دستی) را برای همیشه پاک کنی؟\n\n' +
+      '(صف درخواست‌های کاربران و تنظیمات ربات دست‌نخورده می‌ماند.)';
+    const confirmMarkup = {
+      inline_keyboard: [
+        [
+          { text: '✅ بله، همه را پاک کن', callback_data: 'cache:clearconfirm' },
+          { text: '❌ انصراف', callback_data: 'cachep:' + page },
+        ],
+      ],
+    };
+    if (messageId) {
+      await editMessageText(env, chatId, messageId, confirmText, confirmMarkup, 'HTML');
+    }
+    await answerCallback(env, cb.id);
+    return;
+  }
+
+  if (data === 'cache:clearconfirm') {
+    if (!isAdmin) {
+      await answerCallback(env, cb.id, 'Not allowed.', true);
+      return;
+    }
+    const downloads = await loadDownloads(env);
+    let removed = 0;
+    Object.keys(downloads).forEach(function (k) {
+      if (!k.startsWith('_')) {
+        delete downloads[k];
+        removed += 1;
+      }
+    });
+    await saveDownloads(env, downloads);
+    if (messageId) {
+      await editMessageText(
+        env,
+        chatId,
+        messageId,
+        '✅ کل کش دانلودها (' + removed + ' مورد) با موفقیت پاک شد.',
+        null
+      );
+    }
+    await answerCallback(env, cb.id, '✅ کل کش پاک شد');
+    return;
+  }
+
 
   if (data === 'ext:cancel') {
     await runSerialExtract(chatId, async function () {
@@ -2449,6 +2722,17 @@ async function processUpdate(update, env) {
     return;
   }
 
+  if (command === '/cache') {
+    if (!isAdmin) {
+      await sendMessage(env, chatId, 'Not allowed.');
+      return;
+    }
+    const downloads = await loadDownloads(env);
+    const view = buildCachePage(downloads, 1);
+    await sendMessage(env, chatId, view.text, view.markup, 'HTML');
+    return;
+  }
+
   if (command === '/extractpdf') {
     await runSerialExtract(chatId, async function () {
       const downloads = await loadDownloads(env);
@@ -2755,7 +3039,7 @@ async function processUpdate(update, env) {
     await sendMessage(env, chatId, view.text, view.markup, 'HTML');
   } else if (command === '/help') {
     let helpText = 'Commands:\n\n/menu\n/start\n/stop\n/chapters\n/searchwork\n/stitchmenu\n/extractpdf';
-    if (isAdmin) helpText += '\n\nAdmin only:\n/admin\n/requests\n/add Title | URL\n/remove key\n/poster key (send as photo caption)\n/testdl URL';
+    if (isAdmin) helpText += '\n\nAdmin only:\n/admin\n/requests\n/cache\n/add Title | URL\n/remove key\n/poster key (send as photo caption)\n/testdl URL';
     await sendMessage(env, chatId, helpText);
   } else if (command === '/addhelp') {
     if (!isAdmin) { await sendMessage(env, chatId, 'Not allowed.'); return; }
