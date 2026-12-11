@@ -34,12 +34,17 @@ CHAPTER_RE = re.compile(
 )
 
 PAID_RE = re.compile(
-    r"\b(?:lock(?:ed)?|coins?|premium|paywall|early\s*access)\b"
-    r"|asura\+|lucide-lock|fa-lock|\U0001F512|\U0001FA99",
+    r"\b(?:lock(?:ed)?|coins?|premium|paywall|early[\s_-]*access)\b"
+    r"|\bunlocks?\s+in\b"
+    r"|data-locked\s*=\s*[\"']true[\"']|data-paid\s*=\s*[\"']true[\"']"
+    r"|data-price\s*=\s*[\"'][1-9]"
+    r"|asura\+|lucide-lock|fa-lock|bi-lock|bi-coin|fa-coins?"
+    r"|\U0001F512|\U0001FA99",
     re.I,
 )
 
-OPEN_RE = re.compile(r"[\w-]*(?:unlock|lock[\w-]*open)[\w-]*", re.I)
+OPEN_RE = re.compile(r"[\w-]*(?:unlocked|lock[\w-]*open)[\w-]*", re.I)
+HREF_RE = re.compile(r'\bhref\s*=\s*["\'][^"\']*["\']', re.I)
 
 THUNDER_PAID_RE = re.compile(
     r"(?<![a-z])(?:lock(?:ed)?|coins?|premium|paywall|early[\s_-]*access|"
@@ -71,7 +76,18 @@ def norm(s):
 
 
 def looks_paid(text):
-    return bool(PAID_RE.search(OPEN_RE.sub(" ", str(text))))
+    cleaned = HREF_RE.sub("", str(text))
+    return bool(PAID_RE.search(OPEN_RE.sub(" ", cleaned)))
+
+
+def extract_chapter_number(label):
+    m = CHAPTER_RE.search(norm(label))
+    if not m:
+        return None
+    try:
+        return float(m.group(1))
+    except Exception:
+        return None
 
 
 def load_state():
@@ -171,6 +187,7 @@ DOWNLOAD_SITES = (
     "omega",
     "vortex",
     "templetoons",
+    "templecomic",
     "naver",
     "thunderscans",
     "rawkuma",
@@ -330,22 +347,58 @@ def parse_chapters(html, base_url, free_only=True):
 
     soup = BeautifulSoup(norm(html), "html.parser")
     slug = urlparse(base_url).path.rstrip("/").split("/")[-1].lower()
-    cands = []
+    by_num = {}
 
     for a in soup.find_all("a"):
-        href = a.get("href") or ""
+        href = (a.get("href") or "").strip()
         low = href.lower()
         if slug and len(slug) >= 4 and slug not in low and "chapter" not in low:
             continue
-        parent_text = a.parent.get_text(" ", strip=True) if a.parent else ""
-        row_text = norm(a.get_text(" ", strip=True) + " " + parent_text)
-        m = CHAPTER_RE.search(row_text) or CHAPTER_RE.search(href)
+
+        row_el = a
+        if a.parent and a.parent.name in ("li", "div", "article", "tr"):
+            if len(a.parent.find_all("a")) <= 2:
+                row_el = a.parent
+
+        a_text = norm(a.get_text(" ", strip=True))
+        row_text = norm(row_el.get_text(" ", strip=True))
+        m = CHAPTER_RE.search(a_text) or CHAPTER_RE.search(row_text) or CHAPTER_RE.search(href)
         if not m:
             continue
-        num = m.group(1)
-        row_html = str(a) + " " + (str(a.parent) if a.parent else "")
-        cands.append((float(num), num, urljoin(base_url, href), looks_paid(row_html)))
 
+        num = m.group(1)
+        num_val = float(num)
+        is_paid = (
+            not href
+            or href == "#"
+            or low.startswith("javascript:")
+            or looks_paid(str(row_el))
+        )
+        full_url = urljoin(base_url, href) if href and href != "#" and not low.startswith("javascript:") else base_url
+
+        existing = by_num.get(num_val)
+        if existing:
+            existing[3] = existing[3] or is_paid
+            if existing[2] == base_url and full_url != base_url:
+                existing[2] = full_url
+        else:
+            by_num[num_val] = [num_val, num, full_url, is_paid]
+
+    if by_num:
+        for el in soup.find_all(["li", "div", "button"]):
+            if el.find("a") or len(el.find_all(["li", "div"])) > 6:
+                continue
+            el_text = norm(el.get_text(" ", strip=True))
+            if len(el_text) > 200:
+                continue
+            m = CHAPTER_RE.search(el_text)
+            if not m:
+                continue
+            num_val = float(m.group(1))
+            if num_val in by_num and looks_paid(str(el)):
+                by_num[num_val][3] = True
+
+    cands = [tuple(v) for v in by_num.values()]
     if not cands:
         return None
 
@@ -676,6 +729,14 @@ def apply_result(state, key, series, result, method, report):
         series["last_url"] = result["url"]
         series["updated_at"] = int(time.time())
         report.append(f"SEEDED | {title} | {result['chapter']} | {method}")
+        return
+
+    old_num = extract_chapter_number(series["last_chapter"])
+    new_num = extract_chapter_number(result["chapter"])
+    if old_num is not None and new_num is not None and new_num <= old_num:
+        if new_num == old_num:
+            series["last_url"] = result["url"]
+        report.append(f"OK | {title} | {method}")
         return
 
     if result["chapter"] != series["last_chapter"]:
