@@ -17,6 +17,8 @@ from PIL import Image
 from bs4 import BeautifulSoup
 from curl_cffi import requests as creq
 
+Image.MAX_IMAGE_PIXELS = None
+
 TELEGRAM_TOKEN = os.environ["TELEGRAM_TOKEN"]
 ADMIN_CHAT_ID = str(os.environ["ADMIN_CHAT_ID"])
 GIST_ID = os.environ["GIST_ID"]
@@ -36,6 +38,8 @@ ADMIN_ONLY = False
 
 DOWNLOADS_FILE = "downloads.json"
 MAX_ZIP_BYTES = 45 * 1024 * 1024
+MAX_SINGLE_JPG_BYTES = 48 * 1024 * 1024
+MAX_JPEG_DIM = 65000
 MAX_CACHE_ENTRIES = 2000
 STITCH_TARGET_HEIGHT = 10000
 STITCH_JPEG_QUALITY = 92
@@ -89,6 +93,22 @@ MIME_EXT = {
     "image/png": ".png",
     "image/avif": ".avif",
 }
+
+
+def parse_stitch_spec(spec):
+    s = (spec or "").strip().lower()
+    if not s:
+        return False, False, 0, STITCH_TARGET_HEIGHT
+    if s == "single":
+        return True, True, 0, 0
+    if "x" in s:
+        parts = s.split("x", 1)
+        w = int(parts[0]) if parts[0].isdigit() else 0
+        h = int(parts[1]) if parts[1].isdigit() else STITCH_TARGET_HEIGHT
+        h = max(2000, min(h, 30000))
+        return True, False, w, h
+    w = int(s) if s.isdigit() else 0
+    return True, False, w, STITCH_TARGET_HEIGHT
 
 
 def is_valid_image_url(url):
@@ -228,7 +248,7 @@ def send_document_by_id(chat_id, file_id, caption="", reply_markup=None):
     requests.post(f"{TG_BASE}/sendDocument", json=payload, timeout=30)
 
 
-def send_document(chat_id, file_path, caption, reply_markup=None):
+def send_document(chat_id, file_path, caption, reply_markup=None, mime_type="application/zip"):
     form_data = {"chat_id": str(chat_id), "caption": caption}
     if reply_markup:
         form_data["reply_markup"] = json.dumps(reply_markup, ensure_ascii=False)
@@ -236,7 +256,7 @@ def send_document(chat_id, file_path, caption, reply_markup=None):
         r = requests.post(
             f"{TG_BASE}/sendDocument",
             data=form_data,
-            files={"document": (file_path.name, f, "application/zip")},
+            files={"document": (file_path.name, f, mime_type)},
             timeout=180,
         )
     data = r.json()
@@ -1178,7 +1198,25 @@ def fetch_images_from_telegram(file_ids):
     return images if len(images) >= 2 else None
 
 
-def stitch_images_balanced(images, target_width=0):
+def fetch_single_images_from_telegram(file_ids):
+    images = []
+    for idx, fid in enumerate(file_ids, start=1):
+        try:
+            r = requests.get(f"{TG_BASE}/getFile", params={"file_id": fid}, timeout=30)
+            data = r.json()
+            if not data.get("ok"):
+                print(f"[tg-img] getFile failed for #{idx}: {data.get('description')}")
+                continue
+            file_path = data["result"]["file_path"]
+            dl = requests.get(f"{TG_FILE_BASE}/{file_path}", timeout=120)
+            if dl.status_code == 200 and len(dl.content) > 0:
+                images.append((f"{idx:03d}.img", dl.content))
+        except Exception as e:
+            print(f"[tg-img] download error for #{idx}: {e}")
+    return images if len(images) >= 2 else None
+
+
+def _open_rgb_pages(images):
     pil_pages = []
     for _, raw in images:
         try:
@@ -1194,7 +1232,51 @@ def stitch_images_balanced(images, target_width=0):
             pil_pages.append(im)
         except Exception as e:
             print(f"[stitch] skip invalid image: {e}")
+    return pil_pages
 
+
+def stitch_images_single_jpg(images):
+    pil_pages = _open_rgb_pages(images)
+    if len(pil_pages) < 1:
+        raise RuntimeError("No valid images to stitch.")
+
+    W = max(p.width for p in pil_pages)
+    scaled_heights = [max(1, round(W * p.height / p.width)) for p in pil_pages]
+    total = sum(scaled_heights)
+
+    if total > MAX_JPEG_DIM:
+        scale = MAX_JPEG_DIM / total
+        W = max(1, round(W * scale))
+        scaled_heights = [max(1, round(W * p.height / p.width)) for p in pil_pages]
+        total = sum(scaled_heights)
+
+    canvas = Image.new("RGB", (W, total), (255, 255, 255))
+    y = 0
+    for p, sh in zip(pil_pages, scaled_heights):
+        if p.width != W or p.height != sh:
+            resized = p.resize((W, sh), Image.Resampling.LANCZOS)
+            canvas.paste(resized, (0, y))
+            resized.close()
+        else:
+            canvas.paste(p, (0, y))
+        y += sh
+        p.close()
+
+    result_bytes = None
+    for q, subsamp in ((98, 0), (95, 0), (92, 2), (88, 2)):
+        buf = io.BytesIO()
+        canvas.save(buf, format="JPEG", quality=q, subsampling=subsamp, optimize=True)
+        data = buf.getvalue()
+        result_bytes = data
+        if len(data) <= MAX_SINGLE_JPG_BYTES:
+            break
+
+    canvas.close()
+    return result_bytes, W, total
+
+
+def stitch_images_balanced(images, target_width=0, target_height=STITCH_TARGET_HEIGHT):
+    pil_pages = _open_rgb_pages(images)
     if len(pil_pages) < 1:
         raise RuntimeError("No valid images to stitch.")
 
@@ -1207,7 +1289,8 @@ def stitch_images_balanced(images, target_width=0):
         y += sh
 
     total = round(y)
-    N = max(1, round(total / STITCH_TARGET_HEIGHT))
+    safe_h = max(1000, int(target_height or STITCH_TARGET_HEIGHT))
+    N = max(1, round(total / safe_h))
     H = math.ceil(total / N)
 
     stitched = []
@@ -1273,12 +1356,26 @@ def build_zip_parts(images, base_name, tmp_dir):
     return zip_paths
 
 
-def deliver_and_cache(downloads, ch_url, item_cache_key, title, chap, images, is_stitch, target_width):
-    base_name = clean_filename(f"{title}_{chap}")
+def deliver_and_cache(
+    downloads,
+    ch_url,
+    item_cache_key,
+    title,
+    chap,
+    images,
+    is_stitch,
+    target_width,
+    target_height=STITCH_TARGET_HEIGHT,
+):
+    base_name = clean_filename(f"{title}_{chap}" if chap else title)
     skip_cache = (item_cache_key == "__nocache__")
 
     if is_stitch:
-        stitched_imgs, final_w, _ = stitch_images_balanced(images, target_width=target_width)
+        stitched_imgs, final_w, _ = stitch_images_balanced(
+            images,
+            target_width=target_width,
+            target_height=target_height,
+        )
         w_tag = f"{final_w}px" if target_width > 0 else "orig"
         out_base = f"{base_name}_stitched_{w_tag}"
         file_ids = []
@@ -1287,9 +1384,11 @@ def deliver_and_cache(downloads, ch_url, item_cache_key, title, chap, images, is
             total_parts = len(zip_paths)
             for i, zpath in enumerate(zip_paths, start=1):
                 part_note = f" (پارت {i} از {total_parts})" if total_parts > 1 else ""
+                chap_line = f"\n{chap}" if chap else ""
+                h_note = f" • طول ~{target_height}px" if target_height != STITCH_TARGET_HEIGHT else ""
                 caption = (
-                    f"✂️ {title}\n{chap}{part_note}\n"
-                    f"🖼 {len(stitched_imgs)} صفحه متوازن • عرض {final_w}px"
+                    f"✂️ {title}{chap_line}{part_note}\n"
+                    f"🖼 {len(stitched_imgs)} صفحه متوازن • عرض {final_w}px{h_note}"
                 )
                 fid = send_document(CHAT_ID, zpath, caption)
                 file_ids.append(fid)
@@ -1344,7 +1443,7 @@ def send_cached_entry(entry, is_stitch):
             send_document_by_id(CHAT_ID, fid, cap, reply_markup=STITCH_MARKUP)
 
 
-def run_batch(use_browser, is_stitch, target_width):
+def run_batch(use_browser, is_stitch, target_width, target_height):
     m = re.match(r"^\s*(\d+)\s*-\s*(\d+)\s*$", CHAPTER_RANGE)
     if not m:
         send_message(CHAT_ID, "❌ فرمت بازه چپترها نامعتبر است.")
@@ -1392,7 +1491,9 @@ def run_batch(use_browser, is_stitch, target_width):
                 need_browser_chs.append(ch_num)
                 continue
 
-            deliver_and_cache(downloads, ch_url, item_key, title, f"Chapter {ch_num}", images, is_stitch, target_width)
+            deliver_and_cache(
+                downloads, ch_url, item_key, title, f"Chapter {ch_num}", images, is_stitch, target_width, target_height
+            )
             time.sleep(0.5)
 
         if need_browser_chs:
@@ -1431,7 +1532,9 @@ def run_batch(use_browser, is_stitch, target_width):
                     if len(images) < 2:
                         failed_chs.append(ch_num)
                         continue
-                    deliver_and_cache(downloads, ch_url, item_key, title, f"Chapter {ch_num}", images, is_stitch, target_width)
+                    deliver_and_cache(
+                        downloads, ch_url, item_key, title, f"Chapter {ch_num}", images, is_stitch, target_width, target_height
+                    )
                     time.sleep(0.5)
                 except Exception as e:
                     print(f"[batch-browser] ch {ch_num} failed: {e}")
@@ -1449,15 +1552,52 @@ def run_batch(use_browser, is_stitch, target_width):
 
 def main():
     use_browser = "--browser" in sys.argv
-    is_stitch = STITCH_WIDTH != ""
-    target_width = int(STITCH_WIDTH) if is_stitch and STITCH_WIDTH.isdigit() else 0
+    is_stitch, is_single_jpg, target_width, target_height = parse_stitch_spec(STITCH_WIDTH)
 
     if ADMIN_ONLY and str(CHAT_ID) != ADMIN_CHAT_ID:
         send_message(CHAT_ID, "این قابلیت فعلاً فقط برای مدیر فعال است.")
         return
 
+    if is_single_jpg and CHAPTER_URL.startswith("tggallery:"):
+        job_id = CHAPTER_URL[len("tggallery:"):].strip()
+        dl_data = load_downloads()
+        jobs = dl_data.get("_gallery_jobs") or {}
+        job = jobs.get(job_id)
+        if not isinstance(job, dict) or not job.get("file_ids"):
+            delete_messages(CHAT_ID, CLEANUP_MSG_IDS)
+            send_message(CHAT_ID, "❌ لیست تصاویر پیدا نشد یا منقضی شده است. لطفاً دوباره امتحان کن.")
+            sys.exit(1)
+
+        file_ids = list(job["file_ids"])[:10]
+        del jobs[job_id]
+        dl_data["_gallery_jobs"] = jobs
+        try:
+            save_downloads(dl_data)
+        except Exception as e:
+            print(f"[gallery] cleanup warning: {e}")
+
+        images = fetch_single_images_from_telegram(file_ids)
+        if not images or len(images) < 2:
+            delete_messages(CHAT_ID, CLEANUP_MSG_IDS)
+            send_message(CHAT_ID, "❌ دانلود تصاویر ناموفق بود (مطمئن شو حجم هر تصویر زیر ۲۰ مگابایت است).")
+            sys.exit(1)
+
+        jpg_bytes, final_w, final_h = stitch_images_single_jpg(images)
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            out_path = Path(tmp_dir) / "stitched_image.jpg"
+            out_path.write_bytes(jpg_bytes)
+            caption = (
+                f"🖼 تصویر چسبیده (۱ واحد)\n"
+                f"📐 ابعاد: {final_w}×{final_h}px • {len(images)} تصویر"
+            )
+            send_document(CHAT_ID, out_path, caption, mime_type="image/jpeg")
+
+        delete_messages(CHAT_ID, CLEANUP_MSG_IDS)
+        print(f"Done! Delivered single stitched JPG ({final_w}x{final_h}).")
+        return
+
     if CHAPTER_RANGE:
-        run_batch(use_browser, is_stitch, target_width)
+        run_batch(use_browser, is_stitch, target_width, target_height)
         return
 
     if not CHAPTER_URL and not is_stitch:
@@ -1543,11 +1683,13 @@ def main():
             send_message(CHAT_ID, "❌ دانلود تصاویر چپتر ناموفق بود.")
             sys.exit(1)
 
-    guessed_series, guessed_chap = guess_title_from_url(CHAPTER_URL) if CHAPTER_URL.startswith("http") else ("Manga", "Chapter")
+    guessed_series, guessed_chap = guess_title_from_url(CHAPTER_URL) if CHAPTER_URL.startswith("http") else ("Manga", "")
     title = SERIES_TITLE or guessed_series
     chap = CHAPTER_LABEL or guessed_chap
 
-    deliver_and_cache(downloads, CHAPTER_URL, cache_key, title, chap, images, is_stitch, target_width)
+    deliver_and_cache(
+        downloads, CHAPTER_URL, cache_key, title, chap, images, is_stitch, target_width, target_height
+    )
     delete_messages(CHAT_ID, CLEANUP_MSG_IDS)
     print(f"Done! Delivered {title} - {chap}.")
 
