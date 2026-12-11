@@ -2678,13 +2678,12 @@ async function processUpdate(update, env) {
       downloads._gsearch_jobs = jobs;
       await saveDownloads(env, downloads);
 
-      const statusMsg = await sendMessage(
+            const statusMsg = await sendMessage(
         env,
         chatId,
-        '🌐 در حال جستجوی «' + queryText + '» در سایت‌های پشتیبانی‌شده:\n' +
-        GLOBAL_SEARCH_SITES_TEXT + '\n\n' +
-        'حدود ۱۵ تا ۲۵ ثانیه صبر کن...'
+        '🌐 در حال جستجوی «' + queryText + '»...\nحدود ۱۵ تا ۲۵ ثانیه صبر کن.'
       );
+
 
       const res = await triggerDownloadWorkflow(env, {
         url: 'tggsearch:' + jobId,
