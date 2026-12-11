@@ -50,12 +50,16 @@ GLOBAL_SEARCH_TARGETS = [
     ("Omega", "https://omegascans.org", "https://omegascans.org"),
     ("Vortex", "https://vortexscans.org", "https://vortexscans.org"),
     ("Temple", "https://templecomic.com", "https://templecomic.com"),
-    ("Thunder", "https://en-thunderscans.com", "https://en-thunderscans.com"),
     ("RawKuma", "https://rawkuma.net", "https://rawkuma.net"),
     ("Aster", "https://asterscans.com", "https://asterscans.com"),
     ("KingOfShojo", "https://kingofshojo.com", "https://kingofshojo.com"),
     ("GomuRaw", "https://gomuraw.space", "https://gomuraw.space"),
 ]
+
+NOISE_TITLES_RE = re.compile(
+    r"^(?:next|prev|previous|back|home|menu|login|register|page\s*\d*|چپتر\s*بعدی|بعدی|قبلی)$",
+    re.I,
+)
 
 GIST_API = f"https://api.github.com/gists/{GIST_ID}"
 GIST_HEADERS = {
@@ -329,13 +333,19 @@ def _is_series_candidate_url(url, origin):
                 "/login", "/register", "/dmca", "/privacy", "/terms",
                 "/contact", "/bookmark", "/search", "/page/", "/tag/",
                 "/genre/", "/genres/", "/author/", "/artist/", "/feed",
+                "?page=", "&page=", "/next", "/prev",
             )
         ):
             return False
         if re.search(r"-(?:chapter|chap|ch|ep)-\d+", path_low):
             return False
         segs = [s for s in p.path.split("/") if s]
-        return len(segs) >= 1
+        if not segs:
+            return False
+        last_seg = segs[-1].lower()
+        if last_seg.isdigit() or last_seg in ("next", "prev", "previous"):
+            return False
+        return True
     except Exception:
         return False
 
@@ -343,6 +353,8 @@ def _is_series_candidate_url(url, origin):
 def _clean_candidate_title(raw_title):
     t = re.sub(r"\s+", " ", (raw_title or "")).strip()
     t = re.sub(r"\s*[-|–—]\s*(?:chapter|chap|ch|ep)\.?\s*\d+.*$", "", t, flags=re.I).strip()
+    if len(t) < 2 or t.isdigit() or NOISE_TITLES_RE.match(t):
+        return ""
     return t[:90]
 
 
@@ -373,7 +385,7 @@ def _extract_search_matches_from_html(html, origin, query):
             title_cand = a.get_text(" ", strip=True)
 
         title_clean = _clean_candidate_title(title_cand)
-        if len(title_clean) < 2:
+        if not title_clean:
             continue
 
         if _matches_query(title_clean, full_url, query):
