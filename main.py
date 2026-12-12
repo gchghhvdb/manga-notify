@@ -220,6 +220,42 @@ def chapter_buttons(url):
 
 
 
+def get_chapter_recipients(state, series_key):
+    subscribers = [str(x) for x in state.get("subscribers", [])]
+    user_prefs = state.get("user_prefs")
+    if not isinstance(user_prefs, dict):
+        user_prefs = {}
+    approved_users = state.get("approved_users")
+    enforce_approved = isinstance(approved_users, dict)
+
+    target_key = str(series_key)
+    recipients = []
+    seen = set()
+
+    for uid in subscribers:
+        if not uid or uid in seen:
+            continue
+        seen.add(uid)
+
+        if enforce_approved and uid != ADMIN_CHAT_ID and uid not in approved_users:
+            continue
+
+        pref = user_prefs.get(uid)
+        if isinstance(pref, dict):
+            mode = pref.get("mode", "all")
+            if mode == "mute":
+                continue
+            if mode == "selected":
+                raw_series = pref.get("series")
+                wanted = [str(k) for k in raw_series] if isinstance(raw_series, list) else []
+                if target_key not in wanted:
+                    continue
+
+        recipients.append(uid)
+
+    return recipients
+
+
 def broadcast_chapter(subscribers, text, poster_file_id=None, url=None):
     dead = []
     markup = chapter_buttons(url) if url else None
@@ -709,6 +745,11 @@ def process_telegram_commands(state):
             title = series_map[key].get("title", key)
             del series_map[key]
             state["series"] = series_map
+            prefs_map = state.get("user_prefs")
+            if isinstance(prefs_map, dict):
+                for pref in prefs_map.values():
+                    if isinstance(pref, dict) and isinstance(pref.get("series"), list):
+                        pref["series"] = [k for k in pref["series"] if str(k) != key]
             changed = True
             send_message(chat_id, f"Removed.\n\nkey: {key}\ntitle: {title}")
 
@@ -741,12 +782,17 @@ def apply_result(state, key, series, result, method, report):
 
     if result["chapter"] != series["last_chapter"]:
         text = f"New chapter\n\n{title}\n{result['chapter']}"
+        recipients = get_chapter_recipients(state, key)
 
-        dead = broadcast_chapter(
-            state["subscribers"],
-            text,
-            series.get("poster_file_id"),
-            result["url"],
+        dead = (
+            broadcast_chapter(
+                recipients,
+                text,
+                series.get("poster_file_id"),
+                result["url"],
+            )
+            if recipients
+            else []
         )
 
         if dead:
