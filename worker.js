@@ -2242,6 +2242,7 @@ async function triggerDownloadWorkflow(env, payload) {
           source_cache_key: payload.sourceCacheKey || '',
           cleanup_msg_ids: payload.cleanupMsgIds || '',
           chapter_range: payload.chapterRange || '',
+          smart_mode: payload.smartMode ? 'true' : '',
         },
       }),
     }
@@ -4392,6 +4393,51 @@ async function handleCallback(cb, env) {
     return;
   }
 
+  if (data === 'dl:smart') {
+    if (!isAdmin) {
+      await answerCallback(env, cb.id, 'این حالت تست فعلاً فقط برای مدیر فعال است.', true);
+      return;
+    }
+
+    const url = extractButtonUrl(cb.message);
+    if (!url || !url.startsWith('http')) {
+      await answerCallback(env, cb.id, 'لینک چپتر پیدا نشد.', true);
+      return;
+    }
+
+    if (!env.GITHUB_ACTIONS_TOKEN || !env.GITHUB_REPO) {
+      await answerCallback(env, cb.id, 'تنظیمات GITHUB_ACTIONS_TOKEN یا GITHUB_REPO کامل نیست.', true);
+      return;
+    }
+
+    await answerCallback(env, cb.id, '🧠 تست دانلود هوشمند ثبت شد');
+    const statusMsg = await sendMessage(
+      env,
+      chatId,
+      '🧠 در حال تست دانلود هوشمند (عبور از کلودفلر + تحلیل هوش مصنوعی)...\nبسته به سایت، حدود ۳۰ تا ۹۰ ثانیه صبر کن.'
+    );
+
+    const res = await triggerDownloadWorkflow(env, {
+      url: url,
+      chatId: chatId,
+      seriesTitle: '',
+      chapterLabel: '',
+      cacheKey: '__nocache__',
+      smartMode: true,
+      cleanupMsgIds: statusMsg && statusMsg.message_id ? String(statusMsg.message_id) : '',
+    });
+
+    if (!res.ok) {
+      await deleteMessage(env, chatId, statusMsg && statusMsg.message_id);
+      await sendMessage(
+        env,
+        chatId,
+        '❌ خطا در شروع تست دانلود هوشمند (کد ' + res.status + ')\nمطمئن شو فایل .github/workflows/download.yml با ورودی smart_mode در گیت‌هاب ثبت شده باشد.'
+      );
+    }
+    return;
+  }
+
   if (data !== 'dl:asura') {
     await answerCallback(env, cb.id);
     return;
@@ -5291,7 +5337,11 @@ async function processUpdate(update, env) {
 
   if (command === '/testdlhelp') {
     if (!isAdmin) { await sendMessage(env, chatId, 'Not allowed.'); return; }
-    await sendMessage(env, chatId, 'برای دانلود مستقیم هر چپتر، لینک آن را با این فرمت بفرست:\n\n/testdl URL');
+    await sendMessage(
+      env,
+      chatId,
+      'برای دانلود مستقیم یا تست دانلود هوشمند روی هر سایتی، لینک چپتر را با این فرمت بفرست:\n\n/testdl URL'
+    );
     return;
   }
 
@@ -5306,9 +5356,10 @@ async function processUpdate(update, env) {
       inline_keyboard: [
         [{ text: '📖 مطالعه', url: url }],
         [
-          { text: '📥 دانلود چپتر', callback_data: 'dl:asura' },
+          { text: '📥 دانلود عادی', callback_data: 'dl:asura' },
           { text: '🔍 سرچ چپتر', callback_data: 'search:ch' },
         ],
+        [{ text: '🧠 دانلود هوشمند (تست AI + کلودفلر)', callback_data: 'dl:smart' }],
       ],
     });
     return;
