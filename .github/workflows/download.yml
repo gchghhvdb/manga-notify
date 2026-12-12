@@ -47,6 +47,11 @@ on:
         required: false
         default: ""
         type: string
+      smart_mode:
+        description: "Enable Smart AI + Cloudflare downloader test mode (true/false)"
+        required: false
+        default: ""
+        type: string
 
 jobs:
   download:
@@ -73,6 +78,7 @@ jobs:
           ADMIN_CHAT_ID: ${{ secrets.ADMIN_CHAT_ID }}
           GIST_ID: ${{ secrets.GIST_ID }}
           GIST_TOKEN: ${{ secrets.GIST_TOKEN }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           CHAPTER_URL: ${{ inputs.chapter_url }}
           CHAT_ID: ${{ inputs.chat_id }}
           SERIES_TITLE: ${{ inputs.series_title }}
@@ -82,21 +88,31 @@ jobs:
           SOURCE_CACHE_KEY: ${{ inputs.source_cache_key }}
           CLEANUP_MSG_IDS: ${{ inputs.cleanup_msg_ids }}
           CHAPTER_RANGE: ${{ inputs.chapter_range }}
+          SMART_MODE: ${{ inputs.smart_mode }}
 
       - name: Install stealth browser (fallback only)
         if: steps.fast.outputs.need_browser == 'true'
         run: |
           pip install "camoufox[geoip]"
           python -m camoufox fetch
+          if [ "${{ inputs.smart_mode }}" = "true" ]; then
+            command -v xvfb-run >/dev/null 2>&1 || (sudo apt-get update && sudo apt-get install -y xvfb)
+          fi
 
       - name: Download chapter (browser fallback)
         if: steps.fast.outputs.need_browser == 'true'
-        run: python download.py --browser
+        run: |
+          if [ "${{ inputs.smart_mode }}" = "true" ] && command -v xvfb-run >/dev/null 2>&1; then
+            xvfb-run --auto-servernum --server-args="-screen 0 1366x768x24" python download.py --browser
+          else
+            python download.py --browser
+          fi
         env:
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           ADMIN_CHAT_ID: ${{ secrets.ADMIN_CHAT_ID }}
           GIST_ID: ${{ secrets.GIST_ID }}
           GIST_TOKEN: ${{ secrets.GIST_TOKEN }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           CHAPTER_URL: ${{ inputs.chapter_url }}
           CHAT_ID: ${{ inputs.chat_id }}
           SERIES_TITLE: ${{ inputs.series_title }}
@@ -106,3 +122,4 @@ jobs:
           SOURCE_CACHE_KEY: ${{ inputs.source_cache_key }}
           CLEANUP_MSG_IDS: ${{ inputs.cleanup_msg_ids }}
           CHAPTER_RANGE: ${{ inputs.chapter_range }}
+          SMART_MODE: ${{ inputs.smart_mode }}
