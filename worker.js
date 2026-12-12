@@ -12,6 +12,8 @@ const CACHE_PER_PAGE = 6;
 const MEMBERS_PER_PAGE = 6;
 const EDIT_PER_PAGE = 8;
 const NOTIFY_PER_PAGE = 8;
+const FOLDERS_PER_PAGE = 8;
+const FOLDER_ITEMS_PER_PAGE = 8;
 const MAX_STORED_REQUESTS = 50;
 const MAX_GALLERY_IMAGES = 10;
 const MAX_EXTRACT_FILES = 10;
@@ -131,6 +133,12 @@ const BCAST_CONFIRM_MARKUP = {
   ],
 };
 
+const FOLDER_CANCEL_MARKUP = {
+  inline_keyboard: [
+    [{ text: '❌ لغو', callback_data: 'fld:cancel' }],
+  ],
+};
+
 const BUTTON_MAP = {
   '📌 آخرین چپترها': '/chapters',
   '🔍 جستجو در کارها': '/searchwork',
@@ -154,6 +162,7 @@ const BUTTON_MAP = {
   '✏️ ویرایش کار': '/editwork',
   '📢 پیام همگانی': '/broadcast',
   '📰 بررسی اخبار': '/checknews',
+  '📁 مدیریت پوشه‌ها': '/folders',
 };
 
 function mainMenuKeyboard(isAdmin) {
@@ -226,7 +235,10 @@ function adminMenuKeyboard() {
       { text: '🗑 مدیریت کش', style: 'danger' },
       { text: '👥 مدیریت اعضا', style: 'primary' },
     ],
-    [{ text: '📰 بررسی اخبار', style: 'primary' }],
+    [
+      { text: '📁 مدیریت پوشه‌ها', style: 'primary' },
+      { text: '📰 بررسی اخبار', style: 'primary' },
+    ],
     [{ text: '🏠 منوی اصلی' }],
   ];
   return { keyboard: rows, resize_keyboard: true, is_persistent: false };
@@ -1333,16 +1345,20 @@ function buildEditListPage(seriesMap, page) {
   };
 }
 
-function buildEditDetailView(key, item, page) {
+function buildEditDetailView(key, item, page, foldersMap) {
   const hash = cacheKeyHash(key);
   const title = escapeHtml((item && item.title) || key);
   const url = escapeHtml((item && item.url) || '-');
   const lastCh = escapeHtml((item && item.last_chapter) || '-');
   const posterTxt = item && item.poster_file_id ? '✅ دارد' : '⬜ ندارد';
+  const fMap = foldersMap || {};
+  const fid = item && item.folder_id ? String(item.folder_id) : '';
+  const folderTxt = (fid && fMap[fid] && fMap[fid].name) ? escapeHtml(fMap[fid].name) : 'بدون پوشه';
   const text =
     '✏️ <b>ویرایش کار</b>\n\n' +
     '📚 <b>اسم فعلی:</b> ' + title + '\n' +
     '🔗 <b>لینک فعلی:</b> <code>' + url + '</code>\n' +
+    '📁 <b>پوشه:</b> ' + folderTxt + '\n' +
     '📖 <b>آخرین چپتر:</b> ' + lastCh + '\n' +
     '🖼 <b>پوستر:</b> ' + posterTxt + '\n\n' +
     'کدام مورد را می‌خواهی ویرایش کنی؟ (پوستر و آخرین چپتر حفظ می‌شوند)';
@@ -1352,6 +1368,7 @@ function buildEditDetailView(key, item, page) {
         { text: '📝 تغییر اسم', callback_data: 'ed:title:' + hash + ':' + page },
         { text: '🔗 تغییر لینک', callback_data: 'ed:url:' + hash + ':' + page },
       ],
+      [{ text: '📁 تغییر پوشه', callback_data: 'ed:fld:' + hash + ':' + page }],
       [{ text: '🔙 بازگشت به لیست', callback_data: 'edp:' + page }],
     ],
   };
@@ -1373,13 +1390,371 @@ function buildBroadcastPreviewText(draft, recipientCount) {
   );
 }
 
-function buildChaptersPage(seriesMap, page, botUsername) {
-  const entries = Object.entries(seriesMap || {});
-  if (entries.length === 0) {
+function makeFolderId() {
+  return 'f' + Date.now().toString(36).slice(-4) + Math.floor(Math.random() * 1296).toString(36).padStart(2, '0');
+}
+
+function ensureFoldersState(state) {
+  if (!state.folders || typeof state.folders !== 'object' || Array.isArray(state.folders)) {
+    state.folders = {};
+    return true;
+  }
+  return false;
+}
+
+function getSortedFolders(state) {
+  const map = (state && state.folders && typeof state.folders === 'object' && !Array.isArray(state.folders))
+    ? state.folders
+    : {};
+  return Object.values(map)
+    .filter(function (f) { return f && f.id && f.name; })
+    .sort(function (a, b) {
+      const ca = Number(a.created_at) || 0;
+      const cb = Number(b.created_at) || 0;
+      if (ca !== cb) return ca - cb;
+      return String(a.name || '').localeCompare(String(b.name || ''));
+    });
+}
+
+function countWorksByFolder(seriesMap, foldersMap) {
+  const byFolder = {};
+  let uncategorized = 0;
+  let total = 0;
+  const fMap = foldersMap || {};
+  Object.values(seriesMap || {}).forEach(function (item) {
+    if (!item || typeof item !== 'object') return;
+    total++;
+    const fid = item.folder_id ? String(item.folder_id) : '';
+    if (fid && fMap[fid]) {
+      byFolder[fid] = (byFolder[fid] || 0) + 1;
+    } else {
+      uncategorized++;
+    }
+  });
+  return { byFolder: byFolder, uncategorized: uncategorized, total: total };
+}
+
+function buildChaptersHub(state) {
+  const seriesMap = (state && state.series) || {};
+  const foldersMap = (state && state.folders && typeof state.folders === 'object' && !Array.isArray(state.folders))
+    ? state.folders
+    : {};
+  const folders = getSortedFolders(state);
+  const counts = countWorksByFolder(seriesMap, foldersMap);
+
+  if (counts.total === 0) {
     return { text: 'هنوز مانگایی در لیست نیست.', markup: null };
   }
 
-  const sorted = entries
+  const lines = [
+    '📌 <b>آخرین چپترها — انتخاب پوشه</b>',
+    'کل کارها: ' + counts.total + ' مورد • ' + folders.length + ' پوشه',
+    '',
+    'پوشه مورد نظرت رو انتخاب کن:',
+  ];
+
+  const keyboard = [
+    [{ text: '📚 همه کارها (' + counts.total + ')', callback_data: 'chf:v:all:1' }],
+  ];
+
+  let row = [];
+  folders.forEach(function (f) {
+    const cnt = counts.byFolder[f.id] || 0;
+    const rawName = String(f.name || '');
+    const shortName = rawName.length > 18 ? rawName.slice(0, 17) + '…' : rawName;
+    row.push({ text: '📁 ' + shortName + ' (' + cnt + ')', callback_data: 'chf:v:' + f.id + ':1' });
+    if (row.length === 2) {
+      keyboard.push(row);
+      row = [];
+    }
+  });
+  if (row.length > 0) keyboard.push(row);
+
+  if (counts.uncategorized > 0) {
+    keyboard.push([
+      { text: '📂 بدون پوشه (' + counts.uncategorized + ')', callback_data: 'chf:v:none:1' },
+    ]);
+  }
+
+  return {
+    text: lines.join('\n'),
+    markup: { inline_keyboard: keyboard },
+  };
+}
+
+function buildFoldersAdminPage(state, page) {
+  const seriesMap = (state && state.series) || {};
+  const foldersMap = (state && state.folders && typeof state.folders === 'object' && !Array.isArray(state.folders))
+    ? state.folders
+    : {};
+  const folders = getSortedFolders(state);
+  const counts = countWorksByFolder(seriesMap, foldersMap);
+
+  if (folders.length === 0) {
+    return {
+      text:
+        '📁 <b>مدیریت پوشه‌ها</b>\n\n' +
+        'هنوز هیچ پوشه‌ای نساخته‌ای.\n' +
+        'با ساخت پوشه، بخش «📌 آخرین چپترها» به‌صورت پوشه‌بندی‌شده برای اعضا نمایش داده می‌شود.',
+      markup: {
+        inline_keyboard: [
+          [{ text: '➕ ساخت پوشه جدید', callback_data: 'fld:new' }],
+        ],
+      },
+    };
+  }
+
+  const totalPages = Math.max(1, Math.ceil(folders.length / FOLDERS_PER_PAGE));
+  const curPage = Math.min(Math.max(1, page || 1), totalPages);
+  const start = (curPage - 1) * FOLDERS_PER_PAGE;
+  const slice = folders.slice(start, start + FOLDERS_PER_PAGE);
+
+  const lines = [
+    '📁 <b>مدیریت پوشه‌ها (' + folders.length + ' پوشه)</b>',
+    'صفحه ' + curPage + ' از ' + totalPages + ' • کارهای بدون پوشه: ' + counts.uncategorized + ' مورد',
+    '',
+    'روی هر پوشه بزن تا کارهای داخلش را اضافه/حذف کنی یا اسمش را تغییر بدهی:',
+  ];
+
+  const keyboard = [];
+  slice.forEach(function (f, i) {
+    const num = start + i + 1;
+    const cnt = counts.byFolder[f.id] || 0;
+    const rawName = String(f.name || '');
+    const shortName = rawName.length > 32 ? rawName.slice(0, 31) + '…' : rawName;
+    keyboard.push([
+      {
+        text: '📁 ' + num + '. ' + shortName + ' (' + cnt + ' کار)',
+        callback_data: 'fld:open:' + f.id + ':' + curPage,
+      },
+    ]);
+  });
+
+  if (totalPages > 1) {
+    const navRow = [];
+    if (curPage > 1) navRow.push({ text: '◀️ قبلی', callback_data: 'fld:list:' + (curPage - 1) });
+    navRow.push({ text: curPage + ' / ' + totalPages, callback_data: 'noop' });
+    if (curPage < totalPages) navRow.push({ text: 'بعدی ▶️', callback_data: 'fld:list:' + (curPage + 1) });
+    keyboard.push(navRow);
+  }
+
+  keyboard.push([{ text: '➕ ساخت پوشه جدید', callback_data: 'fld:new' }]);
+
+  return {
+    text: lines.join('\n'),
+    markup: { inline_keyboard: keyboard },
+  };
+}
+
+function buildFolderDetailPage(state, folderId, listPage) {
+  const foldersMap = (state && state.folders) || {};
+  const folder = foldersMap[folderId];
+  if (!folder) {
+    return buildFoldersAdminPage(state, listPage || 1);
+  }
+
+  const seriesMap = (state && state.series) || {};
+  const works = Object.entries(seriesMap)
+    .filter(function (pair) { return pair[1] && String(pair[1].folder_id || '') === String(folderId); })
+    .sort(function (a, b) {
+      return String((a[1] && a[1].title) || a[0]).toLowerCase()
+        .localeCompare(String((b[1] && b[1].title) || b[0]).toLowerCase());
+    });
+
+  const lines = [
+    '📁 <b>پوشه: ' + escapeHtml(folder.name) + '</b>',
+    '📚 تعداد کارهای داخل این پوشه: <b>' + works.length + ' مورد</b>',
+  ];
+
+  if (works.length > 0) {
+    lines.push('');
+    works.slice(0, 12).forEach(function (pair, idx) {
+      lines.push((idx + 1) + '. ' + escapeHtml((pair[1] && pair[1].title) || pair[0]));
+    });
+    if (works.length > 12) {
+      lines.push('… و ' + (works.length - 12) + ' مورد دیگر');
+    }
+  } else {
+    lines.push('', 'هنوز کاری در این پوشه نیست. از دکمه زیر کارها را به این پوشه اضافه کن:');
+  }
+
+  const backPage = listPage || 1;
+  return {
+    text: lines.join('\n'),
+    markup: {
+      inline_keyboard: [
+        [{ text: '📚 افزودن / حذف کارها', callback_data: 'fld:items:' + folderId + ':1' }],
+        [
+          { text: '✏️ تغییر اسم پوشه', callback_data: 'fld:ren:' + folderId + ':' + backPage },
+          { text: '🗑 حذف پوشه', callback_data: 'fld:delask:' + folderId + ':' + backPage },
+        ],
+        [{ text: '🔙 بازگشت به لیست پوشه‌ها', callback_data: 'fld:list:' + backPage }],
+      ],
+    },
+  };
+}
+
+function buildFolderItemsPage(state, folderId, page) {
+  const foldersMap = (state && state.folders) || {};
+  const folder = foldersMap[folderId];
+  if (!folder) {
+    return buildFoldersAdminPage(state, 1);
+  }
+
+  const seriesMap = (state && state.series) || {};
+  const entries = Object.entries(seriesMap).sort(function (a, b) {
+    return String((a[1] && a[1].title) || a[0]).toLowerCase()
+      .localeCompare(String((b[1] && b[1].title) || b[0]).toLowerCase());
+  });
+
+  if (entries.length === 0) {
+    return {
+      text: '📁 <b>' + escapeHtml(folder.name) + '</b>\n\nهنوز مانگایی در ربات ثبت نشده است.',
+      markup: {
+        inline_keyboard: [[{ text: '🔙 بازگشت به پوشه', callback_data: 'fld:open:' + folderId + ':1' }]],
+      },
+    };
+  }
+
+  const inCount = entries.filter(function (pair) {
+    return pair[1] && String(pair[1].folder_id || '') === String(folderId);
+  }).length;
+
+  const totalPages = Math.max(1, Math.ceil(entries.length / FOLDER_ITEMS_PER_PAGE));
+  const curPage = Math.min(Math.max(1, page || 1), totalPages);
+  const start = (curPage - 1) * FOLDER_ITEMS_PER_PAGE;
+  const slice = entries.slice(start, start + FOLDER_ITEMS_PER_PAGE);
+
+  const lines = [
+    '📚 <b>انتخاب کارهای پوشه «' + escapeHtml(folder.name) + '» (' + inCount + ' مورد)</b>',
+    'صفحه ' + curPage + ' از ' + totalPages + ' • روی هر کار بزن تا اضافه/حذف شود:',
+    '(✅ در این پوشه | 📁 در پوشه دیگر | ⬜ بدون پوشه)',
+  ];
+
+  const keyboard = [];
+  slice.forEach(function (pair) {
+    const key = pair[0];
+    const item = pair[1] || {};
+    const title = String(item.title || key);
+    const curFid = item.folder_id ? String(item.folder_id) : '';
+    let prefix = '⬜ ';
+    let suffix = '';
+    if (curFid === String(folderId)) {
+      prefix = '✅ ';
+    } else if (curFid && foldersMap[curFid]) {
+      prefix = '📁 ';
+      const otherName = String(foldersMap[curFid].name || '');
+      const shortOther = otherName.length > 12 ? otherName.slice(0, 11) + '…' : otherName;
+      suffix = ' (' + shortOther + ')';
+    }
+    const maxTitleLen = suffix ? 28 : 42;
+    const shortTitle = title.length > maxTitleLen ? title.slice(0, maxTitleLen - 1) + '…' : title;
+    keyboard.push([
+      {
+        text: prefix + shortTitle + suffix,
+        callback_data: 'fld:tog:' + folderId + ':' + cacheKeyHash(key) + ':' + curPage,
+      },
+    ]);
+  });
+
+  if (totalPages > 1) {
+    const navRow = [];
+    if (curPage > 1) navRow.push({ text: '◀️ قبلی', callback_data: 'fld:items:' + folderId + ':' + (curPage - 1) });
+    navRow.push({ text: curPage + ' / ' + totalPages, callback_data: 'noop' });
+    if (curPage < totalPages) navRow.push({ text: 'بعدی ▶️', callback_data: 'fld:items:' + folderId + ':' + (curPage + 1) });
+    keyboard.push(navRow);
+  }
+
+  keyboard.push([{ text: '🔙 بازگشت به پوشه', callback_data: 'fld:open:' + folderId + ':1' }]);
+
+  return {
+    text: lines.join('\n'),
+    markup: { inline_keyboard: keyboard },
+  };
+}
+
+function buildEditFolderPickerView(key, item, page, state) {
+  const hash = cacheKeyHash(key);
+  const folders = getSortedFolders(state);
+  const curFid = item && item.folder_id ? String(item.folder_id) : '';
+  const title = escapeHtml((item && item.title) || key);
+
+  const lines = [
+    '📁 <b>تغییر پوشه کار</b>',
+    '',
+    '📚 <b>کار:</b> ' + title,
+  ];
+
+  const keyboard = [];
+  if (folders.length === 0) {
+    lines.push('', 'هنوز پوشه‌ای ساخته نشده است. ابتدا از «📁 مدیریت پوشه‌ها» یک پوشه بساز.');
+  } else {
+    lines.push('', 'پوشه جدید این کار را انتخاب کن:');
+    folders.forEach(function (f) {
+      const isCur = curFid === String(f.id);
+      const rawName = String(f.name || '');
+      const shortName = rawName.length > 36 ? rawName.slice(0, 35) + '…' : rawName;
+      keyboard.push([
+        {
+          text: (isCur ? '✅ ' : '📁 ') + shortName,
+          callback_data: 'ed:setfld:' + hash + ':' + f.id + ':' + page,
+        },
+      ]);
+    });
+    keyboard.push([
+      {
+        text: (!curFid ? '✅ ' : '⬜ ') + 'بدون پوشه',
+        callback_data: 'ed:setfld:' + hash + ':none:' + page,
+      },
+    ]);
+  }
+
+  keyboard.push([{ text: '🔙 بازگشت', callback_data: 'ed:pick:' + hash + ':' + page }]);
+  return {
+    text: lines.join('\n'),
+    markup: { inline_keyboard: keyboard },
+  };
+}
+
+function buildChaptersPage(seriesMap, page, botUsername, filterId, foldersMap) {
+  const fMap = (foldersMap && typeof foldersMap === 'object' && !Array.isArray(foldersMap)) ? foldersMap : {};
+  const activeFilter = filterId || 'all';
+  const hasFolders = Object.keys(fMap).length > 0;
+  const allEntries = Object.entries(seriesMap || {});
+
+  if (allEntries.length === 0) {
+    return { text: 'هنوز مانگایی در لیست نیست.', markup: null };
+  }
+
+  let filtered = allEntries;
+  let headerTitle = '📌 <b>آخرین چپترها';
+  if (activeFilter === 'none') {
+    filtered = allEntries.filter(function (pair) {
+      const it = pair[1] || {};
+      const fid = it.folder_id ? String(it.folder_id) : '';
+      return !fid || !fMap[fid];
+    });
+    headerTitle = '📂 <b>بدون پوشه';
+  } else if (activeFilter !== 'all') {
+    const folder = fMap[activeFilter];
+    filtered = allEntries.filter(function (pair) {
+      const it = pair[1] || {};
+      return String(it.folder_id || '') === String(activeFilter);
+    });
+    headerTitle = '📁 <b>' + escapeHtml((folder && folder.name) || 'پوشه');
+  } else if (hasFolders) {
+    headerTitle = '📚 <b>همه کارها';
+  }
+
+  if (filtered.length === 0) {
+    const emptyText = headerTitle + '</b>\n\nهنوز کاری در این پوشه قرار نگرفته است.';
+    const emptyMarkup = hasFolders
+      ? { inline_keyboard: [[{ text: '🔙 بازگشت به پوشه‌ها', callback_data: 'chf:hub' }]] }
+      : null;
+    return { text: emptyText, markup: emptyMarkup };
+  }
+
+  const sorted = filtered
     .map(function (pair, idx) {
       const item = pair[1] || {};
       return {
@@ -1400,7 +1775,7 @@ function buildChaptersPage(seriesMap, page, botUsername) {
   const slice = sorted.slice(start, start + CHAPTERS_PER_PAGE);
 
   const lines = [
-    '📌 <b>آخرین چپترها (' + sorted.length + ' مورد)</b>',
+    headerTitle + ' (' + sorted.length + ' مورد)</b>',
     'صفحه ' + curPage + ' از ' + totalPages,
     '',
   ];
@@ -1422,13 +1797,17 @@ function buildChaptersPage(seriesMap, page, botUsername) {
   if (totalPages > 1) {
     const navRow = [];
     if (curPage > 1) {
-      navRow.push({ text: '◀️ قبلی', callback_data: 'chp:' + (curPage - 1) });
+      navRow.push({ text: '◀️ قبلی', callback_data: 'chf:v:' + activeFilter + ':' + (curPage - 1) });
     }
     navRow.push({ text: curPage + ' / ' + totalPages, callback_data: 'noop' });
     if (curPage < totalPages) {
-      navRow.push({ text: 'بعدی ▶️', callback_data: 'chp:' + (curPage + 1) });
+      navRow.push({ text: 'بعدی ▶️', callback_data: 'chf:v:' + activeFilter + ':' + (curPage + 1) });
     }
     keyboard.push(navRow);
+  }
+
+  if (hasFolders) {
+    keyboard.push([{ text: '🔙 بازگشت به پوشه‌ها', callback_data: 'chf:hub' }]);
   }
 
   return {
@@ -1730,7 +2109,15 @@ async function sendPhoto(env, chatId, photoId, caption, markup) {
 
 async function sendSeriesCard(env, chatId, item, state, seriesKey) {
   const targetUrl = item.last_url || item.url;
-  const cardText = '📚 مشخصات کار\n\n' + (item.title || 'Manga') + '\n' + (item.last_chapter || 'Chapter');
+  const foldersMap = (state && state.folders && typeof state.folders === 'object') ? state.folders : {};
+  const folderName = (item.folder_id && foldersMap[item.folder_id] && foldersMap[item.folder_id].name)
+    ? foldersMap[item.folder_id].name
+    : '';
+  const cardText =
+    '📚 مشخصات کار\n\n' +
+    (item.title || 'Manga') + '\n' +
+    (item.last_chapter || 'Chapter') +
+    (folderName ? '\n📁 پوشه: ' + folderName : '');
   const markup = targetUrl && targetUrl.startsWith('http')
     ? chapterButtonsForUser(targetUrl, state, chatId, seriesKey)
     : null;
@@ -2426,7 +2813,7 @@ async function handleCallback(cb, env) {
 
     const item = seriesMap[key];
     if (action === 'pick') {
-      const detail = buildEditDetailView(key, item, page);
+      const detail = buildEditDetailView(key, item, page, state.folders || {});
       if (messageId) {
         await editMessageText(env, chatId, messageId, detail.text, detail.markup, 'HTML');
       }
@@ -2450,6 +2837,7 @@ async function handleCallback(cb, env) {
     if (downloads._bcast_draft && downloads._bcast_draft[chatId]) delete downloads._bcast_draft[chatId];
     if (downloads._gallery && downloads._gallery[chatId]) delete downloads._gallery[chatId];
     if (downloads._extract && downloads._extract[chatId]) delete downloads._extract[chatId];
+    if (downloads._folder_draft && downloads._folder_draft[chatId]) delete downloads._folder_draft[chatId];
     await saveDownloads(env, downloads);
 
     await answerCallback(env, cb.id, action === 'title' ? 'اسم جدید رو بفرست' : 'لینک جدید رو بفرست');
@@ -2457,6 +2845,315 @@ async function handleCallback(cb, env) {
       ? ('📝 <b>ویرایش اسم کار</b>\n\nاسم فعلی: ' + escapeHtml(item.title || key) + '\n\nاسم جدید را بفرست (پوستر و آخرین چپتر حفظ می‌شود):\n(لغو: /cancel)')
       : ('🔗 <b>ویرایش لینک کار</b>\n\nکار: ' + escapeHtml(item.title || key) + '\nلینک فعلی: <code>' + escapeHtml(item.url || '-') + '</code>\n\nلینک جدید را بفرست (باید با http شروع شود؛ پوستر و آخرین چپتر حفظ می‌شود):\n(لغو: /cancel)');
     await sendMessage(env, chatId, promptMsg, EDIT_CANCEL_MARKUP, 'HTML');
+    return;
+  }
+
+  if (data.startsWith('ed:fld:')) {
+    if (!isAdmin) {
+      await answerCallback(env, cb.id, 'Not allowed.', true);
+      return;
+    }
+    const parts = data.split(':');
+    const targetHash = parts[2] || '';
+    const page = parseInt(parts[3], 10) || 1;
+    const state = await loadState(env);
+    ensureFoldersState(state);
+    const seriesMap = state.series || {};
+    const key = findSeriesKeyByHash(seriesMap, targetHash);
+    if (!key || !seriesMap[key]) {
+      await answerCallback(env, cb.id, 'این کار دیگر وجود ندارد.', true);
+      return;
+    }
+    const view = buildEditFolderPickerView(key, seriesMap[key], page, state);
+    if (messageId) {
+      await editMessageText(env, chatId, messageId, view.text, view.markup, 'HTML');
+    }
+    await answerCallback(env, cb.id);
+    return;
+  }
+
+  if (data.startsWith('ed:setfld:')) {
+    if (!isAdmin) {
+      await answerCallback(env, cb.id, 'Not allowed.', true);
+      return;
+    }
+    const parts = data.split(':');
+    const targetHash = parts[2] || '';
+    const targetFid = parts[3] || 'none';
+    const page = parseInt(parts[4], 10) || 1;
+    const state = await loadState(env);
+    ensureFoldersState(state);
+    const seriesMap = state.series || {};
+    const key = findSeriesKeyByHash(seriesMap, targetHash);
+    if (!key || !seriesMap[key]) {
+      await answerCallback(env, cb.id, 'این کار دیگر وجود ندارد.', true);
+      return;
+    }
+    if (targetFid === 'none') {
+      delete seriesMap[key].folder_id;
+    } else if (state.folders[targetFid]) {
+      seriesMap[key].folder_id = targetFid;
+    } else {
+      await answerCallback(env, cb.id, 'این پوشه دیگر وجود ندارد.', true);
+      return;
+    }
+    await saveState(env, state);
+    const detail = buildEditDetailView(key, seriesMap[key], page, state.folders);
+    if (messageId) {
+      await editMessageText(env, chatId, messageId, detail.text, detail.markup, 'HTML');
+    }
+    await answerCallback(env, cb.id, '✅ پوشه کار ذخیره شد');
+    return;
+  }
+
+  if (data.startsWith('fld:')) {
+    if (!isAdmin) {
+      await answerCallback(env, cb.id, 'Not allowed.', true);
+      return;
+    }
+    const parts = data.split(':');
+    const action = parts[1] || '';
+
+    if (action === 'cancel') {
+      const downloads = await loadDownloads(env);
+      if (downloads._folder_draft && downloads._folder_draft[chatId]) {
+        delete downloads._folder_draft[chatId];
+        await saveDownloads(env, downloads);
+      }
+      await deleteMessage(env, chatId, messageId);
+      await answerCallback(env, cb.id, 'لغو شد');
+      return;
+    }
+
+    if (action === 'new') {
+      const downloads = await loadDownloads(env);
+      const now = Math.floor(Date.now() / 1000);
+      const drafts = (downloads._folder_draft && typeof downloads._folder_draft === 'object') ? downloads._folder_draft : {};
+      drafts[chatId] = { action: 'create', updated_at: now };
+      downloads._folder_draft = drafts;
+      if (downloads._search && downloads._search[chatId]) delete downloads._search[chatId];
+      if (downloads._worksearch && downloads._worksearch[chatId]) delete downloads._worksearch[chatId];
+      if (downloads._req_draft && downloads._req_draft[chatId]) delete downloads._req_draft[chatId];
+      if (downloads._edit_draft && downloads._edit_draft[chatId]) delete downloads._edit_draft[chatId];
+      if (downloads._bcast_draft && downloads._bcast_draft[chatId]) delete downloads._bcast_draft[chatId];
+      if (downloads._gallery && downloads._gallery[chatId]) delete downloads._gallery[chatId];
+      if (downloads._extract && downloads._extract[chatId]) delete downloads._extract[chatId];
+      await saveDownloads(env, downloads);
+
+      await answerCallback(env, cb.id, 'اسم پوشه جدید رو بفرست');
+      await sendMessage(
+        env,
+        chatId,
+        '📁 <b>ساخت پوشه جدید</b>\n\nاسم پوشه مورد نظرت رو بنویس و بفرست (مثلاً: مانهوا، مانگا، در حال ترجمه، Raw):\n\n(لغو: /cancel)',
+        FOLDER_CANCEL_MARKUP,
+        'HTML'
+      );
+      return;
+    }
+
+    if (action === 'list') {
+      const page = parseInt(parts[2], 10) || 1;
+      const state = await loadState(env);
+      ensureFoldersState(state);
+      const view = buildFoldersAdminPage(state, page);
+      if (messageId) {
+        await editMessageText(env, chatId, messageId, view.text, view.markup, 'HTML');
+      }
+      await answerCallback(env, cb.id);
+      return;
+    }
+
+    if (action === 'open') {
+      const fid = parts[2] || '';
+      const listPage = parseInt(parts[3], 10) || 1;
+      const state = await loadState(env);
+      ensureFoldersState(state);
+      const view = buildFolderDetailPage(state, fid, listPage);
+      if (messageId) {
+        await editMessageText(env, chatId, messageId, view.text, view.markup, 'HTML');
+      }
+      await answerCallback(env, cb.id);
+      return;
+    }
+
+    if (action === 'items') {
+      const fid = parts[2] || '';
+      const itemsPage = parseInt(parts[3], 10) || 1;
+      const state = await loadState(env);
+      ensureFoldersState(state);
+      const view = buildFolderItemsPage(state, fid, itemsPage);
+      if (messageId) {
+        await editMessageText(env, chatId, messageId, view.text, view.markup, 'HTML');
+      }
+      await answerCallback(env, cb.id);
+      return;
+    }
+
+    if (action === 'tog') {
+      const fid = parts[2] || '';
+      const targetHash = parts[3] || '';
+      const itemsPage = parseInt(parts[4], 10) || 1;
+      const state = await loadState(env);
+      ensureFoldersState(state);
+      if (!state.folders[fid]) {
+        await answerCallback(env, cb.id, 'این پوشه دیگر وجود ندارد.', true);
+        const listView = buildFoldersAdminPage(state, 1);
+        if (messageId) await editMessageText(env, chatId, messageId, listView.text, listView.markup, 'HTML');
+        return;
+      }
+      const key = findSeriesKeyByHash(state.series || {}, targetHash);
+      if (!key || !state.series[key]) {
+        await answerCallback(env, cb.id, 'این کار دیگر وجود ندارد.', true);
+        return;
+      }
+      let toast = '';
+      if (String(state.series[key].folder_id || '') === String(fid)) {
+        delete state.series[key].folder_id;
+        toast = 'از این پوشه خارج شد';
+      } else {
+        state.series[key].folder_id = fid;
+        toast = '✅ به پوشه «' + state.folders[fid].name + '» اضافه شد';
+      }
+      await saveState(env, state);
+      const view = buildFolderItemsPage(state, fid, itemsPage);
+      if (messageId) {
+        await editMessageText(env, chatId, messageId, view.text, view.markup, 'HTML');
+      }
+      await answerCallback(env, cb.id, toast);
+      return;
+    }
+
+    if (action === 'ren') {
+      const fid = parts[2] || '';
+      const listPage = parseInt(parts[3], 10) || 1;
+      const state = await loadState(env);
+      ensureFoldersState(state);
+      const folder = state.folders[fid];
+      if (!folder) {
+        await answerCallback(env, cb.id, 'این پوشه دیگر وجود ندارد.', true);
+        return;
+      }
+      const downloads = await loadDownloads(env);
+      const now = Math.floor(Date.now() / 1000);
+      const drafts = (downloads._folder_draft && typeof downloads._folder_draft === 'object') ? downloads._folder_draft : {};
+      drafts[chatId] = { action: 'rename', folder_id: fid, page: listPage, updated_at: now };
+      downloads._folder_draft = drafts;
+      if (downloads._search && downloads._search[chatId]) delete downloads._search[chatId];
+      if (downloads._worksearch && downloads._worksearch[chatId]) delete downloads._worksearch[chatId];
+      if (downloads._req_draft && downloads._req_draft[chatId]) delete downloads._req_draft[chatId];
+      if (downloads._edit_draft && downloads._edit_draft[chatId]) delete downloads._edit_draft[chatId];
+      if (downloads._bcast_draft && downloads._bcast_draft[chatId]) delete downloads._bcast_draft[chatId];
+      if (downloads._gallery && downloads._gallery[chatId]) delete downloads._gallery[chatId];
+      if (downloads._extract && downloads._extract[chatId]) delete downloads._extract[chatId];
+      await saveDownloads(env, downloads);
+
+      await answerCallback(env, cb.id, 'اسم جدید پوشه رو بفرست');
+      await sendMessage(
+        env,
+        chatId,
+        '✏️ <b>تغییر اسم پوشه</b>\n\nاسم فعلی: ' + escapeHtml(folder.name) + '\n\nاسم جدید پوشه را بفرست:\n(لغو: /cancel)',
+        FOLDER_CANCEL_MARKUP,
+        'HTML'
+      );
+      return;
+    }
+
+    if (action === 'delask') {
+      const fid = parts[2] || '';
+      const listPage = parseInt(parts[3], 10) || 1;
+      const state = await loadState(env);
+      ensureFoldersState(state);
+      const folder = state.folders[fid];
+      if (!folder) {
+        await answerCallback(env, cb.id, 'این پوشه قبلاً حذف شده است.');
+        const listView = buildFoldersAdminPage(state, listPage);
+        if (messageId) await editMessageText(env, chatId, messageId, listView.text, listView.markup, 'HTML');
+        return;
+      }
+      const confirmText =
+        '⚠️ <b>تایید حذف پوشه</b>\n\n' +
+        'آیا مطمئنی می‌خوای پوشه <b>«' + escapeHtml(folder.name) + '»</b> را حذف کنی؟\n\n' +
+        '(کارهای داخل این پوشه حذف نمی‌شوند و فقط به بخش «بدون پوشه» منتقل می‌شوند.)';
+      const confirmMarkup = {
+        inline_keyboard: [
+          [
+            { text: '✅ بله، حذف شود', callback_data: 'fld:del:' + fid + ':' + listPage },
+            { text: '❌ انصراف', callback_data: 'fld:open:' + fid + ':' + listPage },
+          ],
+        ],
+      };
+      if (messageId) {
+        await editMessageText(env, chatId, messageId, confirmText, confirmMarkup, 'HTML');
+      }
+      await answerCallback(env, cb.id);
+      return;
+    }
+
+    if (action === 'del') {
+      const fid = parts[2] || '';
+      const listPage = parseInt(parts[3], 10) || 1;
+      const state = await loadState(env);
+      ensureFoldersState(state);
+      if (state.folders[fid]) {
+        delete state.folders[fid];
+        Object.values(state.series || {}).forEach(function (it) {
+          if (it && String(it.folder_id || '') === String(fid)) {
+            delete it.folder_id;
+          }
+        });
+        await saveState(env, state);
+      }
+      const view = buildFoldersAdminPage(state, listPage);
+      if (messageId) {
+        await editMessageText(env, chatId, messageId, view.text, view.markup, 'HTML');
+      }
+      await answerCallback(env, cb.id, '🗑 پوشه حذف شد');
+      return;
+    }
+
+    await answerCallback(env, cb.id);
+    return;
+  }
+
+  if (data === 'chf:hub') {
+    const state = await loadState(env);
+    ensureFoldersState(state);
+    const folders = getSortedFolders(state);
+    let view;
+    if (folders.length > 0) {
+      view = buildChaptersHub(state);
+    } else {
+      const botUsername = await getBotUsername(env);
+      view = buildChaptersPage(state.series || {}, 1, botUsername, 'all', {});
+    }
+    if (messageId) {
+      await editMessageText(env, chatId, messageId, view.text, view.markup, 'HTML');
+    }
+    await answerCallback(env, cb.id);
+    return;
+  }
+
+  if (data.startsWith('chf:v:')) {
+    const parts = data.split(':');
+    const filterId = parts[2] || 'all';
+    const page = parseInt(parts[3], 10) || 1;
+    const [state, botUsername] = await Promise.all([loadState(env), getBotUsername(env)]);
+    ensureFoldersState(state);
+    if (filterId !== 'all' && filterId !== 'none' && !state.folders[filterId]) {
+      const hubView = getSortedFolders(state).length > 0
+        ? buildChaptersHub(state)
+        : buildChaptersPage(state.series || {}, 1, botUsername, 'all', {});
+      if (messageId) {
+        await editMessageText(env, chatId, messageId, hubView.text, hubView.markup, 'HTML');
+      }
+      await answerCallback(env, cb.id, 'این پوشه دیگر وجود ندارد.');
+      return;
+    }
+    const view = buildChaptersPage(state.series || {}, page, botUsername, filterId, state.folders);
+    if (messageId) {
+      await editMessageText(env, chatId, messageId, view.text, view.markup, 'HTML');
+    }
+    await answerCallback(env, cb.id);
     return;
   }
 
@@ -3163,6 +3860,7 @@ async function handleCallback(cb, env) {
     if (downloads._extract && downloads._extract[chatId]) delete downloads._extract[chatId];
     if (downloads._edit_draft && downloads._edit_draft[chatId]) delete downloads._edit_draft[chatId];
     if (downloads._bcast_draft && downloads._bcast_draft[chatId]) delete downloads._bcast_draft[chatId];
+    if (downloads._folder_draft && downloads._folder_draft[chatId]) delete downloads._folder_draft[chatId];
     await saveDownloads(env, downloads);
 
     await answerCallback(env, cb.id, 'چپتر مورد نظر رو مشخص کن');
@@ -3326,7 +4024,8 @@ async function handleCallback(cb, env) {
   if (data.startsWith('chp:')) {
     const page = parseInt(data.slice(4), 10) || 1;
     const [state, botUsername] = await Promise.all([loadState(env), getBotUsername(env)]);
-    const view = buildChaptersPage(state.series || {}, page, botUsername);
+    ensureFoldersState(state);
+    const view = buildChaptersPage(state.series || {}, page, botUsername, 'all', state.folders);
     if (messageId) {
       await editMessageText(env, chatId, messageId, view.text, view.markup, 'HTML');
     }
@@ -3678,6 +4377,7 @@ async function handleCallback(cb, env) {
     if (downloads._extract && downloads._extract[chatId]) delete downloads._extract[chatId];
     if (downloads._edit_draft && downloads._edit_draft[chatId]) delete downloads._edit_draft[chatId];
     if (downloads._bcast_draft && downloads._bcast_draft[chatId]) delete downloads._bcast_draft[chatId];
+    if (downloads._folder_draft && downloads._folder_draft[chatId]) delete downloads._folder_draft[chatId];
     await saveDownloads(env, downloads);
     await answerCallback(env, cb.id, 'شماره یا بازه چپتر رو بفرست');
     const maxBatch = isAdmin ? MAX_BATCH_ADMIN : MAX_BATCH_USER;
@@ -4059,6 +4759,7 @@ async function processUpdate(update, env) {
     if (downloads._extract && downloads._extract[chatId]) { delete downloads._extract[chatId]; dirty = true; }
     if (downloads._edit_draft && downloads._edit_draft[chatId]) { delete downloads._edit_draft[chatId]; dirty = true; }
     if (downloads._bcast_draft && downloads._bcast_draft[chatId]) { delete downloads._bcast_draft[chatId]; dirty = true; }
+    if (downloads._folder_draft && downloads._folder_draft[chatId]) { delete downloads._folder_draft[chatId]; dirty = true; }
     if (dirty) await saveDownloads(env, downloads);
     await sendMessage(env, chatId, '✅ عملیات لغو شد.');
     return;
@@ -4119,6 +4820,7 @@ async function processUpdate(update, env) {
     let dirty = false;
     if (downloads._edit_draft && downloads._edit_draft[chatId]) { delete downloads._edit_draft[chatId]; dirty = true; }
     if (downloads._bcast_draft && downloads._bcast_draft[chatId]) { delete downloads._bcast_draft[chatId]; dirty = true; }
+    if (downloads._folder_draft && downloads._folder_draft[chatId]) { delete downloads._folder_draft[chatId]; dirty = true; }
     if (dirty) await saveDownloads(env, downloads);
 
     const st = await loadState(env);
@@ -4141,6 +4843,7 @@ async function processUpdate(update, env) {
     if (downloads._worksearch && downloads._worksearch[chatId]) delete downloads._worksearch[chatId];
     if (downloads._req_draft && downloads._req_draft[chatId]) delete downloads._req_draft[chatId];
     if (downloads._edit_draft && downloads._edit_draft[chatId]) delete downloads._edit_draft[chatId];
+    if (downloads._folder_draft && downloads._folder_draft[chatId]) delete downloads._folder_draft[chatId];
     if (downloads._gallery && downloads._gallery[chatId]) delete downloads._gallery[chatId];
     if (downloads._extract && downloads._extract[chatId]) delete downloads._extract[chatId];
     await saveDownloads(env, downloads);
@@ -4181,6 +4884,27 @@ async function processUpdate(update, env) {
         '❌ خطا در شروع بررسی اخبار (کد ' + res.status + ').\nمطمئن شو فایل .github/workflows/news.yml در گیت‌هاب ثبت شده باشد.'
       );
     }
+    return;
+  }
+
+  if (command === '/folders') {
+    if (!isAdmin) {
+      await sendMessage(env, chatId, 'Not allowed.');
+      return;
+    }
+    const downloads = await loadDownloads(env);
+    let dirty = false;
+    if (downloads._folder_draft && downloads._folder_draft[chatId]) { delete downloads._folder_draft[chatId]; dirty = true; }
+    if (downloads._edit_draft && downloads._edit_draft[chatId]) { delete downloads._edit_draft[chatId]; dirty = true; }
+    if (downloads._bcast_draft && downloads._bcast_draft[chatId]) { delete downloads._bcast_draft[chatId]; dirty = true; }
+    if (dirty) await saveDownloads(env, downloads);
+
+    const st = await loadState(env);
+    if (ensureFoldersState(st)) {
+      await saveState(env, st);
+    }
+    const view = buildFoldersAdminPage(st, 1);
+    await sendMessage(env, chatId, view.text, view.markup, 'HTML');
     return;
   }
 
@@ -4295,6 +5019,80 @@ async function processUpdate(update, env) {
     const now = Math.floor(Date.now() / 1000);
 
     if (isAdmin) {
+      const pendingFolder = downloads._folder_draft && downloads._folder_draft[chatId];
+      if (pendingFolder && (now - (pendingFolder.updated_at || 0)) < 1800) {
+        const folderName = text.trim().replace(/\s+/g, ' ').slice(0, 40);
+        if (!folderName) {
+          await sendMessage(env, chatId, '❌ اسم پوشه نمی‌تواند خالی باشد. دوباره بفرست یا /cancel بزن.');
+          return;
+        }
+
+        const st = await loadState(env);
+        ensureFoldersState(st);
+
+        if (pendingFolder.action === 'create') {
+          const dup = Object.values(st.folders).some(function (f) {
+            return f && String(f.name || '').toLowerCase() === folderName.toLowerCase();
+          });
+          if (dup) {
+            await sendMessage(env, chatId, '⚠️ پوشه‌ای با اسم «' + folderName + '» از قبل وجود دارد. اسم دیگری بفرست یا /cancel بزن.');
+            return;
+          }
+          const fid = makeFolderId();
+          st.folders[fid] = {
+            id: fid,
+            name: folderName,
+            created_at: now,
+          };
+          await saveState(env, st);
+          delete downloads._folder_draft[chatId];
+          await saveDownloads(env, downloads);
+
+          const detail = buildFolderDetailPage(st, fid, 1);
+          await sendMessage(
+            env,
+            chatId,
+            '✅ پوشه جدید ساخته شد!\n\n' + detail.text,
+            detail.markup,
+            'HTML'
+          );
+          return;
+        }
+
+        if (pendingFolder.action === 'rename') {
+          const fid = pendingFolder.folder_id;
+          const target = fid && st.folders[fid];
+          if (!target) {
+            delete downloads._folder_draft[chatId];
+            await saveDownloads(env, downloads);
+            await sendMessage(env, chatId, '❌ این پوشه دیگر وجود ندارد.');
+            return;
+          }
+          const dup = Object.values(st.folders).some(function (f) {
+            return f && f.id !== fid && String(f.name || '').toLowerCase() === folderName.toLowerCase();
+          });
+          if (dup) {
+            await sendMessage(env, chatId, '⚠️ پوشه دیگری با اسم «' + folderName + '» وجود دارد. اسم دیگری بفرست یا /cancel بزن.');
+            return;
+          }
+          const oldName = target.name;
+          target.name = folderName;
+          await saveState(env, st);
+          delete downloads._folder_draft[chatId];
+          await saveDownloads(env, downloads);
+
+          const detail = buildFolderDetailPage(st, fid, pendingFolder.page || 1);
+          await sendMessage(
+            env,
+            chatId,
+            '✅ اسم پوشه از «' + escapeHtml(oldName) + '» به «' + escapeHtml(folderName) + '» تغییر کرد.\n\n' + detail.text,
+            detail.markup,
+            'HTML'
+          );
+          return;
+        }
+      }
+
       const pendingBcast = downloads._bcast_draft && downloads._bcast_draft[chatId];
       if (pendingBcast && pendingBcast.step === 'input' && (now - (pendingBcast.updated_at || 0)) < 1800) {
         const draft = {
@@ -4555,6 +5353,7 @@ async function processUpdate(update, env) {
     if (downloads._extract && downloads._extract[chatId]) { delete downloads._extract[chatId]; dirty = true; }
     if (downloads._edit_draft && downloads._edit_draft[chatId]) { delete downloads._edit_draft[chatId]; dirty = true; }
     if (downloads._bcast_draft && downloads._bcast_draft[chatId]) { delete downloads._bcast_draft[chatId]; dirty = true; }
+    if (downloads._folder_draft && downloads._folder_draft[chatId]) { delete downloads._folder_draft[chatId]; dirty = true; }
     if (dirty) await saveDownloads(env, downloads);
     await sendMessage(env, chatId, '🏠 منوی اصلی\n\nچه کاری انجام بدهیم؟', mainMenuKeyboard(isAdmin));
   } else if (command === '/admin') {
@@ -4568,12 +5367,18 @@ async function processUpdate(update, env) {
     changed = true;
     await sendMessage(env, chatId, '🔕 اعلان چپترهای جدید برای شما بی‌صدا شد. هر وقت خواستی از دکمه «🔔 تنظیم اعلان‌ها» دوباره فعالش کن.');
   } else if (command === '/chapters' || command === '/list') {
-    const botUsername = await getBotUsername(env);
-    const view = buildChaptersPage(seriesMap, 1, botUsername);
-    await sendMessage(env, chatId, view.text, view.markup, 'HTML');
+    const folders = getSortedFolders(state);
+    if (folders.length > 0 && Object.keys(seriesMap).length > 0) {
+      const hub = buildChaptersHub(state);
+      await sendMessage(env, chatId, hub.text, hub.markup, 'HTML');
+    } else {
+      const botUsername = await getBotUsername(env);
+      const view = buildChaptersPage(seriesMap, 1, botUsername, 'all', {});
+      await sendMessage(env, chatId, view.text, view.markup, 'HTML');
+    }
   } else if (command === '/help') {
     let helpText = 'Commands:\n\n/menu\n/start\n/stop\n/chapters\n/searchwork\n/notify\n/stitchmenu\n/extractpdf';
-    if (isAdmin) helpText += '\n\nAdmin only:\n/admin\n/requests\n/cache\n/members\n/editwork\n/broadcast\n/checknews\n/add Title | URL\n/remove key\n/poster key (send as photo caption)\n/testdl URL';
+    if (isAdmin) helpText += '\n\nAdmin only:\n/admin\n/requests\n/cache\n/members\n/folders\n/editwork\n/broadcast\n/checknews\n/add Title | URL\n/remove key\n/poster key (send as photo caption)\n/testdl URL';
     await sendMessage(env, chatId, helpText);
   } else if (command === '/addhelp') {
     if (!isAdmin) { await sendMessage(env, chatId, 'Not allowed.'); return; }
@@ -4628,6 +5433,7 @@ async function processUpdate(update, env) {
     };
     const poster = posterId || old.poster_file_id;
     if (poster) seriesMap[key].poster_file_id = poster;
+    if (old.folder_id) seriesMap[key].folder_id = old.folder_id;
     state.series = seriesMap;
     changed = true;
     await sendMessage(env, chatId, (posterId ? 'Added with poster.' : 'Added.') + '\n\nkey: ' + key + '\ntitle: ' + title);
