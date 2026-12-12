@@ -1,0 +1,51 @@
+name: Check Manga News
+
+on:
+  schedule:
+    - cron: '30 14 * * *'
+  workflow_dispatch:
+    inputs:
+      chat_id:
+        description: 'Target Telegram chat ID for manual check report'
+        required: false
+        default: ''
+      manual_trigger:
+        description: 'Send completion report even if no news found'
+        required: false
+        default: 'true'
+      cleanup_msg_ids:
+        description: 'Comma-separated message IDs to delete after run'
+        required: false
+        default: ''
+
+concurrency:
+  group: manga-news-check
+  cancel-in-progress: false
+
+jobs:
+  check-news:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: pip install --no-cache-dir requests feedparser
+
+      - name: Run news checker
+        env:
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          ADMIN_CHAT_ID: ${{ secrets.ADMIN_CHAT_ID }}
+          GIST_ID: ${{ secrets.GIST_ID }}
+          GIST_TOKEN: ${{ secrets.GIST_TOKEN }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          CHAT_ID: ${{ inputs.chat_id }}
+          MANUAL_TRIGGER: ${{ inputs.manual_trigger }}
+          CLEANUP_MSG_IDS: ${{ inputs.cleanup_msg_ids }}
+        run: python news.py
