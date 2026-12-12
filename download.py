@@ -1725,10 +1725,10 @@ def run_batch(use_browser, is_stitch, target_width, target_height):
 
 PREFERRED_GEMINI_MODELS = (
     "gemini-2.5-flash",
-    "gemini-2.5-flash-lite",
     "gemini-flash-latest",
-    "gemini-flash-lite-latest",
     "gemini-3-flash-preview",
+    "gemini-2.5-flash-lite",
+    "gemini-flash-lite-latest",
 )
 _SMART_GEMINI_MODELS_CACHE = None
 
@@ -2115,19 +2115,19 @@ def ai_select_chapter_images(page_url, page_title, candidates):
     prompt = (
         "You are an expert manga/manhwa chapter image extractor.\n"
         "Given a webpage URL, page title, and a list of candidate images/canvases found on the page, "
-        "select ONLY the actual sequential chapter pages in reading order.\n\n"
+        "select ALL actual sequential chapter pages in reading order.\n\n"
         "STRICT RULES:\n"
-        "1. EXCLUDE site logos, navigation icons, comment avatars, ads, popups, banners, "
-        "related/recommended manga cover thumbnails, footer images, Discord/Patreon/recruitment promo banners, "
-        "and tiny UI graphics.\n"
-        "2. Notice URL patterns (shared CDN/chapter folder, numbered filenames), container hints (ctx), "
-        "dimensions (wh — chapter pages are usually >= 400px wide and consistent in width/folder), "
-        "vertical reading position (y), and whether it's wrapped in a link (link=true often indicates ads/related covers, "
-        "unless the whole reader wraps pages in links).\n"
-        "3. Preserve exact reading order (top-to-bottom / page 1 to N).\n"
-        "4. If this page clearly contains NO chapter pages (e.g. Cloudflare challenge, 404, login/paywall, series index), "
+        "1. EXCLUDE only clear non-chapter noise: site logos, navigation icons, comment avatars, "
+        "external ad banners (link=true), related/recommended manga cover thumbnails, footer graphics, "
+        "and images whose URL/alt explicitly indicates logo/discord/patreon/banner/ad/avatar.\n"
+        "2. NEVER drop the first page, last page, cover page, double-page spread, or shorter/wider panels "
+        "if they share the same CDN/chapter URL folder and reader container (ctx) as the other chapter pages! "
+        "Do NOT guess that a numbered chapter page is a promo banner just because its height/width differs or it is first/last.\n"
+        "3. When in doubt about an image inside the main reader container with the same chapter URL pattern, INCLUDE it.\n"
+        "4. Preserve exact reading order (top-to-bottom / page 1 to N).\n"
+        "5. If this page clearly contains NO chapter pages (e.g. Cloudflare challenge, 404, login/paywall, series index), "
         "return an empty 'indices' array and explain why in 'note_fa' (short Persian).\n"
-        "5. Also extract clean 'series_title' and 'chapter_label' (e.g. 'Chapter 45') from the page title/URL if identifiable.\n\n"
+        "6. Also extract clean 'series_title' and 'chapter_label' (e.g. 'Chapter 45') from the page title/URL if identifiable.\n\n"
         "Return ONLY JSON:\n"
         '{"indices": [0, 1, 2], "series_title": "...", "chapter_label": "...", "removed_noise": 5, "note_fa": "..."}\n\n'
         f"Page URL: {page_url}\n"
@@ -2151,13 +2151,105 @@ def ai_select_chapter_images(page_url, page_title, candidates):
             used.add(idx)
             selected.append(capped[idx])
 
+    selected, restored = _restore_same_cluster_siblings(capped, selected)
+    note_fa = str(parsed.get("note_fa") or "").strip()
+    if restored > 0:
+        print(f"[smart-ai] cluster-guard restored {restored} sibling chapter page(s).")
+        guard_note = f"محافظ هم‌کلاستر {restored} صفحه جاافتاده از همین چپتر را بازیابی کرد."
+        note_fa = f"{note_fa} ({guard_note})" if note_fa else guard_note
+
     meta = {
         "series_title": str(parsed.get("series_title") or "").strip(),
         "chapter_label": str(parsed.get("chapter_label") or "").strip(),
-        "note_fa": str(parsed.get("note_fa") or "").strip(),
+        "note_fa": note_fa,
         "model": model,
+        "restored": restored,
     }
     return selected, meta, f"متصل ✅ ({model})"
+
+
+def _restore_same_cluster_siblings(all_candidates, selected):
+    """
+    Post-AI safety guard: prevents AI from accidentally dropping valid first/last/spread
+    chapter pages that share the EXACT same CDN chapter folder & reader container as selected pages.
+    """
+    if len(selected) < 2 or len(all_candidates) <= len(selected):
+        return selected, 0
+
+    selected_urls = {c.get("url") for c in selected if c.get("url")}
+
+    # Count CDN folder patterns among AI-selected img candidates
+    pattern_counts = {}
+    pattern_containers = {}
+    pattern_has_links = {}
+
+    for c in selected:
+        if c.get("kind", "img") != "img":
+            continue
+        u = c.get("url") or ""
+        if not u.startswith("http"):
+            continue
+        pkey = url_pattern_key(u)
+        pattern_counts[pkey] = pattern_counts.get(pkey, 0) + 1
+        ctx = (c.get("container") or "").strip()
+        pattern_containers.setdefault(pkey, set()).add(ctx)
+        if c.get("in_link"):
+            pattern_has_links[pkey] = True
+
+    if not pattern_counts:
+        return selected, 0
+
+    # Keep patterns backed by >= 2 selected pages
+    strong_patterns = {pk for pk, cnt in pattern_counts.items() if cnt >= 2}
+    if not strong_patterns:
+        return selected, 0
+
+    restored_urls = set()
+    for c in all_candidates:
+        if c.get("kind", "img") != "img":
+            continue
+        u = c.get("url") or ""
+        if not u.startswith("http") or u in selected_urls:
+            continue
+        if BAD_URL_RE.search(u):
+            continue
+        alt_low = (c.get("alt") or "").lower()
+        if alt_low and BAD_URL_RE.search(alt_low):
+            continue
+
+        pkey = url_pattern_key(u)
+        if pkey not in strong_patterns:
+            continue
+
+        # Must respect link wrapping: if chapter pages are not wrapped in <a>, skip linked ads/covers
+        if c.get("in_link") and not pattern_has_links.get(pkey):
+            continue
+
+        # Must share container context (if reader container hints exist on selected pages)
+        valid_ctxs = {x for x in pattern_containers.get(pkey, set()) if x and x != "network_sniffer"}
+        c_ctx = (c.get("container") or "").strip()
+        if valid_ctxs and c_ctx and c_ctx != "network_sniffer" and c_ctx not in valid_ctxs:
+            continue
+
+        # Reject tiny UI icons if dimensions are known
+        w = int(c.get("w") or 0)
+        h = int(c.get("h") or 0)
+        if w > 0 and h > 0 and (w < 250 or h < 120):
+            continue
+
+        restored_urls.add(u)
+
+    if not restored_urls:
+        return selected, 0
+
+    keep_urls = selected_urls | restored_urls
+    # Rebuild in original document/reading order while preserving any non-img (canvas) items
+    selected_ids = {id(c) for c in selected}
+    merged = [
+        c for c in all_candidates
+        if id(c) in selected_ids or (c.get("url") in keep_urls)
+    ]
+    return merged, len(restored_urls)
 
 
 def ai_find_action_to_unblock(page_url, page_title, text_snippet, clickables):
@@ -2479,19 +2571,19 @@ def smart_try_fast(url):
 
 
 def _smart_scroll_page(page):
-    """Dynamic progressive scroll to trigger all lazy-loaded chapter panels."""
+    """Dynamic progressive scroll to trigger all lazy-loaded chapter panels and ensure full decode."""
     last_h = 0
     stable_ticks = 0
     for step in range(45):
         info = page.evaluate(
             """() => {
-                window.scrollBy(0, 2600);
+                window.scrollBy(0, 2200);
                 const sh = document.body ? document.body.scrollHeight : 0;
                 const atBottom = (window.scrollY + window.innerHeight) >= (sh - 250);
                 return { sh, atBottom };
             }"""
         )
-        page.wait_for_timeout(420)
+        page.wait_for_timeout(450)
         sh = info.get("sh") or 0
         if info.get("atBottom"):
             if sh == last_h:
@@ -2500,9 +2592,39 @@ def _smart_scroll_page(page):
                     break
             else:
                 stable_ticks = 0
-                page.wait_for_timeout(700)
+                page.wait_for_timeout(750)
         last_h = sh
-    page.wait_for_timeout(1500)
+
+    # Second pass: explicitly scroll any still-unloaded <img> into view so lazy loaders trigger
+    try:
+        unloaded_indices = page.evaluate(
+            """() => {
+                const imgs = Array.from(document.querySelectorAll('img'));
+                const idxs = [];
+                imgs.forEach((img, i) => {
+                    if (img.closest('header, footer, nav, aside')) return;
+                    const src = img.currentSrc || img.src || img.getAttribute('data-src') ||
+                                img.getAttribute('data-lazy-src') || img.getAttribute('data-original') || '';
+                    if (!src || src.startsWith('data:')) return;
+                    if (!img.complete || img.naturalWidth === 0) {
+                        idxs.push(i);
+                    }
+                });
+                return idxs.slice(0, 15);
+            }"""
+        )
+        for idx in unloaded_indices:
+            try:
+                page.locator("img").nth(idx).evaluate(
+                    "el => el.scrollIntoView({ behavior: 'instant', block: 'center' })"
+                )
+                page.wait_for_timeout(500)
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+    page.wait_for_timeout(1800)
 
 
 def _smart_collect_rendered_candidates(page, captured):
