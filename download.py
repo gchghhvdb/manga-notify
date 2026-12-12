@@ -1984,9 +1984,9 @@ def smart_extract_candidates_from_html(html_text, base_url):
         except Exception:
             pass
 
-    # 2. chapter_preloaded_images / images array in scripts
+    # 2. chapter_preloaded_images / images / pages string arrays in scripts
     for m in re.finditer(
-        r"(?:chapter_preloaded_images|chapter_images|pages|images)\s*[:=]\s*(\[\s*\"https?://[^\]]+\])",
+        r"(?:chapter_preloaded_images|chapter_images|pages|images|scans)\s*[:=]\s*(\[\s*\"https?://[^\]]+\])",
         unescaped,
         re.S | re.I,
     ):
@@ -1996,6 +1996,26 @@ def smart_extract_candidates_from_html(html_text, base_url):
                 for u in arr:
                     if isinstance(u, str):
                         add_cand(u, "script_array", "script_array")
+        except Exception:
+            pass
+
+    # 2b. Object arrays under images/pages/scans/files (e.g. Next.js RSC / SPA JSON)
+    for m in re.finditer(
+        r'"(?:images|pages|scans|files|chapter_images)"\s*:\s*(\[\s*\{.*?\}\s*\])',
+        unescaped,
+        re.S | re.I,
+    ):
+        try:
+            arr = json.loads(m.group(1))
+            if isinstance(arr, list) and len(arr) >= 2:
+                for item in arr:
+                    if not isinstance(item, dict):
+                        continue
+                    for k in ("url", "src", "image", "img", "original", "file", "link"):
+                        val = item.get(k)
+                        if isinstance(val, str) and val.startswith("http"):
+                            add_cand(val, "script_json", "script_json")
+                            break
         except Exception:
             pass
 
@@ -2519,6 +2539,7 @@ def smart_try_fast(url):
                 break
             if _is_cf_or_blocked_page(t_head, r.text, r.status_code) or r.headers.get("cf-mitigated"):
                 cf_detected = True
+                break
         except Exception as e:
             print(f"[smart-fast] imp={imp} error: {e}")
 
@@ -2570,20 +2591,189 @@ def smart_try_fast(url):
     return images, ai_title, ai_chap, report, False
 
 
-def _smart_scroll_page(page):
-    """Dynamic progressive scroll to trigger all lazy-loaded chapter panels and ensure full decode."""
-    last_h = 0
-    stable_ticks = 0
-    for step in range(45):
-        info = page.evaluate(
+def _extract_image_lists_from_json_obj(obj, base_url, out_lists, depth=0):
+    """Recursively finds ordered lists of chapter image URLs inside intercepted JSON API responses."""
+    if depth > 8 or obj is None:
+        return
+    if isinstance(obj, list):
+        if len(obj) >= 2:
+            str_urls = []
+            obj_urls = []
+            for el in obj:
+                if isinstance(el, str):
+                    u = el.strip()
+                    if u.startswith("//"):
+                        u = "https:" + u
+                    if u.startswith("http") and (IMG_EXT_RE.search(u) or "/uploads/" in u or "image" in u.lower()):
+                        if not BAD_URL_RE.search(u):
+                            str_urls.append(u)
+                    elif u.startswith("/") and IMG_EXT_RE.search(u) and not BAD_URL_RE.search(u):
+                        str_urls.append(urljoin(base_url, u))
+                elif isinstance(el, dict):
+                    for k in ("url", "src", "image", "img", "original", "file", "link", "path"):
+                        val = el.get(k)
+                        if isinstance(val, str):
+                            u = val.strip()
+                            if u.startswith("//"):
+                                u = "https:" + u
+                            if u.startswith("http") and not BAD_URL_RE.search(u):
+                                if IMG_EXT_RE.search(u) or "/uploads/" in u or "cdn" in u.lower() or "img" in u.lower():
+                                    obj_urls.append(u)
+                                    break
+                            elif u.startswith("/") and IMG_EXT_RE.search(u) and not BAD_URL_RE.search(u):
+                                obj_urls.append(urljoin(base_url, u))
+                                break
+            picked = str_urls if len(str_urls) >= len(obj_urls) else obj_urls
+            if len(picked) >= 2:
+                out_lists.append(dedupe_keep_order(picked))
+                return
+        for el in obj[:60]:
+            if isinstance(el, (dict, list)):
+                _extract_image_lists_from_json_obj(el, base_url, out_lists, depth + 1)
+    elif isinstance(obj, dict):
+        for v in obj.values():
+            if isinstance(v, (dict, list)):
+                _extract_image_lists_from_json_obj(v, base_url, out_lists, depth + 1)
+
+
+def _merge_cand_snapshot(cand_map, snapshot):
+    """Merges a DOM candidate snapshot into cand_map, keeping richest geometry & load state."""
+    for it in snapshot:
+        u = it.get("url") or ""
+        if not u:
+            continue
+        prev = cand_map.get(u)
+        if not prev:
+            cand_map[u] = dict(it)
+            continue
+        # Preserve larger known dimensions and loaded state
+        if (it.get("w") or 0) > (prev.get("w") or 0):
+            prev["w"] = it["w"]
+        if (it.get("h") or 0) > (prev.get("h") or 0):
+            prev["h"] = it["h"]
+        if it.get("loaded"):
+            prev["loaded"] = True
+        if it.get("dom_idx", -1) >= 0:
+            prev["dom_idx"] = it["dom_idx"]
+        if it.get("y") and (not prev.get("y") or it["y"] > 0):
+            prev["y"] = it["y"]
+        if it.get("container") and not prev.get("container"):
+            prev["container"] = it["container"]
+        if it.get("alt") and not prev.get("alt"):
+            prev["alt"] = it["alt"]
+        if it.get("captured"):
+            prev["captured"] = True
+
+
+def _smart_scroll_page(page, captured=None, cand_map=None):
+    """
+    Viewport-aware smooth scroll so EVERY single page enters the viewport (never skipping
+    middle pages on lazy-load / IntersectionObserver / virtualized readers).
+    Also captures periodic DOM snapshots during scroll so virtualized readers don't lose offscreen pages.
+    """
+    # Force eager loading on all existing DOM <img> tags before scrolling
+    try:
+        page.evaluate(
             """() => {
-                window.scrollBy(0, 2200);
-                const sh = document.body ? document.body.scrollHeight : 0;
-                const atBottom = (window.scrollY + window.innerHeight) >= (sh - 250);
-                return { sh, atBottom };
+                document.querySelectorAll('img').forEach(img => {
+                    try {
+                        if (img.getAttribute('loading') === 'lazy') {
+                            img.removeAttribute('loading');
+                            img.loading = 'eager';
+                        }
+                    } catch (e) {}
+                });
             }"""
         )
-        page.wait_for_timeout(450)
+    except Exception:
+        pass
+
+    # Reset to top first so we never miss page 1
+    try:
+        page.evaluate("() => window.scrollTo(0, 0)")
+        page.wait_for_timeout(400)
+    except Exception:
+        pass
+
+    if cand_map is not None:
+        try:
+            _merge_cand_snapshot(cand_map, _smart_collect_rendered_candidates(page, captured or {}))
+        except Exception:
+            pass
+
+    t_start = time.time()
+    last_h = 0
+    stable_ticks = 0
+
+    for step in range(220):
+        if (time.time() - t_start) > 45:
+            print("[smart-scroll] reached 45s scroll budget, finishing.")
+            break
+
+        info = page.evaluate(
+            """() => {
+                const vh = window.innerHeight || 768;
+                const sh = Math.max(
+                    document.body ? document.body.scrollHeight : 0,
+                    document.documentElement ? document.documentElement.scrollHeight : 0
+                );
+                // Always step strictly LESS than viewport height so NO page can be skipped!
+                const factor = sh > 45000 ? 0.88 : 0.72;
+                const stepPx = Math.max(420, Math.floor(vh * factor));
+                window.scrollBy(0, stepPx);
+
+                const sy = window.scrollY || window.pageYOffset || 0;
+                const atBottom = (sy + vh) >= (sh - 120);
+
+                // Check if any non-UI image near the current viewport is still loading
+                let visiblePending = 0;
+                const imgs = document.querySelectorAll('img');
+                for (const img of imgs) {
+                    if (img.closest('header, footer, nav, aside')) continue;
+                    const r = img.getBoundingClientRect();
+                    if (r.bottom < -300 || r.top > vh + 300) continue;
+                    const src = img.currentSrc || img.src || img.getAttribute('data-src') || '';
+                    if (src && !src.startsWith('data:image/svg') && !src.startsWith('data:image/gif')) {
+                        if (!img.complete || img.naturalWidth === 0) {
+                            visiblePending++;
+                        }
+                    }
+                }
+                return { sh, sy, vh, atBottom, visiblePending };
+            }"""
+        )
+
+        # Wait briefly; if images in viewport are actively downloading, wait a bit longer for decode
+        wait_ms = 240
+        if info.get("visiblePending", 0) > 0:
+            for _ in range(4):
+                page.wait_for_timeout(250)
+                still_pending = page.evaluate(
+                    """() => {
+                        const vh = window.innerHeight || 768;
+                        let p = 0;
+                        for (const img of document.querySelectorAll('img')) {
+                            if (img.closest('header, footer, nav, aside')) continue;
+                            const r = img.getBoundingClientRect();
+                            if (r.bottom < -200 || r.top > vh + 200) continue;
+                            const src = img.currentSrc || img.src || '';
+                            if (src && !src.startsWith('data:') && (!img.complete || img.naturalWidth === 0)) p++;
+                        }
+                        return p;
+                    }"""
+                )
+                if still_pending == 0:
+                    break
+        else:
+            page.wait_for_timeout(wait_ms)
+
+        # Snapshot DOM every 3 steps (or at bottom) to catch virtualized/recycled pages
+        if cand_map is not None and (step % 3 == 0 or info.get("atBottom")):
+            try:
+                _merge_cand_snapshot(cand_map, _smart_collect_rendered_candidates(page, captured or {}))
+            except Exception:
+                pass
+
         sh = info.get("sh") or 0
         if info.get("atBottom"):
             if sh == last_h:
@@ -2592,10 +2782,12 @@ def _smart_scroll_page(page):
                     break
             else:
                 stable_ticks = 0
-                page.wait_for_timeout(750)
+                page.wait_for_timeout(600)
+        else:
+            stable_ticks = 0
         last_h = sh
 
-    # Second pass: explicitly scroll any still-unloaded <img> into view so lazy loaders trigger
+    # Second pass: explicitly scroll any still-unloaded <img> (including placeholder data: ones with large box) into view
     try:
         unloaded_indices = page.evaluate(
             """() => {
@@ -2603,28 +2795,37 @@ def _smart_scroll_page(page):
                 const idxs = [];
                 imgs.forEach((img, i) => {
                     if (img.closest('header, footer, nav, aside')) return;
+                    const r = img.getBoundingClientRect();
                     const src = img.currentSrc || img.src || img.getAttribute('data-src') ||
                                 img.getAttribute('data-lazy-src') || img.getAttribute('data-original') || '';
-                    if (!src || src.startsWith('data:')) return;
-                    if (!img.complete || img.naturalWidth === 0) {
+                    const isPlaceholder = !src || src.startsWith('data:');
+                    const bigBox = r.width >= 260 || r.height >= 260;
+                    if ((!isPlaceholder && (!img.complete || img.naturalWidth === 0)) || (isPlaceholder && bigBox)) {
                         idxs.push(i);
                     }
                 });
-                return idxs.slice(0, 15);
+                return idxs.slice(0, 50);
             }"""
         )
+        if unloaded_indices:
+            print(f"[smart-scroll] second pass scrolling {len(unloaded_indices)} unloaded images into view...")
         for idx in unloaded_indices:
             try:
                 page.locator("img").nth(idx).evaluate(
-                    "el => el.scrollIntoView({ behavior: 'instant', block: 'center' })"
+                    "el => { el.loading = 'eager'; el.scrollIntoView({ behavior: 'instant', block: 'center' }); }"
                 )
-                page.wait_for_timeout(500)
+                page.wait_for_timeout(450)
             except Exception:
                 pass
     except Exception:
         pass
 
-    page.wait_for_timeout(1800)
+    page.wait_for_timeout(1500)
+    if cand_map is not None:
+        try:
+            _merge_cand_snapshot(cand_map, _smart_collect_rendered_candidates(page, captured or {}))
+        except Exception:
+            pass
 
 
 def _smart_collect_rendered_candidates(page, captured):
@@ -2641,7 +2842,7 @@ def _smart_collect_rendered_candidates(page, captured):
                     let h = p.tagName.toLowerCase();
                     if (p.id) h += '#' + p.id.slice(0, 25);
                     if (p.className && typeof p.className === 'string') {
-                        const cls = p.className.trim().split(/\\s+/).filter(Boolean).slice(0, 2);
+                        const cls = p.className.trim().split(/\s+/).filter(Boolean).slice(0, 2);
                         if (cls.length) h += '.' + cls.map(c => c.slice(0, 18)).join('.');
                     }
                     if (h.includes('#') || h.includes('.') || ['main','article','header','footer','nav','aside'].includes(h)) {
@@ -2802,6 +3003,7 @@ def smart_run_browser(url):
     with ctx_mgr as browser:
         page = browser.new_page()
         captured = {}
+        api_image_lists = []
 
         def handle_response(resp):
             try:
@@ -2814,6 +3016,18 @@ def smart_run_browser(url):
                             req_url = getattr(resp.request, "url", None)
                             if req_url and req_url != resp.url:
                                 captured[req_url] = (ctype, body)
+                    elif "json" in ctype and not any(x in resp.url.lower() for x in ("analytics", "google", "facebook", "doubleclick", "ads")):
+                        raw_txt = resp.text()
+                        if raw_txt and len(raw_txt) < 2_000_000 and ("http" in raw_txt or ".webp" in raw_txt or ".jpg" in raw_txt or ".png" in raw_txt):
+                            try:
+                                parsed_j = json.loads(raw_txt)
+                                found_lists = []
+                                _extract_image_lists_from_json_obj(parsed_j, resp.url, found_lists)
+                                for fl in found_lists:
+                                    if len(fl) >= 2:
+                                        api_image_lists.append(fl)
+                            except Exception:
+                                pass
             except Exception:
                 pass
 
@@ -2834,10 +3048,12 @@ def smart_run_browser(url):
             if cf_seen:
                 report["cf_status"] = "عبور موفق از کلودفلر ✅" if cf_passed else "قفل روی کلودفلر / Turnstile ❌"
 
-            _smart_scroll_page(page)
+            cand_map = {}
+            _smart_scroll_page(page, captured=captured, cand_map=cand_map)
             cur_url = page.url or url
             page_title = page.title() or ""
-            rendered_cands = _smart_collect_rendered_candidates(page, captured)
+            rendered_cands = list(cand_map.values())
+            rendered_cands.sort(key=lambda c: (c.get("y") or 0, c.get("dom_idx", 0)))
 
             # AI-assisted interaction if page looks blocked by an age gate / overlay / mode button
             if len(rendered_cands) < 2 and cf_passed and GEMINI_API_KEY:
@@ -2852,24 +3068,60 @@ def smart_run_browser(url):
                     try:
                         page.locator(f'[data-smart-cid="{click_id}"]').first.click(timeout=5000)
                         page.wait_for_timeout(3500)
-                        _smart_scroll_page(page)
+                        _smart_scroll_page(page, captured=captured, cand_map=cand_map)
                         cur_url = page.url or cur_url
                         page_title = page.title() or page_title
-                        rendered_cands = _smart_collect_rendered_candidates(page, captured)
+                        rendered_cands = list(cand_map.values())
+                        rendered_cands.sort(key=lambda c: (c.get("y") or 0, c.get("dom_idx", 0)))
                         report["note_fa"] = f"تعامل هوشمند انجام شد ({reason[:60]})"
                     except Exception as ce:
                         print(f"[smart-ai] click failed: {ce}")
 
-            # Merge HTML/script candidates if rendered DOM had few loaded images
+            # Refresh captured flags on all collected DOM candidates
+            for c in rendered_cands:
+                c["captured"] = (c.get("url") or "") in captured
+
+            # ALWAYS merge intercepted JSON API lists & embedded HTML/script JSON arrays
+            # (catches complete chapter lists even on virtualized / ultra-lazy SPA readers!)
             html_content = page.content()
-            if len(rendered_cands) < 4:
-                _, html_cands = smart_extract_candidates_from_html(html_content, cur_url)
-                existing_urls = {c.get("url") for c in rendered_cands}
-                for hc in html_cands:
-                    if hc["url"] not in existing_urls:
-                        hc["captured"] = hc["url"] in captured
-                        rendered_cands.append(hc)
-                        existing_urls.add(hc["url"])
+            _, html_cands = smart_extract_candidates_from_html(html_content, cur_url)
+            existing_urls = {c.get("url") for c in rendered_cands}
+
+            # Merge API JSON lists first (they have authoritative chapter sequence!)
+            best_api_list = max(api_image_lists, key=len) if api_image_lists else []
+            if len(best_api_list) >= 2:
+                print(f"[smart-browser] intercepted API JSON image list with {len(best_api_list)} URLs.")
+                api_order = {u: idx for idx, u in enumerate(best_api_list)}
+                for idx, u in enumerate(best_api_list):
+                    if u not in existing_urls:
+                        rendered_cands.append({
+                            "kind": "img",
+                            "dom_idx": -1,
+                            "url": u,
+                            "w": 0,
+                            "h": 0,
+                            "y": idx * 1000,
+                            "alt": "",
+                            "container": "api_json",
+                            "in_link": False,
+                            "loaded": False,
+                            "captured": u in captured,
+                            "source": "api_json",
+                        })
+                        existing_urls.add(u)
+                # Keep exact API reading order for items present in best_api_list
+                in_api = [c for c in rendered_cands if c.get("url") in api_order]
+                not_in_api = [c for c in rendered_cands if c.get("url") not in api_order]
+                in_api.sort(key=lambda c: api_order[c["url"]])
+                rendered_cands = in_api + not_in_api
+
+            # Merge structured script/JSON candidates from HTML (ts_reader, script_json, json_pages, etc.)
+            script_sources = ("ts_reader", "script_array", "script_json", "json_pages", "noscript")
+            for hc in html_cands:
+                if hc["url"] not in existing_urls and (len(rendered_cands) < 4 or hc.get("source") in script_sources):
+                    hc["captured"] = hc["url"] in captured
+                    rendered_cands.append(hc)
+                    existing_urls.add(hc["url"])
 
             # Also include any large captured network images missed by DOM (e.g. shadow DOM / WebGL)
             existing_urls = {c.get("url") for c in rendered_cands}
