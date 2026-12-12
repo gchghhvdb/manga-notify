@@ -1,5 +1,6 @@
 import os
 import re
+import html
 import json
 import time
 import hashlib
@@ -31,6 +32,7 @@ GIST_HEADERS = {
 TG_BASE = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}"
 
 GEMINI_MODELS = ("gemini-2.5-flash", "gemini-2.0-flash")
+MU_CACHE_VERSION = 2
 MAX_NEWS_AGE_SEC = 7 * 86400
 MAX_SEEN_HASHES = 1500
 MAX_PENDING_AGE_SEC = 14 * 86400
@@ -53,15 +55,22 @@ STATUS_SIGNAL_RE = re.compile(
 GENERIC_SLUGS = {
     "series", "manga", "manhwa", "comics", "comic", "webtoon",
     "title", "detail", "list", "rss", "feed", "home", "index",
+    "episode", "chapter", "viewer", "read",
 }
 
 
 def norm(s):
-    return unicodedata.normalize("NFKC", str(s or "")).strip()
+    s = unicodedata.normalize("NFKC", str(s or ""))
+    s = s.replace("\u2019", "'").replace("\u2018", "'").replace("\u00b4", "'").replace("`", "'")
+    s = s.replace("\u201c", '"').replace("\u201d", '"')
+    return s.strip()
 
 
-def normalize_for_match(s):
-    s = norm(s).lower()
+def normalize_for_match(s, strip_apostrophe=False):
+    s = html.unescape(norm(s)).lower()
+    s = re.sub(r"<[^>]+>", " ", s)
+    if strip_apostrophe:
+        s = s.replace("'", "")
     s = re.sub(r"[^a-z0-9\s]+", " ", s)
     return re.sub(r"\s+", " ", s).strip()
 
@@ -100,7 +109,9 @@ def slug_to_title(url, key):
         candidates.append(str(key))
 
     for raw in candidates:
-        s = re.sub(r"-[0-9a-f]{6,}$", "", str(raw), flags=re.I)
+        s = str(raw).strip()
+        # Strip trailing hex hashes (6+ hex chars with at least one letter or 8+ hex) and numeric IDs (e.g. -2729, -829743)
+        s = re.sub(r"-(?:[0-9a-f]{6,}|\d{2,})$", "", s, flags=re.I)
         s = re.sub(r"^\d+[-_]+", "", s)
         s = re.sub(r"[-_]+", " ", s).strip()
         if not s or s.lower() in GENERIC_SLUGS or s.isdigit():
@@ -110,22 +121,57 @@ def slug_to_title(url, key):
     return ""
 
 
-def get_search_name(key, item):
+def get_search_names(key, item):
+    """Returns (primary_search_name, alt_names_list) for a series entry."""
     raw_title = clean_user_title(item.get("title") or "")
     slug_name = slug_to_title(item.get("url") or "", key)
 
-    if slug_name:
-        t_words = normalize_for_match(raw_title).split()
-        s_words = normalize_for_match(slug_name).split()
-        trailing_tag = re.search(r"(?:[a-z]|\s)\d+$", raw_title, re.I) and not re.search(r"\d+$", slug_name)
+    primary = raw_title or slug_name
+    if slug_name and raw_title:
+        t_words = normalize_for_match(raw_title, strip_apostrophe=True).split()
+        s_words = normalize_for_match(slug_name, strip_apostrophe=True).split()
+        trailing_tag = bool(
+            re.search(r"(?:[a-z]|\s)\d+$", raw_title, re.I)
+            and not re.search(r"\d+$", slug_name)
+        )
+        # Prefer slug title when user gave a short nickname/tag (e.g. "ode", "the hero 2", "demon baby2")
         if (
-            len(t_words) <= 2
-            or trailing_tag
-            or (len(s_words) > len(t_words) and len(slug_name) >= len(raw_title) + 4)
+            trailing_tag
+            or (len(t_words) <= 2 and len(s_words) > len(t_words) and len(slug_name) >= len(raw_title) + 4)
+            or (len(s_words) >= len(t_words) + 2 and len(slug_name) >= len(raw_title) + 6)
         ):
-            return slug_name
+            primary = slug_name
 
-    return raw_title or slug_name
+    alts = []
+    seen_norm = {normalize_for_match(primary, strip_apostrophe=True)}
+
+    def add_alt(name):
+        n = clean_user_title(name)
+        if not n:
+            return
+        k = normalize_for_match(n, strip_apostrophe=True)
+        if k and len(k) >= 4 and k not in seen_norm:
+            seen_norm.add(k)
+            alts.append(n)
+
+    if raw_title:
+        add_alt(raw_title)
+    if slug_name:
+        add_alt(slug_name)
+
+    # Short main title before colon/dash for very long titles (e.g. "Reincarnation Coliseum: The Weakest...")
+    for cand in (primary, raw_title):
+        if ":" in cand:
+            head = cand.split(":", 1)[0].strip()
+            if len(normalize_for_match(head)) >= 8:
+                add_alt(head)
+        words = cand.split()
+        if len(words) >= 8:
+            # First 2-4 words often match the short base title on MU/News
+            add_alt(" ".join(words[:3]))
+            add_alt(" ".join(words[:2]))
+
+    return primary, alts
 
 
 def load_gist_files():
@@ -231,6 +277,20 @@ def escape_html(s):
     )
 
 
+def pick_gnews_query_name(primary, alts):
+    # Very long titles (> 8 words) rarely appear verbatim in news headlines; use colon-head if available
+    if ":" in primary:
+        head = primary.split(":", 1)[0].strip()
+        if len(normalize_for_match(head)) >= 8:
+            return head
+    if len(primary.split()) >= 9 and alts:
+        for a in alts:
+            w = a.split()
+            if 2 <= len(w) <= 6 and len(normalize_for_match(a)) >= 10:
+                return a
+    return primary
+
+
 def fetch_google_news_candidates(series_key, display_title, search_name, seen_set):
     if not search_name or len(normalize_for_match(search_name)) < 3:
         return []
@@ -273,7 +333,7 @@ def fetch_google_news_candidates(series_key, display_title, search_name, seen_se
         if pub_ts and (now - pub_ts) > MAX_NEWS_AGE_SEC:
             continue
 
-        fp = hash_text(f"gnews|{series_key}|{normalize_for_match(title)}")
+        fp = hash_text(f"gnews|{normalize_for_match(search_name)}|{normalize_for_match(title)}")
         if fp in seen_set:
             continue
 
@@ -296,46 +356,37 @@ def fetch_google_news_candidates(series_key, display_title, search_name, seen_se
 
 
 def title_similarity(a, b):
-    wa = set(normalize_for_match(a).split())
-    wb = set(normalize_for_match(b).split())
-    if not wa or not wb:
-        return 0.0
-    inter = len(wa & wb)
-    return inter / max(len(wa), len(wb))
-
-
-def lookup_mangaupdates_id(search_name):
-    try:
-        r = requests.post(
-            "https://api.mangaupdates.com/v1/series/search",
-            json={"search": search_name, "perpage": 5},
-            headers={"User-Agent": "manga-news-bot"},
-            timeout=20,
-        )
-        if r.status_code != 200:
-            return None
-        results = r.json().get("results") or []
-    except Exception as e:
-        print(f"[mu-search] error for {search_name}: {e}")
-        return None
-
-    best_id = None
-    best_score = 0.0
-    for row in results:
-        rec = row.get("record") or {}
-        sid = rec.get("series_id")
-        if not sid:
+    best = 0.0
+    for strip_ap in (False, True):
+        na = normalize_for_match(a, strip_apostrophe=strip_ap)
+        nb = normalize_for_match(b, strip_apostrophe=strip_ap)
+        if not na or not nb:
             continue
-        names = [rec.get("title") or ""]
-        for assoc in (rec.get("associated") or []):
-            if isinstance(assoc, dict) and assoc.get("title"):
-                names.append(assoc["title"])
-        score = max((title_similarity(search_name, n) for n in names if n), default=0.0)
-        if score > best_score:
-            best_score = score
-            best_id = sid
+        if na == nb:
+            return 1.0
 
-    return best_id if best_score >= 0.72 else None
+        wa = na.split()
+        wb = nb.split()
+        sa = set(wa)
+        sb = set(wb)
+        inter = len(sa & sb)
+        score = inter / max(len(sa), len(sb))
+
+        # Handle subtitle/prefix match (e.g. "Grand Blue" vs "Grand Blue Dreaming", or long subtitle vs base title)
+        short_s, long_s = (na, nb) if len(na) <= len(nb) else (nb, na)
+        short_w, long_w = (wa, wb) if len(wa) <= len(wb) else (wb, wa)
+        if long_s.startswith(short_s + " "):
+            if len(short_w) >= 2 and len(short_s) >= 10:
+                score = max(score, 0.86)
+            elif len(short_w) >= 2 and len(short_w) / max(len(long_w), 1) >= 0.6:
+                score = max(score, 0.84)
+        elif set(short_w).issubset(set(long_w)):
+            if len(short_w) >= 2 and len(short_w) / max(len(long_w), 1) >= 0.65:
+                score = max(score, 0.80)
+
+        if score > best:
+            best = score
+    return best
 
 
 def fetch_mangaupdates_details(series_id):
@@ -353,37 +404,151 @@ def fetch_mangaupdates_details(series_id):
         return None
 
 
-def check_mangaupdates_status(series_key, display_title, search_name, mu_cache, seen_set):
+def search_mangaupdates_once(query_name, match_targets):
+    try:
+        r = requests.post(
+            "https://api.mangaupdates.com/v1/series/search",
+            json={"search": query_name, "perpage": 6},
+            headers={"User-Agent": "manga-news-bot"},
+            timeout=20,
+        )
+        if r.status_code != 200:
+            return None, None
+        results = r.json().get("results") or []
+    except Exception as e:
+        print(f"[mu-search] error for {query_name}: {e}")
+        return None, None
+
+    best_id = None
+    best_score = 0.0
+    top_candidate_id = None
+
+    for idx, row in enumerate(results):
+        rec = row.get("record") or {}
+        sid = rec.get("series_id")
+        if not sid:
+            continue
+        if idx == 0:
+            top_candidate_id = sid
+
+        names = []
+        if row.get("hit_title"):
+            names.append(row["hit_title"])
+        if rec.get("title"):
+            names.append(rec["title"])
+        for assoc in (rec.get("associated") or []):
+            if isinstance(assoc, dict) and assoc.get("title"):
+                names.append(assoc["title"])
+
+        score = 0.0
+        for target in match_targets:
+            for n in names:
+                s = title_similarity(target, n)
+                if s > score:
+                    score = s
+
+        if score > best_score:
+            best_score = score
+            best_id = sid
+
+    if best_id and best_score >= 0.72:
+        return best_id, None
+
+    # Fallback: check full associated titles of top search hit (MU search omits 'associated' in summary)
+    check_id = best_id if best_score >= 0.35 else top_candidate_id
+    if check_id:
+        details = fetch_mangaupdates_details(check_id)
+        if details:
+            names = [details.get("title") or ""]
+            for assoc in (details.get("associated") or []):
+                if isinstance(assoc, dict) and assoc.get("title"):
+                    names.append(assoc["title"])
+            score = 0.0
+            for target in match_targets:
+                for n in names:
+                    s = title_similarity(target, n)
+                    if s > score:
+                        score = s
+            if score >= 0.72:
+                return check_id, details
+
+    return None, None
+
+
+def lookup_mangaupdates(primary_name, alt_names):
+    queries = [primary_name]
+    for a in alt_names:
+        if a not in queries:
+            queries.append(a)
+    # Match against full names (avoid matching super-short 2-word fallback blindly against unrelated titles unless query itself is short)
+    match_targets = [primary_name] + [a for a in alt_names if len(normalize_for_match(a)) >= 8]
+
+    for q in queries[:3]:
+        if len(normalize_for_match(q)) < 3:
+            continue
+        sid, prefetched_details = search_mangaupdates_once(q, match_targets)
+        if sid:
+            return sid, prefetched_details
+        time.sleep(0.2)
+    return None, None
+
+
+def check_mangaupdates_group(group, mu_cache, seen_set):
+    primary_key = group["primary_key"]
+    all_keys = group["keys"]
+    display_title = group["display_title"]
+    search_name = group["search_name"]
+    alt_names = group["alt_names"]
+
     if not search_name or len(normalize_for_match(search_name)) < 3:
-        return None
+        return None, False
 
     now = int(time.time())
-    cached = mu_cache.get(series_key)
-    if not isinstance(cached, dict):
-        cached = {}
 
-    if cached.get("search_name") != search_name:
-        cached = {"search_name": search_name}
+    # Reuse existing valid cache entry from any key in this group
+    cached = None
+    for k in all_keys:
+        entry = mu_cache.get(k)
+        if isinstance(entry, dict) and entry.get("search_name") == search_name and entry.get("mu_id"):
+            cached = dict(entry)
+            break
+    if cached is None:
+        entry = mu_cache.get(primary_key)
+        if isinstance(entry, dict) and entry.get("search_name") == search_name:
+            cached = dict(entry)
+        else:
+            cached = {"search_name": search_name}
 
     series_id = cached.get("mu_id")
+    details = None
+
     if series_id is None:
-        # Retry failed lookups at most once every 7 days
         last_miss = int(cached.get("miss_at") or 0)
-        if last_miss and (now - last_miss) < 7 * 86400:
-            mu_cache[series_key] = cached
-            return None
-        series_id = lookup_mangaupdates_id(search_name)
+        cached_ver = int(cached.get("v") or 1)
+        # Retry immediately if cache version upgraded; otherwise wait 7 days
+        if last_miss and cached_ver >= MU_CACHE_VERSION and (now - last_miss) < 7 * 86400:
+            for k in all_keys:
+                mu_cache[k] = dict(cached)
+            return None, False
+
+        series_id, details = lookup_mangaupdates(search_name, alt_names)
         if not series_id:
             cached["miss_at"] = now
-            mu_cache[series_key] = cached
-            return None
+            cached["v"] = MU_CACHE_VERSION
+            for k in all_keys:
+                mu_cache[k] = dict(cached)
+            return None, False
+
         cached["mu_id"] = series_id
+        cached["v"] = MU_CACHE_VERSION
         cached.pop("miss_at", None)
 
-    details = fetch_mangaupdates_details(series_id)
+    if details is None:
+        details = fetch_mangaupdates_details(series_id)
     if not details:
-        mu_cache[series_key] = cached
-        return None
+        for k in all_keys:
+            mu_cache[k] = dict(cached)
+        return None, True
 
     status_raw = norm(details.get("status") or "")
     mu_url = norm(details.get("url") or f"https://www.mangaupdates.com/series/{series_id}")
@@ -391,22 +556,24 @@ def check_mangaupdates_status(series_key, display_title, search_name, mu_cache, 
 
     cached["last_status"] = status_raw
     cached["checked_at"] = now
-    mu_cache[series_key] = cached
+    cached["v"] = MU_CACHE_VERSION
+    for k in all_keys:
+        mu_cache[k] = dict(cached)
 
     # Seed on first check without emitting historical status
     if not prev_status or not status_raw or status_raw == prev_status:
-        return None
+        return None, True
 
     if not STATUS_SIGNAL_RE.search(status_raw) and not STATUS_SIGNAL_RE.search(prev_status):
-        return None
+        return None, True
 
-    fp = hash_text(f"mu|{series_key}|{prev_status}->{status_raw}")
+    fp = hash_text(f"mu|{series_id}|{prev_status}->{status_raw}")
     if fp in seen_set:
-        return None
+        return None, True
 
-    return {
+    cand = {
         "fingerprint": fp,
-        "series_key": series_key,
+        "series_key": primary_key,
         "series_title": display_title,
         "search_name": search_name,
         "source_type": "mangaupdates",
@@ -415,6 +582,7 @@ def check_mangaupdates_status(series_key, display_title, search_name, mu_cache, 
         "source_url": mu_url,
         "published": time.strftime("%Y-%m-%d", time.gmtime(now)),
     }
+    return cand, True
 
 
 def strip_json_fences(raw_text):
@@ -426,8 +594,11 @@ def strip_json_fences(raw_text):
 
 
 def filter_candidates_with_gemini(candidates):
-    if not candidates or not GEMINI_API_KEY:
-        return []
+    """Returns (verified_list, ok_bool, status_info_str)."""
+    if not candidates:
+        return [], True, "بدون خبر خام"
+    if not GEMINI_API_KEY:
+        return [], False, "کلید GEMINI_API_KEY تنظیم نشده"
 
     payload_items = []
     for idx, c in enumerate(candidates):
@@ -473,6 +644,8 @@ def filter_candidates_with_gemini(candidates):
     }
 
     response_text = None
+    used_model = ""
+    last_err = ""
     for model in GEMINI_MODELS:
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
         try:
@@ -491,23 +664,27 @@ def filter_candidates_with_gemini(candidates):
                 )
                 if parts and parts[0].get("text"):
                     response_text = parts[0]["text"]
+                    used_model = model
                     break
+                last_err = f"{model}: empty response"
             else:
-                print(f"[gemini] {model} HTTP {r.status_code}: {r.text[:160]}")
+                last_err = f"{model} HTTP {r.status_code}"
+                print(f"[gemini] {model} HTTP {r.status_code}: {r.text[:200]}")
         except Exception as e:
+            last_err = f"{model}: {str(e)[:60]}"
             print(f"[gemini] {model} error: {e}")
 
     if not response_text:
-        return []
+        return [], False, last_err or "پاسخی از Gemini دریافت نشد"
 
     try:
         parsed = json.loads(strip_json_fences(response_text))
     except Exception as e:
         print(f"[gemini] JSON parse error: {e}")
-        return []
+        return [], False, f"خطای JSON ({used_model})"
 
     if not isinstance(parsed, list):
-        return []
+        return [], False, f"خروجی نامعتبر ({used_model})"
 
     verified = []
     for item in parsed:
@@ -532,7 +709,49 @@ def filter_candidates_with_gemini(candidates):
             "summary_fa": summary_fa,
         })
 
-    return verified
+    return verified, True, used_model
+
+
+def build_work_groups(series_map):
+    """Deduplicates entries pointing to the same work across multiple sites."""
+    groups_by_norm = {}
+    ordered = []
+
+    for key, item in series_map.items():
+        if not isinstance(item, dict):
+            continue
+        display_title = norm(item.get("title") or key)
+        primary_name, alts = get_search_names(key, item)
+        if not primary_name:
+            continue
+
+        group_id = normalize_for_match(primary_name, strip_apostrophe=True)
+        if not group_id:
+            continue
+
+        grp = groups_by_norm.get(group_id)
+        if not grp:
+            grp = {
+                "primary_key": key,
+                "keys": [key],
+                "display_title": display_title,
+                "search_name": primary_name,
+                "alt_names": list(alts),
+            }
+            groups_by_norm[group_id] = grp
+            ordered.append(grp)
+        else:
+            grp["keys"].append(key)
+            existing_norms = {normalize_for_match(grp["search_name"], True)} | {
+                normalize_for_match(a, True) for a in grp["alt_names"]
+            }
+            for a in alts:
+                na = normalize_for_match(a, True)
+                if na and na not in existing_norms:
+                    existing_norms.add(na)
+                    grp["alt_names"].append(a)
+
+    return ordered
 
 
 def send_admin_approval_card(news_item):
@@ -584,36 +803,68 @@ def main():
     seen_list = list(news_data.get("seen_hashes") or [])
     seen_set = set(seen_list)
     mu_cache = news_data.get("mu_cache") or {}
+    work_groups = build_work_groups(series_map)
 
     raw_candidates = []
-    for key, item in series_map.items():
-        if not isinstance(item, dict):
-            continue
-        display_title = norm(item.get("title") or key)
-        search_name = get_search_name(key, item)
-        if not search_name:
-            continue
+    gnews_raw_count = 0
+    mu_raw_count = 0
+    mu_matched_count = 0
+    mu_missed_names = []
 
-        g_cands = fetch_google_news_candidates(key, display_title, search_name, seen_set)
+    for grp in work_groups:
+        gnews_name = pick_gnews_query_name(grp["search_name"], grp["alt_names"])
+        g_cands = fetch_google_news_candidates(
+            grp["primary_key"], grp["display_title"], gnews_name, seen_set
+        )
+        gnews_raw_count += len(g_cands)
         raw_candidates.extend(g_cands)
-        time.sleep(0.35)
+        time.sleep(0.3)
 
-        mu_cand = check_mangaupdates_status(key, display_title, search_name, mu_cache, seen_set)
+        mu_cand, mu_ok = check_mangaupdates_group(grp, mu_cache, seen_set)
+        if mu_ok:
+            mu_matched_count += 1
+        else:
+            mu_missed_names.append(grp["search_name"])
         if mu_cand:
+            mu_raw_count += 1
             raw_candidates.append(mu_cand)
-        time.sleep(0.25)
+        time.sleep(0.2)
 
-    print(f"[news] checked {len(series_map)} series, found {len(raw_candidates)} raw candidates.")
+    print(
+        f"[news] checked {len(work_groups)} unique works ({len(series_map)} entries) | "
+        f"MU matched={mu_matched_count}/{len(work_groups)} | "
+        f"raw candidates={len(raw_candidates)} (gnews={gnews_raw_count}, mu={mu_raw_count})"
+    )
 
     verified_all = []
-    for i in range(0, len(raw_candidates), MAX_CANDIDATES_PER_BATCH):
-        batch = raw_candidates[i : i + MAX_CANDIDATES_PER_BATCH]
-        verified_all.extend(filter_candidates_with_gemini(batch))
-        if i + MAX_CANDIDATES_PER_BATCH < len(raw_candidates):
-            time.sleep(1.5)
+    processed_candidates = []
+    gemini_ok_all = True
+    gemini_status_str = "بدون خبر خام (نیازی به بررسی نبود)"
 
-    # Mark all processed candidates as seen so rejected clickbait is not re-checked tomorrow
-    for cand in raw_candidates:
+    if raw_candidates:
+        gemini_models_used = []
+        gemini_errors = []
+        for i in range(0, len(raw_candidates), MAX_CANDIDATES_PER_BATCH):
+            batch = raw_candidates[i : i + MAX_CANDIDATES_PER_BATCH]
+            v_batch, ok, info = filter_candidates_with_gemini(batch)
+            if ok:
+                verified_all.extend(v_batch)
+                processed_candidates.extend(batch)
+                if info and info not in gemini_models_used:
+                    gemini_models_used.append(info)
+            else:
+                gemini_ok_all = False
+                gemini_errors.append(info)
+            if i + MAX_CANDIDATES_PER_BATCH < len(raw_candidates):
+                time.sleep(1.5)
+
+        if gemini_ok_all:
+            gemini_status_str = f"متصل ✅ ({', '.join(gemini_models_used)})"
+        else:
+            gemini_status_str = f"خطا ⚠️ ({' / '.join(gemini_errors[:2])})"
+
+    # Only mark successfully processed candidates as seen (never drop candidates on transient Gemini error)
+    for cand in processed_candidates:
         fp = cand["fingerprint"]
         if fp not in seen_set:
             seen_set.add(fp)
@@ -649,20 +900,28 @@ def main():
 
     delete_messages(CHAT_ID, CLEANUP_MSG_IDS)
     if MANUAL_TRIGGER:
+        lines = [
+            f"✅ <b>بررسی اخبار انجام شد</b> ({len(work_groups)} کار یکتا از {len(series_map)} لینک)",
+            "",
+            f"📚 شناسایی‌شده در MangaUpdates: <b>{mu_matched_count} از {len(work_groups)}</b>",
+            f"🔎 خبرهای خام بررسی‌شده: <b>{len(raw_candidates)}</b> (Google News: {gnews_raw_count} | MU: {mu_raw_count})",
+            f"🤖 وضعیت هوش مصنوعی: {escape_html(gemini_status_str)}",
+            "",
+        ]
         if sent_count > 0:
-            send_telegram_message(
-                CHAT_ID,
-                f"✅ بررسی اخبار {len(series_map)} کار انجام شد.\n"
-                f"📰 {sent_count} خبر جدید برای تایید شما ارسال شد.",
-            )
+            lines.append(f"📰 <b>{sent_count} خبر جدید</b> برای تایید شما ارسال شد.")
         else:
-            send_telegram_message(
-                CHAT_ID,
-                f"✅ بررسی اخبار {len(series_map)} کار انجام شد.\n"
-                "خبر جدیدی درباره تأخیر، استراحت یا بازگشت کارها پیدا نشد.",
-            )
+            lines.append("خبر جدیدی درباره تأخیر، استراحت یا بازگشت کارها پیدا نشد.")
 
-    print(f"[news] done. verified={len(verified_all)}, sent_to_admin={sent_count}")
+        if mu_missed_names:
+            shown_miss = mu_missed_names[:10]
+            miss_list = "\n".join(f"• {escape_html(n)}" for n in shown_miss)
+            extra = f"\n… و {len(mu_missed_names) - len(shown_miss)} مورد دیگر" if len(mu_missed_names) > len(shown_miss) else ""
+            lines.append(f"\n⚠️ <b>پیدانشده در MangaUpdates ({len(mu_missed_names)} مورد):</b>\n{miss_list}{extra}")
+
+        send_telegram_message(CHAT_ID, "\n".join(lines), parse_mode="HTML")
+
+    print(f"[news] done. verified={len(verified_all)}, sent_to_admin={sent_count}, gemini={gemini_status_str}")
 
 
 if __name__ == "__main__":
