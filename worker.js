@@ -1,5 +1,6 @@
 const ADMIN_ONLY_DOWNLOAD = false;
 const DOWNLOADS_FILE = 'downloads.json';
+const NEWS_FILE = 'news.json';
 const USER_COOLDOWN_SEC = 120;
 const BATCH_COOLDOWN_SEC = 300;
 const MAX_CONCURRENT_DOWNLOADS = 5;
@@ -14,6 +15,14 @@ const NOTIFY_PER_PAGE = 8;
 const MAX_STORED_REQUESTS = 50;
 const MAX_GALLERY_IMAGES = 10;
 const MAX_EXTRACT_FILES = 10;
+
+const NEWS_CATEGORY_META = {
+  delay: { icon: '⏳', label: 'تأخیر چپتر' },
+  hiatus: { icon: '⏸', label: 'توقف موقت (Hiatus)' },
+  season_end: { icon: '🏁', label: 'پایان فصل' },
+  return: { icon: '▶️', label: 'بازگشت / شروع فصل جدید' },
+  cancel: { icon: '🛑', label: 'توقف / کنسل شدن' },
+};
 
 const DOWNLOAD_SITES = [
   'asura',
@@ -144,6 +153,7 @@ const BUTTON_MAP = {
   '🔔 تنظیم اعلان‌ها': '/notify',
   '✏️ ویرایش کار': '/editwork',
   '📢 پیام همگانی': '/broadcast',
+  '📰 بررسی اخبار': '/checknews',
 };
 
 function mainMenuKeyboard(isAdmin) {
@@ -216,6 +226,7 @@ function adminMenuKeyboard() {
       { text: '🗑 مدیریت کش', style: 'danger' },
       { text: '👥 مدیریت اعضا', style: 'primary' },
     ],
+    [{ text: '📰 بررسی اخبار', style: 'primary' }],
     [{ text: '🏠 منوی اصلی' }],
   ];
   return { keyboard: rows, resize_keyboard: true, is_persistent: false };
@@ -1125,6 +1136,53 @@ function getBroadcastRecipients(state, adminId) {
   return Array.from(set);
 }
 
+function getNewsRecipients(state, seriesKey, adminId) {
+  const adminStr = String(adminId || '');
+  const subs = ((state && state.subscribers) || []).map(String);
+  const prefsMap = (state && state.user_prefs && typeof state.user_prefs === 'object') ? state.user_prefs : {};
+  const approved = (state && state.approved_users && typeof state.approved_users === 'object' && !Array.isArray(state.approved_users))
+    ? state.approved_users
+    : null;
+  const targetKey = String(seriesKey || '');
+  const out = [];
+  const seen = new Set();
+
+  subs.forEach(function (uid) {
+    if (!uid || uid === adminStr || seen.has(uid)) return;
+    seen.add(uid);
+    if (approved && !approved[uid]) return;
+
+    const pref = prefsMap[uid];
+    if (pref && typeof pref === 'object') {
+      const mode = pref.mode || 'all';
+      if (mode === 'mute') return;
+      if (mode === 'selected') {
+        const wanted = Array.isArray(pref.series) ? pref.series.map(String) : [];
+        if (targetKey && !wanted.includes(targetKey)) return;
+      }
+    }
+    out.push(uid);
+  });
+
+  return out;
+}
+
+function buildPublicNewsMessage(newsItem) {
+  const meta = NEWS_CATEGORY_META[newsItem.category] || { icon: '📰', label: 'خبر جدید' };
+  const title = escapeHtml(newsItem.series_title || 'مانگا / مانهوا');
+  const headline = escapeHtml(newsItem.headline_fa || '');
+  const summary = escapeHtml(newsItem.summary_fa || '');
+  const text =
+    '📰 <b>خبر جدید | ' + title + '</b>\n\n' +
+    meta.icon + ' <b>' + meta.label + '</b>\n' +
+    '📝 <b>' + headline + '</b>\n\n' +
+    summary;
+  const markup = (newsItem.source_url && String(newsItem.source_url).startsWith('http'))
+    ? { inline_keyboard: [[{ text: '🔗 مشاهده منبع خبر', url: newsItem.source_url }]] }
+    : null;
+  return { text: text, markup: markup };
+}
+
 function chapterButtonsForUser(url, state, userId, seriesKey) {
   const base = chapterButtons(url);
   if (seriesKey && state && userId) {
@@ -1594,6 +1652,47 @@ async function saveDownloads(env, downloads) {
   });
 }
 
+async function loadNewsData(env) {
+  const r = await fetch('https://api.github.com/gists/' + env.GIST_ID, {
+    headers: {
+      'Authorization': 'token ' + env.GIST_TOKEN,
+      'Accept': 'application/vnd.github+json',
+      'User-Agent': 'manga-bot',
+    },
+  });
+  const data = await r.json();
+  const files = data.files || {};
+  const file = files[NEWS_FILE];
+  if (!file) return { pending: {}, seen_hashes: [], mu_cache: {}, last_run: 0 };
+  try {
+    const parsed = JSON.parse(file.content);
+    if (!parsed || typeof parsed !== 'object') {
+      return { pending: {}, seen_hashes: [], mu_cache: {}, last_run: 0 };
+    }
+    if (!parsed.pending || typeof parsed.pending !== 'object') parsed.pending = {};
+    if (!Array.isArray(parsed.seen_hashes)) parsed.seen_hashes = [];
+    if (!parsed.mu_cache || typeof parsed.mu_cache !== 'object') parsed.mu_cache = {};
+    return parsed;
+  } catch (e) {
+    return { pending: {}, seen_hashes: [], mu_cache: {}, last_run: 0 };
+  }
+}
+
+async function saveNewsData(env, newsData) {
+  await fetch('https://api.github.com/gists/' + env.GIST_ID, {
+    method: 'PATCH',
+    headers: {
+      'Authorization': 'token ' + env.GIST_TOKEN,
+      'Accept': 'application/vnd.github+json',
+      'User-Agent': 'manga-bot',
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      files: { [NEWS_FILE]: { content: JSON.stringify(newsData, null, 2) } },
+    }),
+  });
+}
+
 async function sendMessage(env, chatId, text, markup, parseMode, replyToId) {
   const payload = { chat_id: String(chatId), text: text, disable_web_page_preview: true };
   if (markup) payload.reply_markup = markup;
@@ -1756,6 +1855,29 @@ async function triggerDownloadWorkflow(env, payload) {
           source_cache_key: payload.sourceCacheKey || '',
           cleanup_msg_ids: payload.cleanupMsgIds || '',
           chapter_range: payload.chapterRange || '',
+        },
+      }),
+    }
+  );
+}
+
+async function triggerNewsWorkflow(env, payload) {
+  return await fetch(
+    'https://api.github.com/repos/' + env.GITHUB_REPO + '/actions/workflows/news.yml/dispatches',
+    {
+      method: 'POST',
+      headers: {
+        'Authorization': 'Bearer ' + env.GITHUB_ACTIONS_TOKEN,
+        'Accept': 'application/vnd.github+json',
+        'User-Agent': 'manga-bot',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        ref: 'main',
+        inputs: {
+          chat_id: String(payload.chatId || ''),
+          manual_trigger: payload.manualTrigger ? 'true' : 'false',
+          cleanup_msg_ids: payload.cleanupMsgIds || '',
         },
       }),
     }
@@ -2445,6 +2567,88 @@ async function handleCallback(cb, env) {
     } else {
       await sendMessage(env, chatId, doneReport);
     }
+    return;
+  }
+
+  if (data.startsWith('news:pub:') || data.startsWith('news:rej:')) {
+    if (!isAdmin) {
+      await answerCallback(env, cb.id, 'Not allowed.', true);
+      return;
+    }
+    const isPublish = data.startsWith('news:pub:');
+    const nid = data.slice(9).trim();
+    const newsData = await loadNewsData(env);
+    const newsItem = newsData.pending && newsData.pending[nid];
+
+    if (!newsItem) {
+      if (messageId && cb.message && cb.message.text) {
+        const keepUrl = extractButtonUrl(cb.message);
+        const keepMarkup = (keepUrl && String(keepUrl).startsWith('http'))
+          ? { inline_keyboard: [[{ text: '🔗 مشاهده منبع خبر', url: keepUrl }]] }
+          : null;
+        await editMessageText(
+          env,
+          chatId,
+          messageId,
+          cb.message.text + '\n\nℹ️ این خبر قبلاً بررسی شده است.',
+          keepMarkup
+        );
+      }
+      await answerCallback(env, cb.id, 'این خبر قبلاً منتشر یا رد شده است.');
+      return;
+    }
+
+    delete newsData.pending[nid];
+    await saveNewsData(env, newsData);
+
+    const keepUrl = newsItem.source_url || extractButtonUrl(cb.message);
+    const keepMarkup = (keepUrl && String(keepUrl).startsWith('http'))
+      ? { inline_keyboard: [[{ text: '🔗 مشاهده منبع خبر', url: keepUrl }]] }
+      : null;
+
+    if (!isPublish) {
+      if (messageId && cb.message && cb.message.text) {
+        await editMessageText(
+          env,
+          chatId,
+          messageId,
+          cb.message.text + '\n\n❌ رد شد و برای اعضا منتشر نگردید.',
+          keepMarkup
+        );
+      }
+      await answerCallback(env, cb.id, '❌ خبر رد شد');
+      return;
+    }
+
+    const state = await loadState(env);
+    ensureAccessState(state, env.ADMIN_CHAT_ID);
+    const recipients = getNewsRecipients(state, newsItem.series_key, env.ADMIN_CHAT_ID);
+    const pub = buildPublicNewsMessage(newsItem);
+
+    let okCount = 0;
+    let failCount = 0;
+    for (const uid of recipients) {
+      try {
+        const res = await sendMessage(env, uid, pub.text, pub.markup, 'HTML');
+        if (res) okCount++;
+        else failCount++;
+      } catch (e) {
+        failCount++;
+      }
+    }
+
+    const statusLine = recipients.length === 0
+      ? '\n\n✅ تایید شد (هیچ عضوی به جز ادمین اعلان این کار را فعال نداشت).'
+      : ('\n\n✅ منتشر شد (ارسال به ' + okCount + ' عضو' + (failCount > 0 ? ' • ناموفق: ' + failCount : '') + ').');
+
+    if (messageId && cb.message && cb.message.text) {
+      await editMessageText(env, chatId, messageId, cb.message.text + statusLine, keepMarkup);
+    }
+    await answerCallback(
+      env,
+      cb.id,
+      recipients.length === 0 ? '✅ تایید شد (گیرنده فعالی نبود)' : ('✅ برای ' + okCount + ' عضو منتشر شد')
+    );
     return;
   }
 
@@ -3950,6 +4154,36 @@ async function processUpdate(update, env) {
     return;
   }
 
+  if (command === '/checknews' || command === '/news') {
+    if (!isAdmin) {
+      await sendMessage(env, chatId, 'Not allowed.');
+      return;
+    }
+    if (!env.GITHUB_ACTIONS_TOKEN || !env.GITHUB_REPO) {
+      await sendMessage(env, chatId, '❌ تنظیمات GITHUB_ACTIONS_TOKEN یا GITHUB_REPO کامل نیست.');
+      return;
+    }
+    const statusMsg = await sendMessage(
+      env,
+      chatId,
+      '📰 در حال بررسی اخبار کارها (Google News + MangaUpdates + هوش مصنوعی)...\nحدود ۳۰ تا ۹۰ ثانیه صبر کن.'
+    );
+    const res = await triggerNewsWorkflow(env, {
+      chatId: chatId,
+      manualTrigger: true,
+      cleanupMsgIds: statusMsg && statusMsg.message_id ? String(statusMsg.message_id) : '',
+    });
+    if (!res.ok) {
+      await deleteMessage(env, chatId, statusMsg && statusMsg.message_id);
+      await sendMessage(
+        env,
+        chatId,
+        '❌ خطا در شروع بررسی اخبار (کد ' + res.status + ').\nمطمئن شو فایل .github/workflows/news.yml در گیت‌هاب ثبت شده باشد.'
+      );
+    }
+    return;
+  }
+
   if (command === '/extractpdf') {
     await runSerialExtract(chatId, async function () {
       const downloads = await loadDownloads(env);
@@ -4339,7 +4573,7 @@ async function processUpdate(update, env) {
     await sendMessage(env, chatId, view.text, view.markup, 'HTML');
   } else if (command === '/help') {
     let helpText = 'Commands:\n\n/menu\n/start\n/stop\n/chapters\n/searchwork\n/notify\n/stitchmenu\n/extractpdf';
-    if (isAdmin) helpText += '\n\nAdmin only:\n/admin\n/requests\n/cache\n/members\n/editwork\n/broadcast\n/add Title | URL\n/remove key\n/poster key (send as photo caption)\n/testdl URL';
+    if (isAdmin) helpText += '\n\nAdmin only:\n/admin\n/requests\n/cache\n/members\n/editwork\n/broadcast\n/checknews\n/add Title | URL\n/remove key\n/poster key (send as photo caption)\n/testdl URL';
     await sendMessage(env, chatId, helpText);
   } else if (command === '/addhelp') {
     if (!isAdmin) { await sendMessage(env, chatId, 'Not allowed.'); return; }
