@@ -34,6 +34,8 @@ STITCH_WIDTH = os.environ.get("STITCH_WIDTH", "").strip()
 SOURCE_CACHE_KEY = os.environ.get("SOURCE_CACHE_KEY", "").strip()
 CLEANUP_MSG_IDS = os.environ.get("CLEANUP_MSG_IDS", "").strip()
 CHAPTER_RANGE = os.environ.get("CHAPTER_RANGE", "").strip()
+SMART_MODE = os.environ.get("SMART_MODE", "").strip().lower() in ("1", "true", "yes")
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 
 ADMIN_ONLY = False
 
@@ -252,10 +254,13 @@ def save_downloads(data):
     r.raise_for_status()
 
 
-def send_message(chat_id, text):
+def send_message(chat_id, text, parse_mode=None):
+    payload = {"chat_id": str(chat_id), "text": text, "disable_web_page_preview": True}
+    if parse_mode:
+        payload["parse_mode"] = parse_mode
     requests.post(
         f"{TG_BASE}/sendMessage",
-        json={"chat_id": str(chat_id), "text": text},
+        json=payload,
         timeout=30,
     )
 
@@ -1712,11 +1717,1362 @@ def run_batch(use_browser, is_stitch, target_width, target_height):
         send_message(CHAT_ID, "⚠️ این چپترها پیدا یا دانلود نشدند: " + ", ".join(str(x) for x in failed_chs))
 
 
+
+# ============================================================================
+# SMART DOWNLOADER ENGINE (AI + Universal Cloudflare + Network Sniffer)
+# Activated ONLY when SMART_MODE=true (currently isolated to /testdl tests)
+# ============================================================================
+
+PREFERRED_GEMINI_MODELS = (
+    "gemini-2.5-flash",
+    "gemini-2.5-flash-lite",
+    "gemini-flash-latest",
+    "gemini-flash-lite-latest",
+    "gemini-3-flash-preview",
+)
+_SMART_GEMINI_MODELS_CACHE = None
+
+CF_CHALLENGE_TITLE_RE = re.compile(
+    r"(?:just a moment|attention required|checking your browser|security check|"
+    r"one more step|verify you are human|ddos-guard|access denied|please wait|"
+    r"are you a robot|human verification|blocked)",
+    re.I,
+)
+
+CF_CHALLENGE_HTML_RE = re.compile(
+    r"(?:challenges\.cloudflare\.com|cf-turnstile|__cf_chl_|cf-browser-verification|"
+    r"challenge-platform|turnstile/v0/api\.js|ddos-guard\.net)",
+    re.I,
+)
+
+
+def _smart_escape_html(s):
+    return (
+        str(s or "")
+        .replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace('"', "&quot;")
+    )
+
+
+def _is_valid_image_bytes(data):
+    if not data or len(data) < 3000:
+        return False
+    head = data[:32]
+    low_head = head.lstrip().lower()
+    if low_head.startswith((b"<!doctype", b"<html", b"<svg", b"<?xml", b"{", b"[")):
+        return False
+    if head.startswith(b"\xff\xd8\xff"):
+        return True
+    if head.startswith(b"\x89PNG\r\n\x1a\n"):
+        return True
+    if len(head) >= 12 and head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+        return True
+    if len(head) >= 12 and head[4:8] == b"ftyp" and any(x in head[8:16] for x in (b"avif", b"avis", b"mif1", b"heic")):
+        return True
+    if head.startswith((b"BM", b"GIF87a", b"GIF89a")):
+        return True
+    return False
+
+
+def _detect_image_ext(data, ctype="", url=""):
+    if data:
+        if data.startswith(b"\xff\xd8\xff"):
+            return ".jpg"
+        if data.startswith(b"\x89PNG\r\n\x1a\n"):
+            return ".png"
+        if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+            return ".webp"
+        if len(data) >= 12 and data[4:8] == b"ftyp":
+            return ".avif"
+    ext = MIME_EXT.get((ctype or "").split(";")[0].strip().lower())
+    if ext:
+        return ext
+    p_ext = Path(urlparse(url or "").path).suffix.lower()
+    if p_ext in (".jpg", ".jpeg", ".png", ".webp", ".avif"):
+        return ".jpg" if p_ext == ".jpeg" else p_ext
+    return ".jpg"
+
+
+def _strip_json_fences(raw_text):
+    s = str(raw_text or "").strip()
+    if s.startswith("```"):
+        s = re.sub(r"^```(?:json)?\s*", "", s, flags=re.I)
+        s = re.sub(r"\s*```$", "", s)
+    return s.strip()
+
+
+def _parse_gemini_error(resp):
+    try:
+        err = resp.json().get("error") or {}
+        msg = str(err.get("message") or "").strip()
+        if msg:
+            return f"HTTP {resp.status_code} ({msg[:70]})"
+    except Exception:
+        pass
+    return f"HTTP {resp.status_code}"
+
+
+def _discover_gemini_models():
+    global _SMART_GEMINI_MODELS_CACHE
+    if _SMART_GEMINI_MODELS_CACHE is not None:
+        return _SMART_GEMINI_MODELS_CACHE
+
+    if not GEMINI_API_KEY:
+        _SMART_GEMINI_MODELS_CACHE = ([], "کلید GEMINI_API_KEY تنظیم نشده")
+        return _SMART_GEMINI_MODELS_CACHE
+
+    discovered = []
+    api_err = ""
+    try:
+        r = requests.get(
+            "https://generativelanguage.googleapis.com/v1beta/models",
+            params={"key": GEMINI_API_KEY, "pageSize": 100},
+            timeout=20,
+        )
+        if r.status_code == 200:
+            models = r.json().get("models") or []
+            skip_tokens = ("embedding", "imagen", "veo", "tts", "audio", "image", "robotics", "computer-use", "live", "gemma")
+            available = []
+            for m in models:
+                if not isinstance(m, dict):
+                    continue
+                if "generateContent" not in (m.get("supportedGenerationMethods") or []):
+                    continue
+                name = str(m.get("name") or "").replace("models/", "").strip()
+                low = name.lower()
+                if not name or not low.startswith("gemini"):
+                    continue
+                if any(tok in low for tok in skip_tokens):
+                    continue
+                available.append(name)
+
+            for pref in PREFERRED_GEMINI_MODELS:
+                if pref in available and pref not in discovered:
+                    discovered.append(pref)
+
+            def _rank(name):
+                low = name.lower()
+                mv = re.search(r"gemini-(\d+(?:\.\d+)?)", low)
+                ver = float(mv.group(1)) if mv else 0.0
+                is_flash = 1 if "flash" in low else 0
+                is_stable = 0 if any(x in low for x in ("exp", "preview", "thinking")) else 1
+                is_lite = 0 if "lite" in low else 1
+                return (is_flash, ver, is_stable, is_lite, name)
+
+            extras = [n for n in available if n not in discovered and "flash" in n.lower()]
+            extras.sort(key=_rank, reverse=True)
+            discovered.extend(extras[:4])
+            if not discovered and available:
+                available.sort(key=_rank, reverse=True)
+                discovered.extend(available[:3])
+        else:
+            api_err = _parse_gemini_error(r)
+    except Exception as e:
+        api_err = str(e)[:70]
+
+    if not discovered and not api_err:
+        discovered = list(PREFERRED_GEMINI_MODELS)
+
+    _SMART_GEMINI_MODELS_CACHE = (discovered, api_err)
+    return _SMART_GEMINI_MODELS_CACHE
+
+
+def _extract_gemini_text(data):
+    cands = data.get("candidates") or []
+    if not cands:
+        return ""
+    parts = (cands[0].get("content") or {}).get("parts") or []
+    texts = [p.get("text", "") for p in parts if isinstance(p, dict) and p.get("text") and not p.get("thought")]
+    if texts:
+        return "".join(texts).strip()
+    fallback = [p.get("text", "") for p in parts if isinstance(p, dict) and p.get("text")]
+    return "".join(fallback).strip()
+
+
+def _call_gemini_json(prompt_text, image_jpeg_bytes=None):
+    """Calls Gemini Flash and returns (parsed_json_or_None, model_name, err_str)."""
+    models, list_err = _discover_gemini_models()
+    if not models:
+        return None, "", list_err or "مدل فعالی پیدا نشد"
+
+    parts = [{"text": prompt_text}]
+    if image_jpeg_bytes:
+        parts.append({
+            "inline_data": {
+                "mime_type": "image/jpeg",
+                "data": base64.b64encode(image_jpeg_bytes).decode("ascii"),
+            }
+        })
+
+    body = {
+        "contents": [{"parts": parts}],
+        "generationConfig": {
+            "temperature": 0.1,
+            "responseMimeType": "application/json",
+        },
+    }
+
+    errors = []
+    for model in models[:4]:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+        try:
+            r = requests.post(url, params={"key": GEMINI_API_KEY}, json=body, timeout=45)
+            if r.status_code == 200:
+                txt = _extract_gemini_text(r.json())
+                if txt:
+                    try:
+                        parsed = json.loads(_strip_json_fences(txt))
+                        return parsed, model, ""
+                    except Exception as je:
+                        errors.append(f"{model}: JSON err ({str(je)[:30]})")
+                        continue
+                errors.append(f"{model}: empty")
+            else:
+                err_s = _parse_gemini_error(r)
+                errors.append(f"{model} {err_s}")
+                print(f"[smart-ai] {model} {err_s}")
+                if r.status_code in (400, 401, 403) and "api key" in r.text.lower():
+                    break
+        except Exception as e:
+            errors.append(f"{model}: {str(e)[:45]}")
+            print(f"[smart-ai] {model} error: {e}")
+
+    return None, "", " | ".join(errors[:2]) or "پاسخی از Gemini دریافت نشد"
+
+
+def smart_extract_candidates_from_html(html_text, base_url):
+    """Broadly extracts candidate chapter images from scripts, JSON payloads, and DOM."""
+    candidates = []
+    seen = set()
+
+    def add_cand(raw_url, source_tag, container="", alt="", in_link=False):
+        u = (raw_url or "").strip()
+        if not u or u.startswith(("data:", "javascript:", "#")):
+            return
+        if u.startswith("//"):
+            u = "https:" + u
+        full = urljoin(base_url, u)
+        if not full.startswith("http"):
+            return
+        if full in seen:
+            return
+        seen.add(full)
+        candidates.append({
+            "url": full,
+            "kind": "img",
+            "source": source_tag,
+            "container": container[:80],
+            "alt": (alt or "")[:80],
+            "in_link": bool(in_link),
+            "w": 0,
+            "h": 0,
+            "y": 0,
+        })
+
+    unescaped = html_text.replace('\\"', '"').replace("\\/", "/")
+
+    # 1. MangaStream / Themesia ts_reader.run({... "images":[...] ...})
+    for m in re.finditer(r"ts_reader\.run\s*\(\s*(\{.*?\})\s*\)", unescaped, re.S):
+        try:
+            obj = json.loads(m.group(1))
+            for src_item in (obj.get("sources") or []):
+                for u in (src_item.get("images") or []):
+                    if isinstance(u, str):
+                        add_cand(u, "ts_reader", "ts_reader")
+        except Exception:
+            pass
+
+    # 2. chapter_preloaded_images / images array in scripts
+    for m in re.finditer(
+        r"(?:chapter_preloaded_images|chapter_images|pages|images)\s*[:=]\s*(\[\s*\"https?://[^\]]+\])",
+        unescaped,
+        re.S | re.I,
+    ):
+        try:
+            arr = json.loads(m.group(1))
+            if isinstance(arr, list) and len(arr) >= 2:
+                for u in arr:
+                    if isinstance(u, str):
+                        add_cand(u, "script_array", "script_array")
+        except Exception:
+            pass
+
+    # 3. Standard JSON pages extractor
+    for u in extract_json_pages(html_text):
+        add_cand(u, "json_pages", "json_pages")
+
+    # 4. DOM images (including noscript & extended lazy attributes)
+    soup = BeautifulSoup(html_text, "html.parser")
+    page_title = soup.title.get_text(" ", strip=True) if soup.title else ""
+
+    for noscript in soup.find_all("noscript"):
+        try:
+            ns_soup = BeautifulSoup(noscript.decode_contents(), "html.parser")
+            for img in ns_soup.find_all("img"):
+                for attr in ("data-src", "data-lazy-src", "data-original", "src"):
+                    val = (img.get(attr) or "").strip()
+                    if val and not val.startswith("data:"):
+                        add_cand(val, "noscript", "noscript", img.get("alt") or "", False)
+                        break
+        except Exception:
+            pass
+
+    lazy_attrs = (
+        "data-src", "data-lazy-src", "data-original", "data-src-url",
+        "data-url", "data-image", "data-full-url", "data-echo",
+        "data-cfsrc", "src",
+    )
+
+    for img in soup.find_all("img"):
+        picked = ""
+        for attr in lazy_attrs:
+            val = (img.get(attr) or "").strip()
+            if val and not val.startswith("data:"):
+                picked = val
+                break
+        if not picked:
+            srcset = (img.get("srcset") or img.get("data-srcset") or "").strip()
+            if srcset:
+                first_part = srcset.split(",")[-1].strip().split()[0]
+                if first_part and not first_part.startswith("data:"):
+                    picked = first_part
+        if not picked:
+            continue
+
+        # Build concise container path hint (nearest 2 ancestors with id/class)
+        hints = []
+        p = img.parent
+        for _ in range(4):
+            if not p or not getattr(p, "name", None):
+                break
+            tag_h = p.name
+            if p.get("id"):
+                tag_h += "#" + str(p.get("id"))[:25]
+            cls = p.get("class")
+            if isinstance(cls, list) and cls:
+                tag_h += "." + ".".join(str(c)[:18] for c in cls[:2])
+            if "#" in tag_h or "." in tag_h or tag_h in ("main", "article", "header", "footer", "nav", "aside"):
+                hints.append(tag_h)
+            if len(hints) >= 2:
+                break
+            p = p.parent
+
+        in_link = bool(img.find_parent("a"))
+        add_cand(picked, "dom", " < ".join(hints), img.get("alt") or "", in_link)
+
+    # 5. Regex sweep inside <script> tags if very few candidates found
+    if len(candidates) < 4:
+        for sc in soup.find_all("script"):
+            stxt = sc.string or sc.get_text() or ""
+            if len(stxt) < 40:
+                continue
+            stxt_u = stxt.replace("\\/", "/")
+            for m in re.finditer(r"https?://[^\s\"'<>\\]+\.(?:webp|jpe?g|png|avif)(?:\?[^\s\"'<>\\]*)?", stxt_u, re.I):
+                u = m.group(0)
+                if not BAD_URL_RE.search(u):
+                    add_cand(u, "script_regex", "script")
+
+    return page_title, candidates
+
+
+def ai_select_chapter_images(page_url, page_title, candidates):
+    """
+    Uses Gemini to identify the real manga/manhwa chapter pages in reading order,
+    filtering out ads, banners, logos, related covers, avatars, and credit promos.
+    Returns (selected_candidates, meta_dict, ai_status_str).
+    """
+    if not candidates:
+        return [], {}, "کاندیدی برای بررسی نبود"
+    if not GEMINI_API_KEY:
+        return [], {}, "کلید Gemini تنظیم نشده"
+
+    # Cap payload at 180 items to keep prompt fast & clean
+    capped = candidates[:180]
+    compact = []
+    for idx, c in enumerate(capped):
+        item = {
+            "i": idx,
+            "k": c.get("kind", "img"),
+            "u": (c.get("url") or "")[:220],
+            "src": c.get("source", ""),
+        }
+        if c.get("w") or c.get("h"):
+            item["wh"] = f"{c.get('w', 0)}x{c.get('h', 0)}"
+        if c.get("y"):
+            item["y"] = int(c["y"])
+        if c.get("container"):
+            item["ctx"] = c["container"][:65]
+        if c.get("alt"):
+            item["alt"] = c["alt"][:50]
+        if c.get("in_link"):
+            item["link"] = True
+        if c.get("captured"):
+            item["net"] = True
+        compact.append(item)
+
+    prompt = (
+        "You are an expert manga/manhwa chapter image extractor.\n"
+        "Given a webpage URL, page title, and a list of candidate images/canvases found on the page, "
+        "select ONLY the actual sequential chapter pages in reading order.\n\n"
+        "STRICT RULES:\n"
+        "1. EXCLUDE site logos, navigation icons, comment avatars, ads, popups, banners, "
+        "related/recommended manga cover thumbnails, footer images, Discord/Patreon/recruitment promo banners, "
+        "and tiny UI graphics.\n"
+        "2. Notice URL patterns (shared CDN/chapter folder, numbered filenames), container hints (ctx), "
+        "dimensions (wh — chapter pages are usually >= 400px wide and consistent in width/folder), "
+        "vertical reading position (y), and whether it's wrapped in a link (link=true often indicates ads/related covers, "
+        "unless the whole reader wraps pages in links).\n"
+        "3. Preserve exact reading order (top-to-bottom / page 1 to N).\n"
+        "4. If this page clearly contains NO chapter pages (e.g. Cloudflare challenge, 404, login/paywall, series index), "
+        "return an empty 'indices' array and explain why in 'note_fa' (short Persian).\n"
+        "5. Also extract clean 'series_title' and 'chapter_label' (e.g. 'Chapter 45') from the page title/URL if identifiable.\n\n"
+        "Return ONLY JSON:\n"
+        '{"indices": [0, 1, 2], "series_title": "...", "chapter_label": "...", "removed_noise": 5, "note_fa": "..."}\n\n'
+        f"Page URL: {page_url}\n"
+        f"Page Title: {page_title[:160]}\n"
+        f"Candidates ({len(compact)}):\n"
+        + json.dumps(compact, ensure_ascii=False)
+    )
+
+    parsed, model, err = _call_gemini_json(prompt)
+    if not isinstance(parsed, dict):
+        return [], {}, f"خطا ({err})"
+
+    raw_indices = parsed.get("indices")
+    if not isinstance(raw_indices, list):
+        return [], {}, f"خروجی نامعتبر ({model})"
+
+    selected = []
+    used = set()
+    for idx in raw_indices:
+        if isinstance(idx, int) and 0 <= idx < len(capped) and idx not in used:
+            used.add(idx)
+            selected.append(capped[idx])
+
+    meta = {
+        "series_title": str(parsed.get("series_title") or "").strip(),
+        "chapter_label": str(parsed.get("chapter_label") or "").strip(),
+        "note_fa": str(parsed.get("note_fa") or "").strip(),
+        "model": model,
+    }
+    return selected, meta, f"متصل ✅ ({model})"
+
+
+def ai_find_action_to_unblock(page_url, page_title, text_snippet, clickables):
+    """Asks Gemini if clicking a visible button/link (age gate, 'Read', 'Long Strip', etc.) will reveal the chapter."""
+    if not GEMINI_API_KEY or not clickables:
+        return None, ""
+    prompt = (
+        "A manga/manhwa chapter page currently shows almost no chapter images.\n"
+        "Review the page title, visible text snippet, and clickable elements below.\n"
+        "If clicking ONE button/link (such as Age Verification 'I am 18+'/'Confirm', "
+        "Cookie Accept blocking overlay, 'Continue to Chapter', 'Load All Pages', or 'Long Strip' mode) "
+        "would reveal the chapter pages, return its 'id'.\n"
+        "Do NOT click login/signup/paywall/external ad links.\n"
+        'Return ONLY JSON: {"click_id": 3, "reason": "..."} or {"click_id": null, "reason": "..."}.\n\n'
+        f"URL: {page_url}\n"
+        f"Title: {page_title[:140]}\n"
+        f"Visible text: {text_snippet[:500]}\n"
+        f"Clickables: {json.dumps(clickables[:40], ensure_ascii=False)}"
+    )
+    parsed, model, _ = _call_gemini_json(prompt)
+    if isinstance(parsed, dict) and isinstance(parsed.get("click_id"), int):
+        return parsed["click_id"], str(parsed.get("reason") or "")
+    return None, ""
+
+
+def ai_diagnose_failure(page_url, page_title, visible_text, screenshot_bytes=None):
+    """Uses Gemini (multimodal if screenshot is available) to give a clear Persian explanation of why download failed."""
+    if not GEMINI_API_KEY:
+        return ""
+    prompt = (
+        "This manga/manhwa chapter download failed to extract chapter images.\n"
+        "Look at the page title, visible text, and attached screenshot (if any) and diagnose the EXACT reason "
+        "in 1 short, clear Persian sentence (max 140 chars). Examples:\n"
+        "- صفحه پشت کلودفلر (Turnstile) قفل ماند و روی آی‌پی سرور باز نشد.\n"
+        "- این چپتر پولی است یا برای مشاهده نیاز به ورود به حساب کاربری دارد.\n"
+        "- صفحه خطای ۴۰۴ دارد یا این چپتر حذف شده است.\n"
+        "- سایت از نمایشگر رمزنگاری‌شده یا دسترسی محدود منطقه‌ای استفاده می‌کند.\n\n"
+        'Return ONLY JSON: {"diagnosis_fa": "..."}\n\n'
+        f"URL: {page_url}\n"
+        f"Title: {page_title[:140]}\n"
+        f"Text: {visible_text[:600]}"
+    )
+    parsed, _, _ = _call_gemini_json(prompt, image_jpeg_bytes=screenshot_bytes)
+    if isinstance(parsed, dict) and parsed.get("diagnosis_fa"):
+        return str(parsed["diagnosis_fa"]).strip()[:220]
+    return ""
+
+
+def _is_cf_or_blocked_page(title, html_text, status_code=200):
+    if status_code in (403, 429, 503):
+        return True
+    if CF_CHALLENGE_TITLE_RE.search(title or ""):
+        return True
+    if html_text and len(html_text) < 45000 and CF_CHALLENGE_HTML_RE.search(html_text):
+        return True
+    return False
+
+
+def smart_clear_cloudflare(page, label="page", max_attempts=8):
+    """Universal Cloudflare / Turnstile / DDoS-Guard clearance handler for ANY site."""
+    cf_seen = False
+    for attempt in range(1, max_attempts + 1):
+        try:
+            state = page.evaluate(
+                """() => {
+                    const title = document.title || '';
+                    const ctype = document.contentType || '';
+                    const bodyText = (document.body && document.body.innerText || '').slice(0, 1200);
+                    const hasTurnstile = !!document.querySelector(
+                        'iframe[src*="challenges.cloudflare.com"], iframe[src*="turnstile"], .cf-turnstile, #challenge-running, #challenge-stage'
+                    );
+                    const img = document.querySelector('img');
+                    const directImgLoaded = ctype.startsWith('image/') || !!(
+                        document.querySelectorAll('img').length === 1 && img && img.complete && img.naturalWidth >= 250
+                    );
+                    return { title, ctype, bodyText, hasTurnstile, directImgLoaded };
+                }"""
+            )
+        except Exception:
+            state = {"title": "", "ctype": "", "bodyText": "", "hasTurnstile": False, "directImgLoaded": False}
+
+        title = state.get("title") or ""
+        body_low = (state.get("bodyText") or "").lower()
+        has_turnstile = bool(state.get("hasTurnstile"))
+        is_challenge = (
+            has_turnstile
+            or bool(CF_CHALLENGE_TITLE_RE.search(title))
+            or "checking your browser" in body_low
+            or "verify you are human" in body_low
+            or "enable javascript and cookies" in body_low
+        )
+
+        if not is_challenge:
+            return cf_seen, True
+
+        cf_seen = True
+        cookie_names = [c["name"] for c in page.context.cookies()]
+        has_cf_cookie = "cf_clearance" in cookie_names
+        print(
+            f"[smart-cf][{label}] attempt {attempt}/{max_attempts}: "
+            f"title={title[:45]} turnstile={has_turnstile} cf_clearance={has_cf_cookie}"
+        )
+
+        # Wait a bit for auto-JS challenge on attempt 1 before trying clicks
+        page.wait_for_timeout(3500 if attempt == 1 else 4500)
+
+        clicked = False
+        for frame in page.frames:
+            f_url = (frame.url or "").lower()
+            if "challenges.cloudflare.com" in f_url or "turnstile" in f_url:
+                try:
+                    el = frame.frame_element()
+                    box = el.bounding_box()
+                    if box and box["width"] > 10 and box["height"] > 10:
+                        cx = box["x"] + min(30.0, box["width"] * 0.2)
+                        cy = box["y"] + box["height"] / 2.0
+                        page.mouse.move(cx - 28, cy - 12, steps=8)
+                        page.mouse.move(cx, cy, steps=12)
+                        page.wait_for_timeout(280)
+                        page.mouse.click(cx, cy)
+                        clicked = True
+                        print(f"[smart-cf][{label}] clicked Turnstile frame at ({int(cx)}, {int(cy)})")
+                        break
+                except Exception as e:
+                    print(f"[smart-cf][{label}] frame click err: {str(e)[:60]}")
+
+        if not clicked:
+            try:
+                box = page.evaluate(
+                    """() => {
+                        const sels = [
+                            'iframe[src*="challenges.cloudflare.com"]',
+                            'iframe[src*="turnstile"]',
+                            '.cf-turnstile',
+                            '#turnstile-wrapper',
+                            '#challenge-stage',
+                            'input[name="cf-turnstile-response"]',
+                        ];
+                        for (const s of sels) {
+                            const el = document.querySelector(s);
+                            if (el) {
+                                const target = el.tagName === 'INPUT' && el.parentElement ? el.parentElement : el;
+                                const r = target.getBoundingClientRect();
+                                if (r.width > 10 && r.height > 10) {
+                                    return { x: r.x, y: r.y, width: r.width, height: r.height };
+                                }
+                            }
+                        }
+                        return null;
+                    }"""
+                )
+                if box:
+                    cx = box["x"] + min(30.0, box["width"] * 0.2)
+                    cy = box["y"] + box["height"] / 2.0
+                    page.mouse.move(cx - 22, cy - 10, steps=8)
+                    page.mouse.move(cx, cy, steps=12)
+                    page.wait_for_timeout(280)
+                    page.mouse.click(cx, cy)
+                    print(f"[smart-cf][{label}] clicked Turnstile box at ({int(cx)}, {int(cy)})")
+            except Exception as e:
+                print(f"[smart-cf][{label}] box click err: {str(e)[:60]}")
+
+    # Final check after loop
+    try:
+        final_title = page.title() or ""
+        still_cf = bool(CF_CHALLENGE_TITLE_RE.search(final_title))
+    except Exception:
+        still_cf = True
+    return cf_seen, (not still_cf)
+
+
+def smart_download_images_fast(img_urls, referer, cookies=None):
+    """Multi-variant fast downloader with magic-byte validation."""
+    if not img_urls:
+        return [], ""
+
+    if "hivetoon" in urlparse(referer).netloc.lower() or "hivetoon" in img_urls[0].lower():
+        imgs = download_hivetoon_images(img_urls, referer, cookies=cookies)
+        return imgs, ("Hivetoon Direct/Proxy" if imgs else "")
+
+    parsed_ref = urlparse(referer)
+    origin = f"{parsed_ref.scheme}://{parsed_ref.netloc}"
+    base_accept = "image/avif,image/webp,image/apng,image/*,*/*;q=0.8"
+
+    variants = [
+        ("full-ref", {"Referer": referer, "Origin": origin, "Accept": base_accept, "Accept-Language": "en-US,en;q=0.9"}),
+        ("root-ref", {"Referer": origin + "/", "Accept": base_accept, "Accept-Language": "en-US,en;q=0.9"}),
+        ("no-ref", {"Accept": base_accept, "Accept-Language": "en-US,en;q=0.9"}),
+    ]
+
+    session = creq.Session(impersonate="chrome124")
+    if cookies:
+        session.cookies.update(cookies)
+
+    chosen_hdrs = None
+    chosen_label = ""
+    probe_url = img_urls[0]
+    for label, hdrs in variants:
+        try:
+            r = session.get(probe_url, headers=hdrs, timeout=20)
+            if r.status_code == 200 and _is_valid_image_bytes(r.content):
+                chosen_hdrs = hdrs
+                chosen_label = label
+                break
+        except Exception:
+            pass
+
+    if not chosen_hdrs:
+        return [], ""
+
+    downloaded = []
+    for idx, u in enumerate(img_urls, start=1):
+        content = None
+        ext = ".jpg"
+        for attempt in range(2):
+            try:
+                r = session.get(u, headers=chosen_hdrs, timeout=25)
+                if r.status_code == 200 and _is_valid_image_bytes(r.content):
+                    content = r.content
+                    ext = _detect_image_ext(content, r.headers.get("content-type", ""), u)
+                    break
+            except Exception:
+                pass
+            time.sleep(0.5)
+        if content:
+            downloaded.append((f"{idx:03d}{ext}", content))
+        elif idx >= 3 and len(downloaded) == 0:
+            break
+
+    return downloaded, f"curl_cffi ({chosen_label})"
+
+
+def smart_try_fast(url):
+    """Stage 1 of Smart Downloader: multi-fingerprint curl_cffi + broad extractor + Gemini selection."""
+    t0 = time.time()
+    report = {
+        "layer": "دریافت سریع (curl_cffi)",
+        "cf_status": "بدون چالش کلودفلر",
+        "ai_status": "نیاز نشد",
+        "cand_count": 0,
+        "selected_count": 0,
+        "dl_method": "",
+        "elapsed": 0,
+        "note_fa": "",
+    }
+
+    if is_browser_required_url(url):
+        report["note_fa"] = "این سایت به رندر مرورگر نیاز دارد."
+        return None, "", "", report, True
+
+    html_text = None
+    last_status = 0
+    cf_detected = False
+
+    for imp in ("chrome124", "chrome131"):
+        headers = dict(PAGE_HEADERS)
+        if "naver.com" in urlparse(url).netloc.lower():
+            headers["Referer"] = "https://m.comic.naver.com/"
+        try:
+            r = creq.get(url, headers=headers, impersonate=imp, timeout=25)
+            last_status = r.status_code
+            soup_head = BeautifulSoup(r.text[:4000], "html.parser")
+            t_head = soup_head.title.get_text(strip=True) if soup_head.title else ""
+            print(f"[smart-fast] imp={imp} status={r.status_code} len={len(r.text)} title={t_head[:60]}")
+            if r.status_code == 200 and not _is_cf_or_blocked_page(t_head, r.text, r.status_code):
+                html_text = r.text
+                break
+            if _is_cf_or_blocked_page(t_head, r.text, r.status_code) or r.headers.get("cf-mitigated"):
+                cf_detected = True
+        except Exception as e:
+            print(f"[smart-fast] imp={imp} error: {e}")
+
+    if not html_text:
+        report["cf_status"] = "کلودفلر/بلاک شناسایی شد → ارجاع به مرورگر مخفی" if cf_detected else f"خطای اتصال ({last_status}) → ارجاع به مرورگر"
+        return None, "", "", report, True
+
+    page_title, candidates = smart_extract_candidates_from_html(html_text, url)
+    report["cand_count"] = len(candidates)
+    print(f"[smart-fast] extracted {len(candidates)} raw candidates from HTML.")
+
+    if len(candidates) < 2:
+        return None, "", "", report, True
+
+    selected_urls = []
+    ai_title = ""
+    ai_chap = ""
+
+    # Use Gemini to intelligently separate true chapter pages from ads/banners/covers
+    if GEMINI_API_KEY:
+        sel_cands, ai_meta, ai_status = ai_select_chapter_images(url, page_title, candidates)
+        report["ai_status"] = ai_status
+        if sel_cands and len(sel_cands) >= 2:
+            selected_urls = [c["url"] for c in sel_cands]
+            ai_title = ai_meta.get("series_title") or ""
+            ai_chap = ai_meta.get("chapter_label") or ""
+            report["note_fa"] = ai_meta.get("note_fa") or ""
+        elif ai_meta.get("note_fa"):
+            report["note_fa"] = ai_meta["note_fa"]
+
+    # Deterministic fallback if Gemini didn't return pages
+    if len(selected_urls) < 2:
+        fallback = extract_json_pages(html_text) or extract_dom_images(html_text, url)
+        if len(fallback) >= 2:
+            selected_urls = fallback
+
+    report["selected_count"] = len(selected_urls)
+    if len(selected_urls) < 2:
+        return None, ai_title, ai_chap, report, True
+
+    images, dl_method = smart_download_images_fast(selected_urls, url)
+    report["dl_method"] = dl_method
+    report["elapsed"] = round(time.time() - t0, 1)
+
+    if len(images) < 2:
+        print(f"[smart-fast] fast image download got {len(images)}/{len(selected_urls)}; escalating to browser.")
+        return None, ai_title, ai_chap, report, True
+
+    return images, ai_title, ai_chap, report, False
+
+
+def _smart_scroll_page(page):
+    """Dynamic progressive scroll to trigger all lazy-loaded chapter panels."""
+    last_h = 0
+    stable_ticks = 0
+    for step in range(45):
+        info = page.evaluate(
+            """() => {
+                window.scrollBy(0, 2600);
+                const sh = document.body ? document.body.scrollHeight : 0;
+                const atBottom = (window.scrollY + window.innerHeight) >= (sh - 250);
+                return { sh, atBottom };
+            }"""
+        )
+        page.wait_for_timeout(420)
+        sh = info.get("sh") or 0
+        if info.get("atBottom"):
+            if sh == last_h:
+                stable_ticks += 1
+                if stable_ticks >= 2:
+                    break
+            else:
+                stable_ticks = 0
+                page.wait_for_timeout(700)
+        last_h = sh
+    page.wait_for_timeout(1500)
+
+
+def _smart_collect_rendered_candidates(page, captured):
+    """Collects all rendered <img>, <canvas>, and large CSS background images with geometry & DOM hints."""
+    items = page.evaluate(
+        """() => {
+            const out = [];
+            const seenUrl = new Set();
+
+            function ctxHint(el) {
+                const hints = [];
+                let p = el.parentElement;
+                for (let d = 0; d < 4 && p; d++, p = p.parentElement) {
+                    let h = p.tagName.toLowerCase();
+                    if (p.id) h += '#' + p.id.slice(0, 25);
+                    if (p.className && typeof p.className === 'string') {
+                        const cls = p.className.trim().split(/\\s+/).filter(Boolean).slice(0, 2);
+                        if (cls.length) h += '.' + cls.map(c => c.slice(0, 18)).join('.');
+                    }
+                    if (h.includes('#') || h.includes('.') || ['main','article','header','footer','nav','aside'].includes(h)) {
+                        hints.push(h);
+                    }
+                    if (hints.length >= 2) break;
+                }
+                return hints.join(' < ');
+            }
+
+            // 1. All <img> elements
+            const imgs = Array.from(document.querySelectorAll('img'));
+            imgs.forEach((img, domIdx) => {
+                const src = img.currentSrc || img.src || img.getAttribute('data-src') ||
+                            img.getAttribute('data-lazy-src') || img.getAttribute('data-original') || '';
+                if (!src || src.startsWith('data:image/svg') || src.startsWith('data:image/gif')) return;
+                const rect = img.getBoundingClientRect();
+                const nw = img.naturalWidth || 0;
+                const nh = img.naturalHeight || 0;
+                const rw = Math.round(rect.width || 0);
+                const rh = Math.round(rect.height || 0);
+                const w = nw || rw;
+                const h = nh || rh;
+                if (w > 0 && w < 180 && h > 0 && h < 180) return;
+                if (seenUrl.has(src)) return;
+                seenUrl.add(src);
+                out.push({
+                    kind: 'img',
+                    dom_idx: domIdx,
+                    url: src,
+                    w,
+                    h,
+                    y: Math.round(rect.top + window.scrollY),
+                    alt: (img.alt || '').slice(0, 60),
+                    container: ctxHint(img),
+                    in_link: !!img.closest('a'),
+                    loaded: !!(img.complete && nw >= 200),
+                    source: 'browser_dom',
+                });
+            });
+
+            // 2. All large <canvas> elements
+            const canvases = Array.from(document.querySelectorAll('canvas'));
+            canvases.forEach((cv, cIdx) => {
+                const rect = cv.getBoundingClientRect();
+                const w = cv.width || Math.round(rect.width || 0);
+                const h = cv.height || Math.round(rect.height || 0);
+                if (w < 250 || h < 200) return;
+                out.push({
+                    kind: 'canvas',
+                    dom_idx: cIdx,
+                    url: 'canvas://' + cIdx,
+                    w,
+                    h,
+                    y: Math.round(rect.top + window.scrollY),
+                    alt: '',
+                    container: ctxHint(cv),
+                    in_link: !!cv.closest('a'),
+                    loaded: true,
+                    source: 'browser_canvas',
+                });
+            });
+
+            out.sort((a, b) => (a.y || 0) - (b.y || 0));
+            return out;
+        }"""
+    )
+
+    for it in items:
+        u = it.get("url") or ""
+        it["captured"] = u in captured
+    return items
+
+
+def _smart_collect_clickables(page):
+    try:
+        return page.evaluate(
+            """() => {
+                const els = Array.from(document.querySelectorAll('button, a, [role="button"], input[type="button"], input[type="submit"]'));
+                const out = [];
+                let id = 0;
+                for (const el of els) {
+                    const r = el.getBoundingClientRect();
+                    if (r.width < 20 || r.height < 16) continue;
+                    const txt = (el.innerText || el.value || el.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim();
+                    if (!txt || txt.length > 60) continue;
+                    el.setAttribute('data-smart-cid', String(id));
+                    out.push({ id, text: txt, tag: el.tagName.toLowerCase(), y: Math.round(r.top) });
+                    id++;
+                    if (out.length >= 40) break;
+                }
+                return out;
+            }"""
+        )
+    except Exception:
+        return []
+
+
+def _smart_fetch_in_page(page, img_url):
+    try:
+        res = page.evaluate(
+            """async (u) => {
+                try {
+                    const r = await fetch(u, { credentials: 'include', cache: 'no-store' });
+                    const ctype = (r.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+                    if (!r.ok) return { ok: false, status: r.status, ctype };
+                    const buf = await r.arrayBuffer();
+                    if (buf.byteLength < 3000) return { ok: false, status: r.status, size: buf.byteLength };
+                    const bytes = new Uint8Array(buf);
+                    let bin = '';
+                    const chunk = 0x4000;
+                    for (let i = 0; i < bytes.length; i += chunk) {
+                        bin += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+                    }
+                    return { ok: true, ctype, b64: btoa(bin) };
+                } catch (e) {
+                    return { ok: false, err: String(e) };
+                }
+            }""",
+            img_url,
+        )
+        if res and res.get("ok") and res.get("b64"):
+            body = base64.b64decode(res["b64"])
+            if _is_valid_image_bytes(body):
+                return body, res.get("ctype") or ""
+    except Exception:
+        pass
+    return None, ""
+
+
+def smart_run_browser(url):
+    """Stage 2 of Smart Downloader: Camoufox (+Xvfb headed) + Universal CF Solver + AI Navigation + Sniffer + Gemini."""
+    from camoufox.sync_api import Camoufox
+
+    t0 = time.time()
+    use_headed = bool(os.environ.get("DISPLAY"))
+    report = {
+        "layer": "مرورگر مخفی Camoufox (Xvfb)" if use_headed else "مرورگر مخفی Camoufox (Headless)",
+        "cf_status": "بدون چالش کلودفلر",
+        "ai_status": "نیاز نشد",
+        "cand_count": 0,
+        "selected_count": 0,
+        "dl_method": "",
+        "elapsed": 0,
+        "note_fa": "",
+    }
+
+    camo_kwargs = {"headless": (False if use_headed else True), "geoip": True}
+    if use_headed:
+        camo_kwargs["humanize"] = True
+
+    try:
+        ctx_mgr = Camoufox(**camo_kwargs)
+    except TypeError:
+        camo_kwargs.pop("humanize", None)
+        ctx_mgr = Camoufox(**camo_kwargs)
+
+    with ctx_mgr as browser:
+        page = browser.new_page()
+        captured = {}
+
+        def handle_response(resp):
+            try:
+                if resp.status == 200:
+                    ctype = (resp.headers.get("content-type") or "").split(";")[0].strip().lower()
+                    if ctype.startswith("image/") or IMG_EXT_RE.search(resp.url) or "octet-stream" in ctype:
+                        body = resp.body()
+                        if _is_valid_image_bytes(body):
+                            captured[resp.url] = (ctype, body)
+                            req_url = getattr(resp.request, "url", None)
+                            if req_url and req_url != resp.url:
+                                captured[req_url] = (ctype, body)
+            except Exception:
+                pass
+
+        page.on("response", handle_response)
+        try:
+            # Special MangaFire rendered canvas handler
+            if is_browser_required_url(url):
+                _, _, _, mf_imgs = extract_mangafire_on_page(page, url, captured)
+                report["selected_count"] = len(mf_imgs)
+                report["dl_method"] = "رندر مرورگر (MangaFire)"
+                report["elapsed"] = round(time.time() - t0, 1)
+                return mf_imgs, "", "", report
+
+            safe_goto(page, url, timeout=60000)
+            page.wait_for_timeout(3000)
+
+            cf_seen, cf_passed = smart_clear_cloudflare(page, label="main", max_attempts=8)
+            if cf_seen:
+                report["cf_status"] = "عبور موفق از کلودفلر ✅" if cf_passed else "قفل روی کلودفلر / Turnstile ❌"
+
+            _smart_scroll_page(page)
+            cur_url = page.url or url
+            page_title = page.title() or ""
+            rendered_cands = _smart_collect_rendered_candidates(page, captured)
+
+            # AI-assisted interaction if page looks blocked by an age gate / overlay / mode button
+            if len(rendered_cands) < 2 and cf_passed and GEMINI_API_KEY:
+                clickables = _smart_collect_clickables(page)
+                try:
+                    vis_txt = page.evaluate("() => (document.body && document.body.innerText || '').slice(0, 800)")
+                except Exception:
+                    vis_txt = ""
+                click_id, reason = ai_find_action_to_unblock(cur_url, page_title, vis_txt, clickables)
+                if click_id is not None:
+                    print(f"[smart-ai] clicking element #{click_id} ({reason})")
+                    try:
+                        page.locator(f'[data-smart-cid="{click_id}"]').first.click(timeout=5000)
+                        page.wait_for_timeout(3500)
+                        _smart_scroll_page(page)
+                        cur_url = page.url or cur_url
+                        page_title = page.title() or page_title
+                        rendered_cands = _smart_collect_rendered_candidates(page, captured)
+                        report["note_fa"] = f"تعامل هوشمند انجام شد ({reason[:60]})"
+                    except Exception as ce:
+                        print(f"[smart-ai] click failed: {ce}")
+
+            # Merge HTML/script candidates if rendered DOM had few loaded images
+            html_content = page.content()
+            if len(rendered_cands) < 4:
+                _, html_cands = smart_extract_candidates_from_html(html_content, cur_url)
+                existing_urls = {c.get("url") for c in rendered_cands}
+                for hc in html_cands:
+                    if hc["url"] not in existing_urls:
+                        hc["captured"] = hc["url"] in captured
+                        rendered_cands.append(hc)
+                        existing_urls.add(hc["url"])
+
+            # Also include any large captured network images missed by DOM (e.g. shadow DOM / WebGL)
+            existing_urls = {c.get("url") for c in rendered_cands}
+            for net_url, (ctype, body) in captured.items():
+                if net_url not in existing_urls and len(body) >= 15000 and not BAD_URL_RE.search(net_url):
+                    w_px, h_px = 0, 0
+                    try:
+                        with Image.open(io.BytesIO(body)) as im:
+                            w_px, h_px = im.size
+                    except Exception:
+                        pass
+                    if w_px >= 350 or (w_px == 0 and len(body) >= 25000):
+                        rendered_cands.append({
+                            "kind": "img",
+                            "dom_idx": -1,
+                            "url": net_url,
+                            "w": w_px,
+                            "h": h_px,
+                            "y": 0,
+                            "alt": "",
+                            "container": "network_sniffer",
+                            "in_link": False,
+                            "loaded": True,
+                            "captured": True,
+                            "source": "network_sniffer",
+                        })
+                        existing_urls.add(net_url)
+
+            report["cand_count"] = len(rendered_cands)
+            print(f"[smart-browser] title={page_title[:65]} cands={len(rendered_cands)} captured={len(captured)}")
+
+            selected = []
+            ai_title = ""
+            ai_chap = ""
+
+            if len(rendered_cands) >= 2 and GEMINI_API_KEY:
+                sel_cands, ai_meta, ai_status = ai_select_chapter_images(cur_url, page_title, rendered_cands)
+                report["ai_status"] = ai_status
+                if sel_cands and len(sel_cands) >= 2:
+                    selected = sel_cands
+                    ai_title = ai_meta.get("series_title") or ""
+                    ai_chap = ai_meta.get("chapter_label") or ""
+                    if ai_meta.get("note_fa") and not report["note_fa"]:
+                        report["note_fa"] = ai_meta["note_fa"]
+                elif ai_meta.get("note_fa"):
+                    report["note_fa"] = ai_meta["note_fa"]
+
+            # Deterministic fallback if AI unavailable or returned empty
+            if len(selected) < 2:
+                wide_dom = [
+                    c for c in rendered_cands
+                    if c.get("kind") == "canvas"
+                    or (
+                        not c.get("in_link")
+                        and not BAD_URL_RE.search(c.get("url") or "")
+                        and (c.get("w", 0) >= 400 or c.get("source") in ("ts_reader", "json_pages", "script_array"))
+                    )
+                ]
+                if len(wide_dom) >= 2:
+                    img_urls_only = [c["url"] for c in wide_dom if c.get("kind") == "img"]
+                    if len(img_urls_only) >= 2:
+                        best_set = set(pick_best_cluster(img_urls_only))
+                        selected = [c for c in wide_dom if c.get("kind") == "canvas" or c["url"] in best_set]
+                    else:
+                        selected = wide_dom
+                else:
+                    fb_urls = extract_json_pages(html_content) or extract_dom_images(html_content, cur_url)
+                    selected = [{"kind": "img", "url": u, "dom_idx": -1} for u in fb_urls]
+
+            report["selected_count"] = len(selected)
+
+            if len(selected) < 2:
+                # Multimodal diagnosis on failure
+                if GEMINI_API_KEY:
+                    try:
+                        shot = page.screenshot(type="jpeg", quality=60)
+                    except Exception:
+                        shot = None
+                    try:
+                        vis_txt = page.evaluate("() => (document.body && document.body.innerText || '').slice(0, 700)")
+                    except Exception:
+                        vis_txt = ""
+                    diag = ai_diagnose_failure(cur_url, page_title, vis_txt, shot)
+                    if diag:
+                        report["note_fa"] = diag
+                report["elapsed"] = round(time.time() - t0, 1)
+                return [], ai_title, ai_chap, report
+
+            # Acquire bytes for each selected page via 5-tier strategy
+            parsed_ref = urlparse(cur_url)
+            req_headers = {
+                "Referer": cur_url,
+                "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+            }
+            if "naver.com" not in parsed_ref.netloc.lower():
+                req_headers["Origin"] = f"{parsed_ref.scheme}://{parsed_ref.netloc}"
+
+            images = []
+            methods_used = set()
+            missing_urls = []
+
+            for idx, item in enumerate(selected, start=1):
+                kind = item.get("kind", "img")
+                u = item.get("url") or ""
+
+                if kind == "canvas":
+                    c_idx = item.get("dom_idx", -1)
+                    if c_idx >= 0:
+                        loc = page.locator("canvas").nth(c_idx)
+                        try:
+                            loc.evaluate("el => el.scrollIntoView({ behavior: 'instant', block: 'center' })")
+                            page.wait_for_timeout(200)
+                        except Exception:
+                            pass
+                        res = capture_locator_image(page, loc, captured, req_headers)
+                        if res:
+                            ext, body = res
+                            images.append((f"{idx:03d}{ext}", body))
+                            methods_used.add("Canvas")
+                    continue
+
+                # Tier 1: Network sniffer cache
+                if u in captured:
+                    ctype, body = captured[u]
+                    ext = _detect_image_ext(body, ctype, u)
+                    images.append((f"{idx:03d}{ext}", body))
+                    methods_used.add("شنود شبکه")
+                    continue
+
+                # Tier 2: In-page fetch()
+                body, ctype = _smart_fetch_in_page(page, u)
+                if body:
+                    ext = _detect_image_ext(body, ctype, u)
+                    images.append((f"{idx:03d}{ext}", body))
+                    methods_used.add("Fetch مرورگر")
+                    continue
+
+                # Tier 3: Playwright context request
+                fetched = False
+                if u.startswith("http"):
+                    try:
+                        resp = page.context.request.get(u, headers=req_headers, timeout=25000)
+                        if resp.status == 200:
+                            raw = resp.body()
+                            if _is_valid_image_bytes(raw):
+                                ctype = resp.headers.get("content-type", "")
+                                ext = _detect_image_ext(raw, ctype, u)
+                                images.append((f"{idx:03d}{ext}", raw))
+                                methods_used.add("درخواست مرورگر")
+                                fetched = True
+                    except Exception:
+                        pass
+                if fetched:
+                    continue
+
+                # Tier 4: Direct element screenshot if loaded in DOM
+                dom_idx = item.get("dom_idx", -1)
+                if dom_idx >= 0 and item.get("loaded"):
+                    try:
+                        loc = page.locator("img").nth(dom_idx)
+                        loc.evaluate("el => el.scrollIntoView({ behavior: 'instant', block: 'center' })")
+                        page.wait_for_timeout(150)
+                        raw = loc.screenshot(type="jpeg", quality=92)
+                        if _is_valid_image_bytes(raw):
+                            images.append((f"{idx:03d}.jpg", raw))
+                            methods_used.add("اسکرین‌شات DOM")
+                            continue
+                    except Exception:
+                        pass
+
+                missing_urls.append((idx, u))
+
+            # Tier 5: Separate CDN host behind its own Cloudflare Turnstile (like Hivetoon storage or similar CDNs)
+            if len(images) < 2 and len(missing_urls) >= 2:
+                first_missing_url = missing_urls[0][1]
+                if first_missing_url.startswith("http"):
+                    cdn_host = urlparse(first_missing_url).netloc.lower()
+                    print(f"[smart-browser] images failed on {cdn_host}; trying direct CDN Cloudflare clearance...")
+                    try:
+                        safe_goto(page, first_missing_url, timeout=45000)
+                        cdn_cf_seen, cdn_cf_ok = smart_clear_cloudflare(page, label="cdn", max_attempts=7)
+                        if cdn_cf_seen:
+                            report["cf_status"] = "عبور موفق از کلودفلر CDN ✅" if cdn_cf_ok else "قفل روی کلودفلر CDN ❌"
+                        cdn_images = []
+                        for idx, u in missing_urls:
+                            if u in captured:
+                                ctype, body = captured[u]
+                                cdn_images.append((f"{idx:03d}{_detect_image_ext(body, ctype, u)}", body))
+                                continue
+                            body, ctype = _smart_fetch_in_page(page, u)
+                            if body:
+                                cdn_images.append((f"{idx:03d}{_detect_image_ext(body, ctype, u)}", body))
+                            elif len(cdn_images) == 0 and idx >= 3:
+                                break
+                        if len(cdn_images) >= 2:
+                            images = cdn_images
+                            methods_used.add("عبور مستقیم CDN")
+                    except Exception as e:
+                        print(f"[smart-browser] CDN clearance error: {e}")
+
+            # Tier 6: External curl_cffi with browser cookies / wsrv proxy fallback
+            if len(images) < 2 and len(missing_urls) >= 2:
+                cookies = {c["name"]: c["value"] for c in page.context.cookies()}
+                url_list = [u for _, u in missing_urls if u.startswith("http")]
+                ext_imgs, ext_m = smart_download_images_fast(url_list, cur_url, cookies=cookies)
+                if len(ext_imgs) >= 2:
+                    images = ext_imgs
+                    methods_used.add(ext_m or "curl_cffi+Cookies")
+                else:
+                    # Last resort: wsrv.nl proxy
+                    wsrv_imgs = []
+                    for idx, u in enumerate(url_list, start=1):
+                        try:
+                            r = requests.get(
+                                f"https://wsrv.nl/?url={quote(u, safe='')}&q=95",
+                                headers={"Accept": "image/*,*/*;q=0.8"},
+                                timeout=25,
+                            )
+                            if r.status_code == 200 and _is_valid_image_bytes(r.content):
+                                wsrv_imgs.append((f"{idx:03d}{_detect_image_ext(r.content, r.headers.get('content-type', ''), u)}", r.content))
+                            elif idx >= 2 and not wsrv_imgs:
+                                break
+                        except Exception:
+                            if idx >= 2 and not wsrv_imgs:
+                                break
+                    if len(wsrv_imgs) >= 2:
+                        images = wsrv_imgs
+                        methods_used.add("پروکسی wsrv")
+
+            if len(images) < 2 and GEMINI_API_KEY and not report["note_fa"]:
+                try:
+                    shot = page.screenshot(type="jpeg", quality=60)
+                except Exception:
+                    shot = None
+                try:
+                    vis_txt = page.evaluate("() => (document.body && document.body.innerText || '').slice(0, 700)")
+                except Exception:
+                    vis_txt = ""
+                diag = ai_diagnose_failure(cur_url, page_title, vis_txt, shot)
+                if diag:
+                    report["note_fa"] = diag
+
+            report["dl_method"] = " + ".join(sorted(methods_used)) if methods_used else "-"
+            report["elapsed"] = round(time.time() - t0, 1)
+            return images, ai_title, ai_chap, report
+        finally:
+            try:
+                page.remove_listener("response", handle_response)
+            except Exception:
+                pass
+            try:
+                page.close()
+            except Exception:
+                pass
+
+
+def send_smart_report(url, success, pages_count, report):
+    host = urlparse(url).netloc or url[:40]
+    header = "🧠 <b>گزارش تست دانلود هوشمند — موفق ✅</b>" if success else "🧠 <b>گزارش تست دانلود هوشمند — ناموفق ❌</b>"
+    lines = [
+        header,
+        "",
+        f"🌐 <b>سایت:</b> <code>{_smart_escape_html(host)}</code>",
+        f"🚀 <b>لایه اجرا:</b> {_smart_escape_html(report.get('layer') or '-')}",
+        f"🛡 <b>کلودفلر:</b> {_smart_escape_html(report.get('cf_status') or '-')}",
+        f"🤖 <b>هوش مصنوعی:</b> {_smart_escape_html(report.get('ai_status') or '-')}",
+        f"🔎 <b>تحلیل تصاویر:</b> {report.get('cand_count', 0)} کاندید ← {report.get('selected_count', 0)} صفحه اصلی ← <b>{pages_count} دانلودشده</b>",
+    ]
+    if report.get("dl_method"):
+        lines.append(f"📥 <b>روش دریافت:</b> {_smart_escape_html(report['dl_method'])}")
+    if report.get("elapsed"):
+        lines.append(f"⏱ <b>زمان:</b> {report['elapsed']} ثانیه")
+    if report.get("note_fa"):
+        lines.append(f"\n💬 <b>توضیح هوش مصنوعی:</b> {_smart_escape_html(report['note_fa'])}")
+    send_message(CHAT_ID, "\n".join(lines), parse_mode="HTML")
+
+
+def run_smart_download(use_browser):
+    if not CHAPTER_URL.startswith("http"):
+        delete_messages(CHAT_ID, CLEANUP_MSG_IDS)
+        send_message(CHAT_ID, "❌ لینک معتبر نیست.")
+        sys.exit(1)
+
+    if not use_browser:
+        images, ai_title, ai_chap, report, need_browser = smart_try_fast(CHAPTER_URL)
+        if need_browser or not images or len(images) < 2:
+            print(f"[smart] fast stage needs browser fallback ({report.get('cf_status')})")
+            set_github_output("need_browser", "true")
+            return
+    else:
+        images, ai_title, ai_chap, report = smart_run_browser(CHAPTER_URL)
+        if not images or len(images) < 2:
+            delete_messages(CHAT_ID, CLEANUP_MSG_IDS)
+            send_smart_report(CHAPTER_URL, False, len(images or []), report)
+            return
+
+    guessed_series, guessed_chap = guess_title_from_url(CHAPTER_URL)
+    title = SERIES_TITLE or ai_title or guessed_series
+    chap = CHAPTER_LABEL or ai_chap or guessed_chap
+
+    deliver_and_cache(
+        {},
+        CHAPTER_URL,
+        "__nocache__",
+        title,
+        chap,
+        images,
+        False,
+        0,
+        STITCH_TARGET_HEIGHT,
+    )
+    delete_messages(CHAT_ID, CLEANUP_MSG_IDS)
+    send_smart_report(CHAPTER_URL, True, len(images), report)
+    print(f"[smart] Done! Delivered {len(images)} pages for {title} - {chap}.")
+
+
 def main():
     use_browser = "--browser" in sys.argv
 
     if ADMIN_ONLY and str(CHAT_ID) != ADMIN_CHAT_ID:
         send_message(CHAT_ID, "این قابلیت فعلاً فقط برای مدیر فعال است.")
+        return
+
+    if SMART_MODE and CHAPTER_URL.startswith("http") and not CHAPTER_RANGE and not STITCH_WIDTH:
+        run_smart_download(use_browser)
         return
 
     if CHAPTER_URL.startswith("tgextract:"):
