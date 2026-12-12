@@ -9,6 +9,8 @@ const CHAPTERS_PER_PAGE = 8;
 const REQUESTS_PER_PAGE = 6;
 const CACHE_PER_PAGE = 6;
 const MEMBERS_PER_PAGE = 6;
+const EDIT_PER_PAGE = 8;
+const NOTIFY_PER_PAGE = 8;
 const MAX_STORED_REQUESTS = 50;
 const MAX_GALLERY_IMAGES = 10;
 const MAX_EXTRACT_FILES = 10;
@@ -98,6 +100,28 @@ const JOIN_REQUEST_MARKUP = {
   ],
 };
 
+const EDIT_CANCEL_MARKUP = {
+  inline_keyboard: [
+    [{ text: '❌ لغو ویرایش', callback_data: 'ed:cancel' }],
+  ],
+};
+
+const BCAST_CANCEL_MARKUP = {
+  inline_keyboard: [
+    [{ text: '❌ لغو پیام همگانی', callback_data: 'bc:cancel' }],
+  ],
+};
+
+const BCAST_CONFIRM_MARKUP = {
+  inline_keyboard: [
+    [
+      { text: '✅ تایید و ارسال', callback_data: 'bc:send' },
+      { text: '✏️ تغییر پیام', callback_data: 'bc:edit' },
+    ],
+    [{ text: '❌ لغو', callback_data: 'bc:cancel' }],
+  ],
+};
+
 const BUTTON_MAP = {
   '📌 آخرین چپترها': '/chapters',
   '🔍 جستجو در کارها': '/searchwork',
@@ -117,6 +141,9 @@ const BUTTON_MAP = {
   '📥 دانلود با لینک': '/testdlhelp',
   '🗑 مدیریت کش': '/cache',
   '👥 مدیریت اعضا': '/members',
+  '🔔 تنظیم اعلان‌ها': '/notify',
+  '✏️ ویرایش کار': '/editwork',
+  '📢 پیام همگانی': '/broadcast',
 };
 
 function mainMenuKeyboard(isAdmin) {
@@ -132,9 +159,10 @@ function mainMenuKeyboard(isAdmin) {
           { text: '📂 استخراج PDF/CBZ', style: 'primary' },
         ],
         [
+          { text: '🔔 تنظیم اعلان‌ها', style: 'primary' },
           { text: '📬 اعلان درخواست‌ها', style: 'primary' },
-          { text: '🛠 پنل مدیریت', style: 'primary' },
         ],
+        [{ text: '🛠 پنل مدیریت', style: 'primary' }],
         [{ text: '❓ راهنما' }],
       ],
       resize_keyboard: true,
@@ -150,6 +178,7 @@ function mainMenuKeyboard(isAdmin) {
       { text: '✂️ چسباندن فایل', style: 'primary' },
       { text: '📂 استخراج PDF/CBZ', style: 'primary' },
     ],
+    [{ text: '🔔 تنظیم اعلان‌ها', style: 'primary' }],
     [{ text: '❓ راهنما' }],
   ];
   return { keyboard: rows, resize_keyboard: true, is_persistent: false };
@@ -176,8 +205,12 @@ function adminMenuKeyboard() {
       { text: '➖ حذف مانگا', style: 'danger' },
     ],
     [
+      { text: '✏️ ویرایش کار', style: 'primary' },
       { text: '🖼 تنظیم پوستر', style: 'primary' },
+    ],
+    [
       { text: '📥 دانلود با لینک', style: 'primary' },
+      { text: '📢 پیام همگانی', style: 'primary' },
     ],
     [
       { text: '🗑 مدیریت کش', style: 'danger' },
@@ -565,9 +598,16 @@ function makeStartPayload(key) {
   return 'w_' + shortHash(key) + (clean ? '_' + clean : '');
 }
 
-function findSeriesByStartPayload(seriesMap, payload) {
+function findSeriesEntryByStartPayload(seriesMap, payload) {
   for (const [k, item] of Object.entries(seriesMap || {})) {
-    if (makeStartPayload(k) === payload) return item;
+    if (makeStartPayload(k) === payload) return { key: k, item: item };
+  }
+  return null;
+}
+
+function findSeriesKeyByHash(seriesMap, targetHash) {
+  for (const k of Object.keys(seriesMap || {})) {
+    if (cacheKeyHash(k) === targetHash) return k;
   }
   return null;
 }
@@ -1034,6 +1074,247 @@ function buildMembersPage(state, tab, page, adminId) {
   };
 }
 
+function getUserNotifyPrefs(state, userId) {
+  const uid = String(userId || '');
+  const subs = ((state && state.subscribers) || []).map(String);
+  const raw = state && state.user_prefs && state.user_prefs[uid];
+  const seriesMap = (state && state.series) || {};
+  const validList = Array.isArray(raw && raw.series)
+    ? Array.from(new Set(raw.series.map(String).filter(function (k) { return Boolean(seriesMap[k]); })))
+    : [];
+
+  let mode = (raw && (raw.mode === 'all' || raw.mode === 'selected' || raw.mode === 'mute'))
+    ? raw.mode
+    : (subs.includes(uid) ? 'all' : 'mute');
+
+  if (!subs.includes(uid) && mode !== 'mute') {
+    mode = 'mute';
+  }
+  return { mode: mode, series: validList };
+}
+
+function setUserNotifyPrefs(state, userId, mode, seriesList) {
+  const uid = String(userId || '');
+  if (!state.user_prefs || typeof state.user_prefs !== 'object' || Array.isArray(state.user_prefs)) {
+    state.user_prefs = {};
+  }
+  const cleanSeries = Array.from(new Set((Array.isArray(seriesList) ? seriesList : []).map(String)));
+  state.user_prefs[uid] = {
+    mode: mode,
+    series: cleanSeries,
+  };
+  const subs = (state.subscribers || []).map(String);
+  if (mode === 'mute') {
+    state.subscribers = subs.filter(function (x) { return x !== uid; });
+  } else if (!subs.includes(uid)) {
+    subs.push(uid);
+    state.subscribers = subs;
+  }
+}
+
+function getBroadcastRecipients(state, adminId) {
+  const adminStr = String(adminId || '');
+  const set = new Set();
+  const approved = (state && state.approved_users) || {};
+  Object.keys(approved).forEach(function (uid) {
+    if (uid && uid !== adminStr) set.add(String(uid));
+  });
+  ((state && state.subscribers) || []).map(String).forEach(function (uid) {
+    if (uid && uid !== adminStr) set.add(uid);
+  });
+  return Array.from(set);
+}
+
+function chapterButtonsForUser(url, state, userId, seriesKey) {
+  const base = chapterButtons(url);
+  if (seriesKey && state && userId) {
+    const prefs = getUserNotifyPrefs(state, userId);
+    const isFav = prefs.mode === 'selected' && prefs.series.includes(seriesKey);
+    base.inline_keyboard.push([
+      {
+        text: isFav ? '⭐ حذف از اعلان انتخابی' : '☆ افزودن به اعلان انتخابی',
+        callback_data: 'ntf:card:' + cacheKeyHash(seriesKey),
+      },
+    ]);
+  }
+  return base;
+}
+
+function buildNotifyPage(state, userId, page) {
+  const seriesMap = (state && state.series) || {};
+  const entries = Object.entries(seriesMap).sort(function (a, b) {
+    const tA = String((a[1] && a[1].title) || a[0]).toLowerCase();
+    const tB = String((b[1] && b[1].title) || b[0]).toLowerCase();
+    return tA.localeCompare(tB);
+  });
+  const prefs = getUserNotifyPrefs(state, userId);
+  const selectedSet = new Set(prefs.series);
+
+  let modeDesc = '🔔 <b>همه کارها</b> (اعلان همه چپترهای جدید برایت می‌آید)';
+  if (prefs.mode === 'selected') {
+    modeDesc = '⭐ <b>فقط کارهای انتخابی</b> (' + prefs.series.length + ' کار انتخاب‌شده)';
+  } else if (prefs.mode === 'mute') {
+    modeDesc = '🔕 <b>بی‌صدا</b> (هیچ اعلان چپتر جدیدی برایت نمی‌آید)';
+  }
+
+  const totalPages = Math.max(1, Math.ceil(entries.length / NOTIFY_PER_PAGE));
+  const curPage = Math.min(Math.max(1, page || 1), totalPages);
+
+  const keyboard = [
+    [
+      { text: (prefs.mode === 'all' ? '✅ ' : '🔔 ') + 'همه', callback_data: 'ntf:mode:all:' + curPage },
+      { text: (prefs.mode === 'selected' ? '✅ ' : '⭐ ') + 'انتخابی', callback_data: 'ntf:mode:selected:' + curPage },
+      { text: (prefs.mode === 'mute' ? '✅ ' : '🔕 ') + 'بی‌صدا', callback_data: 'ntf:mode:mute:' + curPage },
+    ],
+  ];
+
+  const lines = [
+    '🔔 <b>تنظیم اعلان چپترهای جدید</b>',
+    'وضعیت فعلی: ' + modeDesc,
+  ];
+
+  if (entries.length === 0) {
+    lines.push('', 'هنوز مانگایی در لیست نیست.');
+    return { text: lines.join('\n'), markup: { inline_keyboard: keyboard } };
+  }
+
+  lines.push(
+    'صفحه ' + curPage + ' از ' + totalPages + ' • با زدن روی هر کار، حالت اعلان به «انتخابی» تغییر می‌کند:'
+  );
+
+  const start = (curPage - 1) * NOTIFY_PER_PAGE;
+  const slice = entries.slice(start, start + NOTIFY_PER_PAGE);
+
+  slice.forEach(function (pair) {
+    const key = pair[0];
+    const item = pair[1] || {};
+    const title = String(item.title || key);
+    const shortTitle = title.length > 44 ? title.slice(0, 43) + '…' : title;
+    const isSel = selectedSet.has(key);
+    keyboard.push([
+      {
+        text: (isSel ? '⭐ ' : '⬜ ') + shortTitle,
+        callback_data: 'ntf:tog:' + cacheKeyHash(key) + ':' + curPage,
+      },
+    ]);
+  });
+
+  if (totalPages > 1) {
+    const navRow = [];
+    if (curPage > 1) navRow.push({ text: '◀️ قبلی', callback_data: 'ntf:p:' + (curPage - 1) });
+    navRow.push({ text: curPage + ' / ' + totalPages, callback_data: 'noop' });
+    if (curPage < totalPages) navRow.push({ text: 'بعدی ▶️', callback_data: 'ntf:p:' + (curPage + 1) });
+    keyboard.push(navRow);
+  }
+
+  if (prefs.series.length > 0) {
+    keyboard.push([{ text: '🗑 پاک کردن لیست انتخابی (' + prefs.series.length + ')', callback_data: 'ntf:clear:' + curPage }]);
+  }
+
+  return {
+    text: lines.join('\n'),
+    markup: { inline_keyboard: keyboard },
+  };
+}
+
+function buildEditListPage(seriesMap, page) {
+  const entries = Object.entries(seriesMap || {});
+  if (entries.length === 0) {
+    return { text: 'هنوز مانگایی در لیست نیست.', markup: null };
+  }
+
+  const sorted = entries.sort(function (a, b) {
+    const tA = String((a[1] && a[1].title) || a[0]).toLowerCase();
+    const tB = String((b[1] && b[1].title) || b[0]).toLowerCase();
+    return tA.localeCompare(tB);
+  });
+
+  const totalPages = Math.max(1, Math.ceil(sorted.length / EDIT_PER_PAGE));
+  const curPage = Math.min(Math.max(1, page || 1), totalPages);
+  const start = (curPage - 1) * EDIT_PER_PAGE;
+  const slice = sorted.slice(start, start + EDIT_PER_PAGE);
+
+  const lines = [
+    '✏️ <b>ویرایش کار (' + sorted.length + ' مورد)</b>',
+    'صفحه ' + curPage + ' از ' + totalPages + ' • کار مورد نظر را برای ویرایش اسم یا لینک انتخاب کن:',
+    '',
+  ];
+
+  const keyboard = [];
+  let row = [];
+  slice.forEach(function (pair, i) {
+    const key = pair[0];
+    const item = pair[1] || {};
+    const num = start + i + 1;
+    const title = escapeHtml(item.title || key);
+    let host = '';
+    try {
+      host = new URL(item.url || '').hostname.replace(/^www\./, '');
+    } catch (e) {}
+    lines.push('<b>' + num + '. ' + title + '</b>' + (host ? ' • <i>' + escapeHtml(host) + '</i>' : ''));
+
+    row.push({ text: '✏️ #' + num, callback_data: 'ed:pick:' + cacheKeyHash(key) + ':' + curPage });
+    if (row.length === 2) {
+      keyboard.push(row);
+      row = [];
+    }
+  });
+  if (row.length > 0) keyboard.push(row);
+
+  if (totalPages > 1) {
+    const navRow = [];
+    if (curPage > 1) navRow.push({ text: '◀️ قبلی', callback_data: 'edp:' + (curPage - 1) });
+    navRow.push({ text: curPage + ' / ' + totalPages, callback_data: 'noop' });
+    if (curPage < totalPages) navRow.push({ text: 'بعدی ▶️', callback_data: 'edp:' + (curPage + 1) });
+    keyboard.push(navRow);
+  }
+
+  return {
+    text: lines.join('\n'),
+    markup: { inline_keyboard: keyboard },
+  };
+}
+
+function buildEditDetailView(key, item, page) {
+  const hash = cacheKeyHash(key);
+  const title = escapeHtml((item && item.title) || key);
+  const url = escapeHtml((item && item.url) || '-');
+  const lastCh = escapeHtml((item && item.last_chapter) || '-');
+  const posterTxt = item && item.poster_file_id ? '✅ دارد' : '⬜ ندارد';
+  const text =
+    '✏️ <b>ویرایش کار</b>\n\n' +
+    '📚 <b>اسم فعلی:</b> ' + title + '\n' +
+    '🔗 <b>لینک فعلی:</b> <code>' + url + '</code>\n' +
+    '📖 <b>آخرین چپتر:</b> ' + lastCh + '\n' +
+    '🖼 <b>پوستر:</b> ' + posterTxt + '\n\n' +
+    'کدام مورد را می‌خواهی ویرایش کنی؟ (پوستر و آخرین چپتر حفظ می‌شوند)';
+  const markup = {
+    inline_keyboard: [
+      [
+        { text: '📝 تغییر اسم', callback_data: 'ed:title:' + hash + ':' + page },
+        { text: '🔗 تغییر لینک', callback_data: 'ed:url:' + hash + ':' + page },
+      ],
+      [{ text: '🔙 بازگشت به لیست', callback_data: 'edp:' + page }],
+    ],
+  };
+  return { text: text, markup: markup };
+}
+
+function buildBroadcastPreviewText(draft, recipientCount) {
+  const kindLabel = draft.kind === 'photo'
+    ? '🖼 عکس'
+    : (draft.kind === 'document' ? '📎 فایل' : '📝 متن');
+  const body = draft.kind === 'text' ? (draft.text || '') : (draft.caption || '(بدون کپشن)');
+  const shortBody = body.length > 600 ? body.slice(0, 599) + '…' : body;
+  return (
+    '📋 <b>تایید ارسال پیام همگانی</b>\n\n' +
+    '👥 <b>گیرندگان:</b> ' + recipientCount + ' عضو تاییدشده\n' +
+    '📌 <b>نوع پیام:</b> ' + kindLabel + '\n\n' +
+    '💬 <b>پیش‌نمایش:</b>\n' + escapeHtml(shortBody) + '\n\n' +
+    'آیا برای همه اعضا ارسال شود؟'
+  );
+}
+
 function buildChaptersPage(seriesMap, page, botUsername) {
   const entries = Object.entries(seriesMap || {});
   if (entries.length === 0) {
@@ -1348,10 +1629,12 @@ async function sendPhoto(env, chatId, photoId, caption, markup) {
   }
 }
 
-async function sendSeriesCard(env, chatId, item) {
+async function sendSeriesCard(env, chatId, item, state, seriesKey) {
   const targetUrl = item.last_url || item.url;
   const cardText = '📚 مشخصات کار\n\n' + (item.title || 'Manga') + '\n' + (item.last_chapter || 'Chapter');
-  const markup = targetUrl && targetUrl.startsWith('http') ? chapterButtons(targetUrl) : null;
+  const markup = targetUrl && targetUrl.startsWith('http')
+    ? chapterButtonsForUser(targetUrl, state, chatId, seriesKey)
+    : null;
   if (item.poster_file_id) {
     const sent = await sendPhoto(env, chatId, item.poster_file_id, cardText, markup);
     if (sent) return;
@@ -1813,6 +2096,7 @@ async function handleCallback(cb, env) {
     ensureAccessState(state, env.ADMIN_CHAT_ID);
     delete state.approved_users[targetId];
     delete state.join_requests[targetId];
+    if (state.user_prefs && state.user_prefs[targetId]) delete state.user_prefs[targetId];
     state.subscribers = (state.subscribers || []).map(String).filter(function (x) {
       return x !== targetId;
     });
@@ -1854,6 +2138,314 @@ async function handleCallback(cb, env) {
       stateDirty = true;
     }
     if (stateDirty) await saveState(env, accessState);
+  }
+
+  if (data.startsWith('ntf:')) {
+    const parts = data.split(':');
+    const action = parts[1] || '';
+    const state = await loadState(env);
+    ensureAccessState(state, env.ADMIN_CHAT_ID);
+    const uid = fromId || chatId;
+
+    if (action === 'p') {
+      const page = parseInt(parts[2], 10) || 1;
+      const view = buildNotifyPage(state, uid, page);
+      if (messageId) {
+        await editMessageText(env, chatId, messageId, view.text, view.markup, 'HTML');
+      }
+      await answerCallback(env, cb.id);
+      return;
+    }
+
+    if (action === 'mode') {
+      const mode = parts[2] === 'selected' ? 'selected' : (parts[2] === 'mute' ? 'mute' : 'all');
+      const page = parseInt(parts[3], 10) || 1;
+      const cur = getUserNotifyPrefs(state, uid);
+      setUserNotifyPrefs(state, uid, mode, cur.series);
+      await saveState(env, state);
+      const view = buildNotifyPage(state, uid, page);
+      if (messageId) {
+        await editMessageText(env, chatId, messageId, view.text, view.markup, 'HTML');
+      }
+      const modeToast = mode === 'all'
+        ? '🔔 اعلان همه کارها فعال شد'
+        : (mode === 'mute' ? '🔕 اعلان‌ها بی‌صدا شد' : '⭐ حالت اعلان انتخابی فعال شد');
+      await answerCallback(env, cb.id, modeToast);
+      return;
+    }
+
+    if (action === 'tog') {
+      const targetHash = parts[2] || '';
+      const page = parseInt(parts[3], 10) || 1;
+      const key = findSeriesKeyByHash(state.series || {}, targetHash);
+      if (!key) {
+        await answerCallback(env, cb.id, 'این کار دیگر در لیست نیست.', true);
+        return;
+      }
+      const cur = getUserNotifyPrefs(state, uid);
+      const set = new Set(cur.series);
+      let added = false;
+      if (set.has(key)) {
+        set.delete(key);
+      } else {
+        set.add(key);
+        added = true;
+      }
+      setUserNotifyPrefs(state, uid, 'selected', Array.from(set));
+      await saveState(env, state);
+      const view = buildNotifyPage(state, uid, page);
+      if (messageId) {
+        await editMessageText(env, chatId, messageId, view.text, view.markup, 'HTML');
+      }
+      await answerCallback(env, cb.id, added ? '⭐ به لیست اعلان انتخابی اضافه شد' : 'از لیست اعلان انتخابی حذف شد');
+      return;
+    }
+
+    if (action === 'clear') {
+      const page = parseInt(parts[2], 10) || 1;
+      setUserNotifyPrefs(state, uid, 'selected', []);
+      await saveState(env, state);
+      const view = buildNotifyPage(state, uid, page);
+      if (messageId) {
+        await editMessageText(env, chatId, messageId, view.text, view.markup, 'HTML');
+      }
+      await answerCallback(env, cb.id, '🗑 لیست انتخابی پاک شد');
+      return;
+    }
+
+    if (action === 'card') {
+      const targetHash = parts[2] || '';
+      const key = findSeriesKeyByHash(state.series || {}, targetHash);
+      if (!key) {
+        await answerCallback(env, cb.id, 'این کار دیگر در لیست نیست.', true);
+        return;
+      }
+      const cur = getUserNotifyPrefs(state, uid);
+      const set = new Set(cur.series);
+      let added = false;
+      if (cur.mode === 'selected' && set.has(key)) {
+        set.delete(key);
+      } else {
+        set.add(key);
+        added = true;
+      }
+      setUserNotifyPrefs(state, uid, 'selected', Array.from(set));
+      await saveState(env, state);
+
+      const url = extractButtonUrl(cb.message);
+      if (messageId && url) {
+        await editMessageReplyMarkup(env, chatId, messageId, chapterButtonsForUser(url, state, uid, key));
+      }
+      await answerCallback(
+        env,
+        cb.id,
+        added
+          ? '⭐ به اعلان انتخابی اضافه شد (حالت اعلان: انتخابی)'
+          : 'از اعلان انتخابی حذف شد'
+      );
+      return;
+    }
+
+    await answerCallback(env, cb.id);
+    return;
+  }
+
+  if (data.startsWith('edp:')) {
+    if (!isAdmin) {
+      await answerCallback(env, cb.id, 'Not allowed.', true);
+      return;
+    }
+    const page = parseInt(data.slice(4), 10) || 1;
+    const state = await loadState(env);
+    const view = buildEditListPage(state.series || {}, page);
+    if (messageId) {
+      await editMessageText(env, chatId, messageId, view.text, view.markup, 'HTML');
+    }
+    await answerCallback(env, cb.id);
+    return;
+  }
+
+  if (data === 'ed:cancel') {
+    if (!isAdmin) {
+      await answerCallback(env, cb.id, 'Not allowed.', true);
+      return;
+    }
+    const downloads = await loadDownloads(env);
+    if (downloads._edit_draft && downloads._edit_draft[chatId]) {
+      delete downloads._edit_draft[chatId];
+      await saveDownloads(env, downloads);
+    }
+    await deleteMessage(env, chatId, messageId);
+    await answerCallback(env, cb.id, 'لغو شد');
+    return;
+  }
+
+  if (data.startsWith('ed:pick:') || data.startsWith('ed:title:') || data.startsWith('ed:url:')) {
+    if (!isAdmin) {
+      await answerCallback(env, cb.id, 'Not allowed.', true);
+      return;
+    }
+    const parts = data.split(':');
+    const action = parts[1];
+    const targetHash = parts[2] || '';
+    const page = parseInt(parts[3], 10) || 1;
+    const state = await loadState(env);
+    const seriesMap = state.series || {};
+    const key = findSeriesKeyByHash(seriesMap, targetHash);
+
+    if (!key || !seriesMap[key]) {
+      await answerCallback(env, cb.id, 'این کار دیگر وجود ندارد.', true);
+      if (messageId) {
+        const view = buildEditListPage(seriesMap, page);
+        await editMessageText(env, chatId, messageId, view.text, view.markup, 'HTML');
+      }
+      return;
+    }
+
+    const item = seriesMap[key];
+    if (action === 'pick') {
+      const detail = buildEditDetailView(key, item, page);
+      if (messageId) {
+        await editMessageText(env, chatId, messageId, detail.text, detail.markup, 'HTML');
+      }
+      await answerCallback(env, cb.id);
+      return;
+    }
+
+    const downloads = await loadDownloads(env);
+    const now = Math.floor(Date.now() / 1000);
+    const drafts = (downloads._edit_draft && typeof downloads._edit_draft === 'object') ? downloads._edit_draft : {};
+    drafts[chatId] = {
+      key: key,
+      field: action,
+      page: page,
+      updated_at: now,
+    };
+    downloads._edit_draft = drafts;
+    if (downloads._search && downloads._search[chatId]) delete downloads._search[chatId];
+    if (downloads._worksearch && downloads._worksearch[chatId]) delete downloads._worksearch[chatId];
+    if (downloads._req_draft && downloads._req_draft[chatId]) delete downloads._req_draft[chatId];
+    if (downloads._bcast_draft && downloads._bcast_draft[chatId]) delete downloads._bcast_draft[chatId];
+    if (downloads._gallery && downloads._gallery[chatId]) delete downloads._gallery[chatId];
+    if (downloads._extract && downloads._extract[chatId]) delete downloads._extract[chatId];
+    await saveDownloads(env, downloads);
+
+    await answerCallback(env, cb.id, action === 'title' ? 'اسم جدید رو بفرست' : 'لینک جدید رو بفرست');
+    const promptMsg = action === 'title'
+      ? ('📝 <b>ویرایش اسم کار</b>\n\nاسم فعلی: ' + escapeHtml(item.title || key) + '\n\nاسم جدید را بفرست (پوستر و آخرین چپتر حفظ می‌شود):\n(لغو: /cancel)')
+      : ('🔗 <b>ویرایش لینک کار</b>\n\nکار: ' + escapeHtml(item.title || key) + '\nلینک فعلی: <code>' + escapeHtml(item.url || '-') + '</code>\n\nلینک جدید را بفرست (باید با http شروع شود؛ پوستر و آخرین چپتر حفظ می‌شود):\n(لغو: /cancel)');
+    await sendMessage(env, chatId, promptMsg, EDIT_CANCEL_MARKUP, 'HTML');
+    return;
+  }
+
+  if (data === 'bc:cancel') {
+    if (!isAdmin) {
+      await answerCallback(env, cb.id, 'Not allowed.', true);
+      return;
+    }
+    const downloads = await loadDownloads(env);
+    if (downloads._bcast_draft && downloads._bcast_draft[chatId]) {
+      delete downloads._bcast_draft[chatId];
+      await saveDownloads(env, downloads);
+    }
+    await deleteMessage(env, chatId, messageId);
+    await answerCallback(env, cb.id, 'لغو شد');
+    return;
+  }
+
+  if (data === 'bc:edit') {
+    if (!isAdmin) {
+      await answerCallback(env, cb.id, 'Not allowed.', true);
+      return;
+    }
+    const downloads = await loadDownloads(env);
+    const now = Math.floor(Date.now() / 1000);
+    const drafts = (downloads._bcast_draft && typeof downloads._bcast_draft === 'object') ? downloads._bcast_draft : {};
+    drafts[chatId] = { step: 'input', updated_at: now };
+    downloads._bcast_draft = drafts;
+    await saveDownloads(env, downloads);
+
+    if (messageId) {
+      await editMessageText(
+        env,
+        chatId,
+        messageId,
+        '📢 پیام جدید همگانی رو بفرست (متن، عکس یا فایل):\n\n(لغو: /cancel)',
+        BCAST_CANCEL_MARKUP
+      );
+    }
+    await answerCallback(env, cb.id, 'پیام جدید رو بفرست');
+    return;
+  }
+
+  if (data === 'bc:send') {
+    if (!isAdmin) {
+      await answerCallback(env, cb.id, 'Not allowed.', true);
+      return;
+    }
+    const downloads = await loadDownloads(env);
+    const draft = downloads._bcast_draft && downloads._bcast_draft[chatId];
+    const now = Math.floor(Date.now() / 1000);
+    if (!draft || draft.step !== 'confirm' || (now - (draft.updated_at || 0)) > 1800) {
+      await answerCallback(env, cb.id, 'این پیام همگانی منقضی شده. دوباره 📢 پیام همگانی را بزن.', true);
+      return;
+    }
+
+    delete downloads._bcast_draft[chatId];
+    await saveDownloads(env, downloads);
+
+    const state = await loadState(env);
+    ensureAccessState(state, env.ADMIN_CHAT_ID);
+    const recipients = getBroadcastRecipients(state, env.ADMIN_CHAT_ID);
+
+    if (recipients.length === 0) {
+      if (messageId) {
+        await editMessageText(env, chatId, messageId, '⚠️ هیچ عضو تاییدشده‌ای (به جز ادمین) برای ارسال پیام وجود ندارد.', null);
+      }
+      await answerCallback(env, cb.id, 'عضوی وجود ندارد');
+      return;
+    }
+
+    await answerCallback(env, cb.id, '📢 در حال ارسال...');
+    if (messageId) {
+      await editMessageText(env, chatId, messageId, '⏳ در حال ارسال پیام همگانی به ' + recipients.length + ' عضو...', null);
+    }
+
+    let okCount = 0;
+    let failCount = 0;
+    const prefix = '📢 پیام مدیریت:\n\n';
+
+    for (const uid of recipients) {
+      let sentOk = false;
+      try {
+        if (draft.kind === 'photo' && draft.file_id) {
+          const cap = draft.caption ? (prefix + draft.caption) : '📢 پیام مدیریت';
+          const res = await sendPhoto(env, uid, draft.file_id, cap, null);
+          sentOk = Boolean(res);
+        } else if (draft.kind === 'document' && draft.file_id) {
+          const cap = draft.caption ? (prefix + draft.caption) : '📢 پیام مدیریت';
+          sentOk = await sendDocumentById(env, uid, draft.file_id, cap, null);
+        } else {
+          const res = await sendMessage(env, uid, prefix + (draft.text || ''), null);
+          sentOk = Boolean(res);
+        }
+      } catch (e) {
+        sentOk = false;
+      }
+      if (sentOk) okCount++;
+      else failCount++;
+    }
+
+    const doneReport =
+      '✅ پیام همگانی ارسال شد.\n\n' +
+      '📬 موفق: ' + okCount + ' نفر' +
+      (failCount > 0 ? '\n⚠️ ناموفق: ' + failCount + ' نفر' : '');
+    if (messageId) {
+      await editMessageText(env, chatId, messageId, doneReport, null);
+    } else {
+      await sendMessage(env, chatId, doneReport);
+    }
+    return;
   }
 
   if (data.startsWith('cachep:')) {
@@ -2365,6 +2957,8 @@ async function handleCallback(cb, env) {
     if (downloads._worksearch && downloads._worksearch[chatId]) delete downloads._worksearch[chatId];
     if (downloads._gallery && downloads._gallery[chatId]) delete downloads._gallery[chatId];
     if (downloads._extract && downloads._extract[chatId]) delete downloads._extract[chatId];
+    if (downloads._edit_draft && downloads._edit_draft[chatId]) delete downloads._edit_draft[chatId];
+    if (downloads._bcast_draft && downloads._bcast_draft[chatId]) delete downloads._bcast_draft[chatId];
     await saveDownloads(env, downloads);
 
     await answerCallback(env, cb.id, 'چپتر مورد نظر رو مشخص کن');
@@ -2581,17 +3175,17 @@ async function handleCallback(cb, env) {
     const subKey = data.slice(3);
     const state = await loadState(env);
     const seriesMap = state.series || {};
-    let item = seriesMap[subKey];
-    if (!item) {
-      const foundKey = Object.keys(seriesMap).find(function (k) { return k.startsWith(subKey); });
-      if (foundKey) item = seriesMap[foundKey];
+    let resolvedKey = seriesMap[subKey] ? subKey : null;
+    if (!resolvedKey) {
+      resolvedKey = Object.keys(seriesMap).find(function (k) { return k.startsWith(subKey); }) || null;
     }
+    const item = resolvedKey ? seriesMap[resolvedKey] : null;
     if (!item) {
       await answerCallback(env, cb.id, 'این کار پیدا نشد.', true);
       return;
     }
     await answerCallback(env, cb.id);
-    await sendSeriesCard(env, chatId, item);
+    await sendSeriesCard(env, chatId, item, state, resolvedKey);
     return;
   }
 
@@ -2878,6 +3472,8 @@ async function handleCallback(cb, env) {
     if (downloads._req_draft && downloads._req_draft[chatId]) delete downloads._req_draft[chatId];
     if (downloads._gallery && downloads._gallery[chatId]) delete downloads._gallery[chatId];
     if (downloads._extract && downloads._extract[chatId]) delete downloads._extract[chatId];
+    if (downloads._edit_draft && downloads._edit_draft[chatId]) delete downloads._edit_draft[chatId];
+    if (downloads._bcast_draft && downloads._bcast_draft[chatId]) delete downloads._bcast_draft[chatId];
     await saveDownloads(env, downloads);
     await answerCallback(env, cb.id, 'شماره یا بازه چپتر رو بفرست');
     const maxBatch = isAdmin ? MAX_BATCH_ADMIN : MAX_BATCH_USER;
@@ -3108,6 +3704,26 @@ async function processUpdate(update, env) {
         );
         return;
       }
+
+      const pendingBcastDoc = downloads._bcast_draft && downloads._bcast_draft[chatId];
+      if (pendingBcastDoc && pendingBcastDoc.step === 'input' && (now - (pendingBcastDoc.updated_at || 0)) < 1800) {
+        const capText = (message.caption || '').trim().slice(0, 950);
+        const draft = {
+          step: 'confirm',
+          kind: 'document',
+          file_id: doc.file_id,
+          caption: capText,
+          updated_at: now,
+        };
+        downloads._bcast_draft[chatId] = draft;
+        await saveDownloads(env, downloads);
+
+        const st = await loadState(env);
+        ensureAccessState(st, env.ADMIN_CHAT_ID);
+        const rc = getBroadcastRecipients(st, env.ADMIN_CHAT_ID).length;
+        await sendMessage(env, chatId, buildBroadcastPreviewText(draft, rc), BCAST_CONFIRM_MARKUP, 'HTML');
+        return;
+      }
     }
 
     if (isExtractableDocument(doc)) {
@@ -3189,6 +3805,29 @@ async function processUpdate(update, env) {
 
   let text = (message.text || message.caption || '').trim();
   if (posterId && !text.startsWith('/')) {
+    if (isAdmin) {
+      const downloads = await loadDownloads(env);
+      const now = Math.floor(Date.now() / 1000);
+      const pendingBcastPhoto = downloads._bcast_draft && downloads._bcast_draft[chatId];
+      if (pendingBcastPhoto && pendingBcastPhoto.step === 'input' && (now - (pendingBcastPhoto.updated_at || 0)) < 1800) {
+        const capText = text.slice(0, 950);
+        const draft = {
+          step: 'confirm',
+          kind: 'photo',
+          file_id: posterId,
+          caption: capText,
+          updated_at: now,
+        };
+        downloads._bcast_draft[chatId] = draft;
+        await saveDownloads(env, downloads);
+
+        const st = await loadState(env);
+        ensureAccessState(st, env.ADMIN_CHAT_ID);
+        const rc = getBroadcastRecipients(st, env.ADMIN_CHAT_ID).length;
+        await sendMessage(env, chatId, buildBroadcastPreviewText(draft, rc), BCAST_CONFIRM_MARKUP, 'HTML');
+        return;
+      }
+    }
     await enqueueGalleryMedia(
       chatId,
       { msg_id: message.message_id, file_id: posterId, isPhoto: true },
@@ -3214,6 +3853,8 @@ async function processUpdate(update, env) {
     if (downloads._req_fulfill && downloads._req_fulfill[chatId]) { delete downloads._req_fulfill[chatId]; dirty = true; }
     if (downloads._gallery && downloads._gallery[chatId]) { delete downloads._gallery[chatId]; dirty = true; }
     if (downloads._extract && downloads._extract[chatId]) { delete downloads._extract[chatId]; dirty = true; }
+    if (downloads._edit_draft && downloads._edit_draft[chatId]) { delete downloads._edit_draft[chatId]; dirty = true; }
+    if (downloads._bcast_draft && downloads._bcast_draft[chatId]) { delete downloads._bcast_draft[chatId]; dirty = true; }
     if (dirty) await saveDownloads(env, downloads);
     await sendMessage(env, chatId, '✅ عملیات لغو شد.');
     return;
@@ -3252,6 +3893,60 @@ async function processUpdate(update, env) {
     }
     const view = buildMembersPage(st, 'auto', 1, env.ADMIN_CHAT_ID);
     await sendMessage(env, chatId, view.text, view.markup, 'HTML');
+    return;
+  }
+
+  if (command === '/notify') {
+    const st = preloadedState || await loadState(env);
+    if (ensureAccessState(st, env.ADMIN_CHAT_ID)) {
+      await saveState(env, st);
+    }
+    const view = buildNotifyPage(st, fromId, 1);
+    await sendMessage(env, chatId, view.text, view.markup, 'HTML');
+    return;
+  }
+
+  if (command === '/editwork' || command === '/edit') {
+    if (!isAdmin) {
+      await sendMessage(env, chatId, 'Not allowed.');
+      return;
+    }
+    const downloads = await loadDownloads(env);
+    let dirty = false;
+    if (downloads._edit_draft && downloads._edit_draft[chatId]) { delete downloads._edit_draft[chatId]; dirty = true; }
+    if (downloads._bcast_draft && downloads._bcast_draft[chatId]) { delete downloads._bcast_draft[chatId]; dirty = true; }
+    if (dirty) await saveDownloads(env, downloads);
+
+    const st = await loadState(env);
+    const view = buildEditListPage(st.series || {}, 1);
+    await sendMessage(env, chatId, view.text, view.markup, 'HTML');
+    return;
+  }
+
+  if (command === '/broadcast') {
+    if (!isAdmin) {
+      await sendMessage(env, chatId, 'Not allowed.');
+      return;
+    }
+    const downloads = await loadDownloads(env);
+    const now = Math.floor(Date.now() / 1000);
+    const drafts = (downloads._bcast_draft && typeof downloads._bcast_draft === 'object') ? downloads._bcast_draft : {};
+    drafts[chatId] = { step: 'input', updated_at: now };
+    downloads._bcast_draft = drafts;
+    if (downloads._search && downloads._search[chatId]) delete downloads._search[chatId];
+    if (downloads._worksearch && downloads._worksearch[chatId]) delete downloads._worksearch[chatId];
+    if (downloads._req_draft && downloads._req_draft[chatId]) delete downloads._req_draft[chatId];
+    if (downloads._edit_draft && downloads._edit_draft[chatId]) delete downloads._edit_draft[chatId];
+    if (downloads._gallery && downloads._gallery[chatId]) delete downloads._gallery[chatId];
+    if (downloads._extract && downloads._extract[chatId]) delete downloads._extract[chatId];
+    await saveDownloads(env, downloads);
+
+    await sendMessage(
+      env,
+      chatId,
+      '📢 ارسال پیام همگانی\n\nپیام مورد نظرت رو بفرست (متن، عکس با کپشن، یا فایل با کپشن).\nاین پیام پس از تایید، برای همه اعضای تاییدشده ربات ارسال می‌شود.\n\n(لغو: /cancel)',
+      BCAST_CANCEL_MARKUP
+    );
     return;
   }
 
@@ -3364,6 +4059,88 @@ async function processUpdate(update, env) {
   if (!text.startsWith('/')) {
     const downloads = await loadDownloads(env);
     const now = Math.floor(Date.now() / 1000);
+
+    if (isAdmin) {
+      const pendingBcast = downloads._bcast_draft && downloads._bcast_draft[chatId];
+      if (pendingBcast && pendingBcast.step === 'input' && (now - (pendingBcast.updated_at || 0)) < 1800) {
+        const draft = {
+          step: 'confirm',
+          kind: 'text',
+          text: text.slice(0, 3500),
+          updated_at: now,
+        };
+        downloads._bcast_draft[chatId] = draft;
+        await saveDownloads(env, downloads);
+
+        const st = await loadState(env);
+        ensureAccessState(st, env.ADMIN_CHAT_ID);
+        const rc = getBroadcastRecipients(st, env.ADMIN_CHAT_ID).length;
+        await sendMessage(env, chatId, buildBroadcastPreviewText(draft, rc), BCAST_CONFIRM_MARKUP, 'HTML');
+        return;
+      }
+
+      const pendingEdit = downloads._edit_draft && downloads._edit_draft[chatId];
+      if (pendingEdit && (now - (pendingEdit.updated_at || 0)) < 1800) {
+        const st = await loadState(env);
+        const sMap = st.series || {};
+        const item = sMap[pendingEdit.key];
+        if (!item) {
+          delete downloads._edit_draft[chatId];
+          await saveDownloads(env, downloads);
+          await sendMessage(env, chatId, '❌ این کار دیگر در لیست وجود ندارد.');
+          return;
+        }
+
+        if (pendingEdit.field === 'title') {
+          const newTitle = text.trim().slice(0, 140);
+          if (!newTitle) {
+            await sendMessage(env, chatId, '❌ اسم نمی‌تواند خالی باشد. دوباره بفرست یا /cancel بزن.');
+            return;
+          }
+          const oldTitle = item.title || pendingEdit.key;
+          item.title = newTitle;
+          await saveState(env, st);
+          delete downloads._edit_draft[chatId];
+          await saveDownloads(env, downloads);
+
+          await sendMessage(
+            env,
+            chatId,
+            '✅ اسم کار با موفقیت ویرایش شد.\n\n' +
+            'از: ' + oldTitle + '\n' +
+            'به: ' + newTitle + '\n\n' +
+            '(پوستر و آخرین چپتر حفظ شدند.)'
+          );
+          return;
+        }
+
+        if (pendingEdit.field === 'url') {
+          const newUrl = text.trim();
+          if (!/^https?:\/\//i.test(newUrl)) {
+            await sendMessage(env, chatId, '❌ لینک باید با http:// یا https:// شروع شود. دوباره بفرست یا /cancel بزن.');
+            return;
+          }
+          const oldUrl = item.url || '-';
+          item.url = newUrl;
+          delete item.method;
+          delete item.last_url;
+          item.fail_count = 0;
+          await saveState(env, st);
+          delete downloads._edit_draft[chatId];
+          await saveDownloads(env, downloads);
+
+          await sendMessage(
+            env,
+            chatId,
+            '✅ لینک کار «' + (item.title || pendingEdit.key) + '» با موفقیت ویرایش شد.\n\n' +
+            'لینک قبلی: ' + oldUrl + '\n' +
+            'لینک جدید: ' + newUrl + '\n\n' +
+            '(پوستر و آخرین چپتر حفظ شدند و روش چک روی حالت خودکار قرار گرفت.)'
+          );
+          return;
+        }
+      }
+    }
 
     const pendingReq = downloads._req_draft && downloads._req_draft[chatId];
     if (pendingReq && pendingReq.step === 'chapter' && (now - (pendingReq.updated_at || 0)) < 600) {
@@ -3513,8 +4290,9 @@ async function processUpdate(update, env) {
   if (command === '/start') {
     const startParts = text.split(/\s+/);
     const startParam = startParts.length > 1 ? startParts[1].trim() : '';
+    const existingPref = state.user_prefs && state.user_prefs[chatId];
 
-    if (!subscribers.includes(chatId)) {
+    if (!subscribers.includes(chatId) && (!existingPref || existingPref.mode !== 'mute')) {
       subscribers.push(chatId);
       state.subscribers = subscribers;
       changed = true;
@@ -3526,9 +4304,9 @@ async function processUpdate(update, env) {
         changed = false;
       }
       await deleteMessage(env, chatId, message.message_id);
-      const foundItem = findSeriesByStartPayload(seriesMap, startParam);
-      if (foundItem) {
-        await sendSeriesCard(env, chatId, foundItem);
+      const foundEntry = findSeriesEntryByStartPayload(seriesMap, startParam);
+      if (foundEntry) {
+        await sendSeriesCard(env, chatId, foundEntry.item, state, foundEntry.key);
       } else {
         await sendMessage(env, chatId, '❌ این کار پیدا نشد.');
       }
@@ -3541,6 +4319,8 @@ async function processUpdate(update, env) {
     let dirty = false;
     if (downloads._gallery && downloads._gallery[chatId]) { delete downloads._gallery[chatId]; dirty = true; }
     if (downloads._extract && downloads._extract[chatId]) { delete downloads._extract[chatId]; dirty = true; }
+    if (downloads._edit_draft && downloads._edit_draft[chatId]) { delete downloads._edit_draft[chatId]; dirty = true; }
+    if (downloads._bcast_draft && downloads._bcast_draft[chatId]) { delete downloads._bcast_draft[chatId]; dirty = true; }
     if (dirty) await saveDownloads(env, downloads);
     await sendMessage(env, chatId, '🏠 منوی اصلی\n\nچه کاری انجام بدهیم؟', mainMenuKeyboard(isAdmin));
   } else if (command === '/admin') {
@@ -3549,19 +4329,17 @@ async function processUpdate(update, env) {
   } else if (command === '/hide') {
     await sendMessage(env, chatId, 'Menu hidden. Send /menu to show it again.', { remove_keyboard: true });
   } else if (command === '/stop') {
-    if (subscribers.includes(chatId)) {
-      subscribers = subscribers.filter(function (x) { return x !== chatId; });
-      state.subscribers = subscribers;
-      changed = true;
-    }
-    await sendMessage(env, chatId, 'You are unsubscribed.');
+    const cur = getUserNotifyPrefs(state, chatId);
+    setUserNotifyPrefs(state, chatId, 'mute', cur.series);
+    changed = true;
+    await sendMessage(env, chatId, '🔕 اعلان چپترهای جدید برای شما بی‌صدا شد. هر وقت خواستی از دکمه «🔔 تنظیم اعلان‌ها» دوباره فعالش کن.');
   } else if (command === '/chapters' || command === '/list') {
     const botUsername = await getBotUsername(env);
     const view = buildChaptersPage(seriesMap, 1, botUsername);
     await sendMessage(env, chatId, view.text, view.markup, 'HTML');
   } else if (command === '/help') {
-    let helpText = 'Commands:\n\n/menu\n/start\n/stop\n/chapters\n/searchwork\n/stitchmenu\n/extractpdf';
-    if (isAdmin) helpText += '\n\nAdmin only:\n/admin\n/requests\n/cache\n/members\n/add Title | URL\n/remove key\n/poster key (send as photo caption)\n/testdl URL';
+    let helpText = 'Commands:\n\n/menu\n/start\n/stop\n/chapters\n/searchwork\n/notify\n/stitchmenu\n/extractpdf';
+    if (isAdmin) helpText += '\n\nAdmin only:\n/admin\n/requests\n/cache\n/members\n/editwork\n/broadcast\n/add Title | URL\n/remove key\n/poster key (send as photo caption)\n/testdl URL';
     await sendMessage(env, chatId, helpText);
   } else if (command === '/addhelp') {
     if (!isAdmin) { await sendMessage(env, chatId, 'Not allowed.'); return; }
@@ -3634,6 +4412,13 @@ async function processUpdate(update, env) {
     const title = seriesMap[key].title || key;
     delete seriesMap[key];
     state.series = seriesMap;
+    if (state.user_prefs && typeof state.user_prefs === 'object') {
+      Object.values(state.user_prefs).forEach(function (pref) {
+        if (pref && Array.isArray(pref.series)) {
+          pref.series = pref.series.filter(function (k) { return k !== key; });
+        }
+      });
+    }
     changed = true;
     await sendMessage(env, chatId, 'Removed.\n\nkey: ' + key + '\ntitle: ' + title);
   }
