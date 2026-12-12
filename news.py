@@ -31,7 +31,13 @@ GIST_HEADERS = {
 }
 TG_BASE = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}"
 
-GEMINI_MODELS = ("gemini-2.5-flash", "gemini-2.0-flash")
+PREFERRED_GEMINI_MODELS = (
+    "gemini-2.5-flash",
+    "gemini-2.5-flash-lite",
+    "gemini-flash-latest",
+    "gemini-flash-lite-latest",
+    "gemini-3-flash-preview",
+)
 MU_CACHE_VERSION = 2
 MAX_NEWS_AGE_SEC = 7 * 86400
 MAX_SEEN_HASHES = 1500
@@ -593,12 +599,114 @@ def strip_json_fences(raw_text):
     return s.strip()
 
 
+_DISCOVERED_MODELS_CACHE = None
+
+
+def parse_gemini_error(resp):
+    try:
+        err = resp.json().get("error") or {}
+        msg = norm(err.get("message") or "")
+        if msg:
+            return f"HTTP {resp.status_code} ({msg[:75]})"
+    except Exception:
+        pass
+    return f"HTTP {resp.status_code}"
+
+
+def discover_gemini_models():
+    """Queries Gemini API for active text Flash models so retired model names never cause 404."""
+    global _DISCOVERED_MODELS_CACHE
+    if _DISCOVERED_MODELS_CACHE is not None:
+        return _DISCOVERED_MODELS_CACHE
+
+    discovered = []
+    api_err = ""
+    try:
+        r = requests.get(
+            "https://generativelanguage.googleapis.com/v1beta/models",
+            params={"key": GEMINI_API_KEY, "pageSize": 100},
+            timeout=25,
+        )
+        if r.status_code == 200:
+            models = r.json().get("models") or []
+            skip_tokens = ("embedding", "imagen", "veo", "tts", "audio", "image", "robotics", "computer-use", "live", "gemma")
+            available = []
+            for m in models:
+                if not isinstance(m, dict):
+                    continue
+                methods = m.get("supportedGenerationMethods") or []
+                if "generateContent" not in methods:
+                    continue
+                name = str(m.get("name") or "").replace("models/", "").strip()
+                low = name.lower()
+                if not name or not low.startswith("gemini"):
+                    continue
+                if any(tok in low for tok in skip_tokens):
+                    continue
+                available.append(name)
+
+            # 1. Preferred models that actually exist on this key
+            for pref in PREFERRED_GEMINI_MODELS:
+                if pref in available and pref not in discovered:
+                    discovered.append(pref)
+
+            # 2. Other active flash models (newest version first, stable before preview/exp)
+            def model_sort_key(name):
+                low = name.lower()
+                m_ver = re.search(r"gemini-(\d+(?:\.\d+)?)", low)
+                ver = float(m_ver.group(1)) if m_ver else 0.0
+                is_flash = 1 if "flash" in low else 0
+                is_stable = 0 if any(x in low for x in ("exp", "preview", "thinking")) else 1
+                is_lite = 0 if "lite" in low else 1
+                return (is_flash, ver, is_stable, is_lite, name)
+
+            extras = [n for n in available if n not in discovered and "flash" in n.lower()]
+            extras.sort(key=model_sort_key, reverse=True)
+            discovered.extend(extras[:4])
+
+            if not discovered and available:
+                available.sort(key=model_sort_key, reverse=True)
+                discovered.extend(available[:3])
+        else:
+            api_err = parse_gemini_error(r)
+            print(f"[gemini] list models failed: {api_err}")
+    except Exception as e:
+        api_err = str(e)[:80]
+        print(f"[gemini] list models error: {e}")
+
+    if not discovered and not api_err:
+        discovered = list(PREFERRED_GEMINI_MODELS)
+
+    _DISCOVERED_MODELS_CACHE = (discovered, api_err)
+    return _DISCOVERED_MODELS_CACHE
+
+
+def extract_gemini_text(data):
+    candidates = data.get("candidates") or []
+    if not candidates:
+        return ""
+    parts = (candidates[0].get("content") or {}).get("parts") or []
+    texts = [
+        p.get("text", "")
+        for p in parts
+        if isinstance(p, dict) and p.get("text") and not p.get("thought")
+    ]
+    if texts:
+        return "".join(texts).strip()
+    fallback = [p.get("text", "") for p in parts if isinstance(p, dict) and p.get("text")]
+    return "".join(fallback).strip()
+
+
 def filter_candidates_with_gemini(candidates):
     """Returns (verified_list, ok_bool, status_info_str)."""
     if not candidates:
         return [], True, "بدون خبر خام"
     if not GEMINI_API_KEY:
         return [], False, "کلید GEMINI_API_KEY تنظیم نشده"
+
+    model_list, list_err = discover_gemini_models()
+    if not model_list:
+        return [], False, f"لیست مدل‌ها: {list_err}" if list_err else "مدل فعالی پیدا نشد"
 
     payload_items = []
     for idx, c in enumerate(candidates):
@@ -645,8 +753,8 @@ def filter_candidates_with_gemini(candidates):
 
     response_text = None
     used_model = ""
-    last_err = ""
-    for model in GEMINI_MODELS:
+    errors = []
+    for model in model_list[:4]:
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
         try:
             r = requests.post(
@@ -656,26 +764,25 @@ def filter_candidates_with_gemini(candidates):
                 timeout=45,
             )
             if r.status_code == 200:
-                data = r.json()
-                parts = (
-                    data.get("candidates", [{}])[0]
-                    .get("content", {})
-                    .get("parts", [])
-                )
-                if parts and parts[0].get("text"):
-                    response_text = parts[0]["text"]
+                text = extract_gemini_text(r.json())
+                if text:
+                    response_text = text
                     used_model = model
                     break
-                last_err = f"{model}: empty response"
+                errors.append(f"{model}: empty")
             else:
-                last_err = f"{model} HTTP {r.status_code}"
-                print(f"[gemini] {model} HTTP {r.status_code}: {r.text[:200]}")
+                err_str = parse_gemini_error(r)
+                errors.append(f"{model} {err_str}")
+                print(f"[gemini] {model} {err_str}: {r.text[:220]}")
+                # Stop early on invalid key / permission errors
+                if r.status_code in (400, 401, 403) and "api key" in r.text.lower():
+                    break
         except Exception as e:
-            last_err = f"{model}: {str(e)[:60]}"
+            errors.append(f"{model}: {str(e)[:50]}")
             print(f"[gemini] {model} error: {e}")
 
     if not response_text:
-        return [], False, last_err or "پاسخی از Gemini دریافت نشد"
+        return [], False, " | ".join(errors[:2]) or "پاسخی از Gemini دریافت نشد"
 
     try:
         parsed = json.loads(strip_json_fences(response_text))
