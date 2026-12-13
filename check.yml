@@ -1,0 +1,60 @@
+name: Check Manga
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: manga-check
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install libraries
+        run: pip install -r requirements.txt
+
+      - name: Detect Camoufox version
+        id: camo_ver
+        run: |
+          VER=$(python -c 'import importlib.metadata as m; print(m.version("camoufox"))')
+          echo "ver=$VER" >> "$GITHUB_OUTPUT"
+
+      - name: Cache stealth browser
+        id: camo_cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/camoufox
+          key: camoufox-${{ runner.os }}-${{ steps.camo_ver.outputs.ver }}
+
+      - name: Install stealth browser
+        if: steps.camo_cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          for i in 1 2 3; do
+            python -m camoufox fetch && break
+            if [ "$i" -eq 3 ]; then rm -rf ~/.cache/camoufox; exit 1; fi
+            echo "camoufox fetch failed (attempt $i), retrying..."
+            sleep $((i * 5))
+          done
+
+      - name: Run bot
+        run: python main.py
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          ADMIN_CHAT_ID: ${{ secrets.ADMIN_CHAT_ID }}
+          GIST_ID: ${{ secrets.GIST_ID }}
+          GIST_TOKEN: ${{ secrets.GIST_TOKEN }}
