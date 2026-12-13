@@ -15,6 +15,9 @@ from .common import (
 NAME = "luacomic"
 DOMAINS = ("luacomic.",)
 READER_SELECTORS = ("#readerarea", ".chapter-content", ".reading-content")
+BROWSER_WAITS_MS = (5000, 6000, 7000, 8000, 8000, 8000, 12000)
+BROWSER_CHALLENGE_RELOAD_STEP = 5
+BROWSER_EMPTY_RELOAD_STEP = 4
 
 
 def parse_chapters(html, base_url, free_only=True, series_title="", allow_status=False):
