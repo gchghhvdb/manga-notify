@@ -69,12 +69,105 @@ PAGE_HEADERS = {
 }
 
 BAD_URL_RE = re.compile(
-    r"(?:logo|avatar|icon|favicon|discord|patreon|ko-?fi|paypal|"
-    r"banner|thumb|thumbnail|spinner|loading|placeholder|badge|"
-    r"emoji|widget|/ads?/|/ads?\.|/_next/static/|blank\.|pixel\.|"
-    r"\.svg(?:\?|$)|\.gif(?:\?|$))",
+    r"(?:(?<![a-z0-9])(?:logo|avatar|icon|favicon|discord|patreon|ko-?fi|paypal|"
+    r"banner|thumb|thumbnail|spinner|loading|loader|placeholder|badge|"
+    r"emoji|widget|blank|pixel|spacer)(?![a-z0-9])|"
+    r"/(?:ads?|advert|banners?|icons?|avatars?|logos?|emojis?|badges?|widgets?|discord|sponsors?)/|"
+    r"/ads?\.|/_next/static/|/wp-includes/|/wp-content/(?:themes|plugins)/|"
+    r"\.(?:svg|gif|ico)(?:\?|$))",
     re.I,
 )
+
+_BAD_URL_GLOBAL_RE = re.compile(
+    r"(?:/(?:ads?|advert|banners?|icons?|avatars?|logos?|emojis?|badges?|widgets?|discord|sponsors?)/"
+    r"|/ads?\.|/_next/static/|/wp-includes/|/wp-content/(?:themes|plugins)/"
+    r"|\.(?:svg|gif|ico)(?:\?|$))",
+    re.I,
+)
+_BAD_HOST_RE = re.compile(
+    r"(?:discord\.com|discordapp\.|patreon\.com|ko-?fi\.com|paypal\.com|"
+    r"doubleclick\.net|googlesyndication\.com|gravatar\.com)",
+    re.I,
+)
+_BAD_FILENAME_RE = re.compile(
+    r"(?:(?<![a-z0-9])(?:logo|avatar|icon|favicon|discord|patreon|ko-?fi|paypal|"
+    r"banner|thumb|thumbnail|spinner|loading|loader|placeholder|badge|"
+    r"emoji|widget|blank|pixel|spacer)(?![a-z0-9])"
+    r"|^(?:logo|icon|favicon|banner|avatar|thumb|spinner|loading|blank|pixel|discord|patreon))",
+    re.I,
+)
+
+
+def is_bad_image_url(url):
+    """Rejects obvious site chrome/ad/icon URLs without blocking series slugs like 'avatar-the-hero'."""
+    s = str(url or "").strip()
+    if not s:
+        return True
+    if _BAD_URL_GLOBAL_RE.search(s):
+        return True
+    try:
+        parsed = urlparse(s)
+        host = (parsed.netloc or "").lower()
+        if host and _BAD_HOST_RE.search(host):
+            return True
+        fname = (parsed.path or "").rsplit("/", 1)[-1].lower()
+    except Exception:
+        fname = s.rsplit("/", 1)[-1].lower()
+    if fname and _BAD_FILENAME_RE.search(fname):
+        return True
+    return False
+
+
+_PAYWALL_REDIRECT_MARKER = "<!--manga-notify-paywall-redirect:"
+DL_PAYWALL_URL_RE = re.compile(
+    r"/(?:login|log-in|signin|sign-in|auth|register|signup|subscribe|subscription|"
+    r"membership|pricing|coins?|shop|store|checkout|buy|paywall|unlock|upgrade)(?:/|$)",
+    re.I,
+)
+DL_PAYWALL_TEXT_RE = re.compile(
+    r"(?:unlock this (?:chapter|episode)"
+    r"|purchase this (?:chapter|episode)"
+    r"|buy this (?:chapter|episode)"
+    r"|buy coins? to (?:read|unlock)"
+    r"|need \d+ (?:more )?(?:coins?|keys?|tickets?|tokens?|points?)"
+    r"|requires? \d+ (?:coins?|keys?|tickets?|tokens?|points?)"
+    r"|insufficient (?:coins?|balance|credits?)"
+    r"|this (?:chapter|episode) is (?:currently )?(?:locked|paid|premium|vip|early[\s-]*access|for (?:members|subscribers|vip))"
+    r"|early[\s-]*access (?:chapter|episode)"
+    r"|(?:subscribers?|members?|supporters?|vip)[\s-]*only (?:chapter|episode|content)"
+    r"|(?:log\s*in|sign\s*in|subscribe|upgrade) to (?:read|unlock|view|access) this (?:chapter|episode)"
+    r"|you do(?:n't| not) have access to this (?:chapter|episode)"
+    r"|available for free in \d"
+    r"|free release in \d"
+    r"|هذا الفصل (?:مقفل|مدفوع|للمشتركين)"
+    r"|افتح (?:هذا )?الفصل"
+    r"|این (?:چپتر|قسمت|فصل) (?:قفل|پولی|ویژه)"
+    r"|برای (?:خواندن|مشاهده|باز کردن).{0,25}(?:سکه|اشتراک))",
+    re.I,
+)
+
+
+def is_paywall_page(html_text, url="", found_images=0):
+    if found_images >= 2:
+        return False
+    raw = str(html_text or "")
+    if raw.startswith(_PAYWALL_REDIRECT_MARKER):
+        return True
+    if url and DL_PAYWALL_URL_RE.search(urlparse(str(url)).path or ""):
+        return True
+    if not raw:
+        return False
+    soup = BeautifulSoup(raw, "html.parser")
+    title = soup.title.get_text(" ", strip=True) if soup.title else ""
+    if _is_cf_or_blocked_page(title, raw, 200):
+        return False
+    for junk in soup.select(
+        "script, style, noscript, header, footer, nav, aside, "
+        "#comments, .comments, #disqus_thread, [hidden], [aria-hidden='true']"
+    ):
+        junk.decompose()
+    visible = unicodedata.normalize("NFKC", soup.get_text(" ", strip=True))
+    return bool(DL_PAYWALL_TEXT_RE.search(visible))
 
 IMG_EXT_RE = re.compile(r"\.(?:webp|jpe?g|png|avif)(?:\?|$)", re.I)
 
@@ -273,17 +366,57 @@ def save_downloads(data):
     r.raise_for_status()
 
 
-MIN_COMPLETE_RATIO = 0.70
+MIN_COMPLETE_RATIO = 0.85
+MIN_CACHE_RATIO = 0.95
 
 
 def is_download_complete(got_count, expected_count=0):
-    """Returns True only if enough chapter pages were actually downloaded (blocks partial/broken caches)."""
+    """Returns True only if enough chapter pages were actually downloaded."""
     if got_count < 2:
         return False
     if expected_count and expected_count >= 5:
         min_needed = max(2, math.ceil(expected_count * MIN_COMPLETE_RATIO))
         return got_count >= min_needed
+    if expected_count and expected_count >= 2:
+        return got_count >= max(2, expected_count - 1)
     return True
+
+
+def should_cache_download(got_count, expected_count=0):
+    """Avoids permanently caching chapters that are missing more than 5% of expected pages."""
+    if got_count < 2:
+        return False
+    if not expected_count or expected_count <= 0:
+        return True
+    if got_count >= expected_count:
+        return True
+    if expected_count >= 5:
+        return (got_count / expected_count) >= MIN_CACHE_RATIO
+    return False
+
+
+def _page_index_from_name(fname, fallback_idx=0):
+    m = re.match(r"^(\d+)", str(fname or ""))
+    return int(m.group(1)) if m else fallback_idx
+
+
+def merge_indexed_images(*image_lists):
+    """Merges multiple [(fname, bytes), ...] lists by 1-based page index, keeping the best payload per page."""
+    merged = {}
+    next_fallback = 100000
+    for img_list in image_lists:
+        if not img_list:
+            continue
+        for fname, body in img_list:
+            if not body:
+                continue
+            idx = _page_index_from_name(fname, next_fallback)
+            if idx == next_fallback:
+                next_fallback += 1
+            prev = merged.get(idx)
+            if prev is None or (len(body) > len(prev[1]) and _is_valid_image_bytes(body)):
+                merged[idx] = (fname, body)
+    return [merged[k] for k in sorted(merged)]
 
 
 def merge_save_download_entry(key, value):
@@ -511,7 +644,7 @@ def extract_naver_images(html, base_url):
                 low = full.lower()
                 if (
                     ("image-comic.pstatic.net" in low or "webtoon-phinf.pstatic.net" in low)
-                    and not BAD_URL_RE.search(full)
+                    and not is_bad_image_url(full)
                     and not any(x in low for x in ("inst_thumbnail", "title_", "/bg_", "mobile_banner"))
                 ):
                     urls.append(full)
@@ -524,65 +657,139 @@ def extract_naver_images(html, base_url):
             re.I,
         ):
             u = m.group(0)
-            if not BAD_URL_RE.search(u):
+            if not is_bad_image_url(u):
                 urls.append(u)
 
     return dedupe_keep_order(urls)
 
 
-def extract_json_pages(html):
-    unescaped = html.replace('\\"', '"').replace("\\/", "/")
+def _extract_balanced_json_object(text, start_idx):
+    if start_idx < 0 or start_idx >= len(text) or text[start_idx] != "{":
+        return ""
+    depth = 0
+    in_str = False
+    esc = False
+    limit = min(len(text), start_idx + 500000)
+    for i in range(start_idx, limit):
+        ch = text[i]
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+        else:
+            if ch == '"':
+                in_str = True
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    return text[start_idx:i + 1]
+    return ""
 
-    for match in re.finditer(r'"pages"\s*:\s*(\[\s*\{.*?\}\s*\])', unescaped, re.S):
+
+def _extract_ts_reader_pages(raw_html):
+    best = []
+    for m in re.finditer(r"ts_reader\.run\s*\(\s*\{", raw_html or ""):
+        brace_pos = raw_html.find("{", m.start())
+        blob = _extract_balanced_json_object(raw_html, brace_pos)
+        if not blob:
+            continue
+        try:
+            data = json.loads(blob)
+        except Exception:
+            try:
+                data = json.loads(blob.replace(r"\/", "/"))
+            except Exception:
+                continue
+        sources = data.get("sources") if isinstance(data, dict) else None
+        if not isinstance(sources, list):
+            continue
+        for src_item in sources:
+            imgs = src_item.get("images") if isinstance(src_item, dict) else None
+            if not isinstance(imgs, list):
+                continue
+            cleaned = dedupe_keep_order([
+                u.strip() for u in imgs
+                if isinstance(u, str) and u.strip().startswith("http") and not is_bad_image_url(u.strip())
+            ])
+            if len(cleaned) > len(best):
+                best = cleaned
+    return best
+
+
+def extract_json_pages(html):
+    raw_html = str(html or "")
+    best = _extract_ts_reader_pages(raw_html)
+    unescaped = _deep_unescape(raw_html)
+    url_keys = ("url", "src", "image", "image_url", "imageUrl", "img", "original")
+
+    def _pick_item_url(item):
+        if not isinstance(item, dict):
+            return ""
+        for k in url_keys:
+            val = item.get(k)
+            if isinstance(val, str) and val.strip().startswith("http"):
+                return val.strip()
+        return ""
+
+    for match in re.finditer(r'"(?:pages|images)"\s*:\s*(\[\s*\{.*?\}\s*\])', unescaped, re.S):
         try:
             arr = json.loads(match.group(1))
         except Exception:
             continue
         if not isinstance(arr, list) or len(arr) < 2:
             continue
-        valid = [
-            item for item in arr
-            if isinstance(item, dict)
-            and isinstance(item.get("url"), str)
-            and item["url"].startswith("http")
-        ]
+        valid = [(item, _pick_item_url(item)) for item in arr]
+        valid = [(item, u) for item, u in valid if u]
         if len(valid) >= 2:
             def _safe_order(pair):
-                idx_pos, item = pair
-                raw_ord = item.get("order", idx_pos)
+                idx_pos, (item, _) = pair
+                raw_ord = item.get("order", item.get("number", item.get("index", idx_pos)))
                 try:
                     return (float(raw_ord), idx_pos) if raw_ord is not None and not isinstance(raw_ord, bool) else (float(idx_pos), idx_pos)
                 except (TypeError, ValueError):
                     return (float(idx_pos), idx_pos)
-            valid = [item for _, item in sorted(enumerate(valid), key=_safe_order)]
-            urls = [x["url"] for x in valid if not BAD_URL_RE.search(x["url"])]
-            if len(urls) >= 2:
-                return dedupe_keep_order(urls)
+            valid = [pair for _, pair in sorted(enumerate(valid), key=_safe_order)]
+            urls = dedupe_keep_order([u for _, u in valid if not is_bad_image_url(u)])
+            if len(urls) > len(best):
+                best = urls
 
-    for match in re.finditer(r'"(?:pages|images)"\s*:\s*(\[\s*"https?://[^\]]+\])', unescaped, re.S):
+    for match in re.finditer(r'"(?:pages|images|chapterImages|chapter_images)"\s*:\s*(\[\s*"https?://[^\]]+\])', unescaped, re.S):
         try:
             arr = json.loads(match.group(1))
         except Exception:
             continue
         if isinstance(arr, list) and len(arr) >= 2:
-            urls = [u for u in arr if isinstance(u, str) and u.startswith("http") and not BAD_URL_RE.search(u)]
-            if len(urls) >= 2:
-                return dedupe_keep_order(urls)
+            urls = dedupe_keep_order([
+                u.strip() for u in arr
+                if isinstance(u, str) and u.strip().startswith("http") and not is_bad_image_url(u.strip())
+            ])
+            if len(urls) > len(best):
+                best = urls
+
+    if len(best) >= 2:
+        return best
 
     pairs = []
     for m in re.finditer(
-        r'\{[^{}]*"order"\s*:\s*(\d+)[^{}]*"url"\s*:\s*"(https?://[^"]+)"[^{}]*\}',
+        r'\{[^{}]*"order"\s*:\s*(\d+)[^{}]*"(?:url|src|image|image_url|imageUrl)"\s*:\s*"(https?://[^"]+)"[^{}]*\}',
         unescaped,
     ):
-        if is_valid_image_url(m.group(2)) and not BAD_URL_RE.search(m.group(2)):
-            pairs.append((int(m.group(1)), m.group(2)))
+        u = m.group(2).strip()
+        if is_valid_image_url(u) and not is_bad_image_url(u):
+            pairs.append((int(m.group(1)), u))
     if not pairs:
         for m in re.finditer(
-            r'\{[^{}]*"url"\s*:\s*"(https?://[^"]+)"[^{}]*"order"\s*:\s*(\d+)[^{}]*\}',
+            r'\{[^{}]*"(?:url|src|image|image_url|imageUrl)"\s*:\s*"(https?://[^"]+)"[^{}]*"order"\s*:\s*(\d+)[^{}]*\}',
             unescaped,
         ):
-            if is_valid_image_url(m.group(1)) and not BAD_URL_RE.search(m.group(1)):
-                pairs.append((int(m.group(2)), m.group(1)))
+            u = m.group(1).strip()
+            if is_valid_image_url(u) and not is_bad_image_url(u):
+                pairs.append((int(m.group(2)), u))
 
     if len(pairs) >= 2:
         pairs.sort(key=lambda x: x[0])
@@ -592,14 +799,22 @@ def extract_json_pages(html):
 
 
 def pick_img_src(img, base_url):
-    for attr in ("data-src", "data-lazy-src", "data-original", "data-src-url", "src"):
+    for attr in ("data-src", "data-lazy-src", "data-original", "data-src-url", "data-url", "data-cfsrc", "src"):
         raw = (img.get(attr) or "").strip()
         if not raw or raw.startswith("data:"):
             continue
         full = urljoin(base_url, raw)
-        if full.startswith("http") and not BAD_URL_RE.search(full):
+        if full.startswith("http") and not is_bad_image_url(full):
             return full
     return ""
+
+
+def extract_best_fast_images(html, base_url):
+    json_urls = extract_json_pages(html)
+    dom_urls = extract_dom_images(html, base_url)
+    if len(dom_urls) >= len(json_urls) + 2 and len(dom_urls) >= 2:
+        return dom_urls
+    return json_urls or dom_urls
 
 
 def extract_dom_images(html, base_url):
@@ -655,21 +870,35 @@ def extract_dom_images(html, base_url):
 
 
 def fetch_html_fast(url):
-    headers = dict(PAGE_HEADERS)
-    if "naver.com" in urlparse(url).netloc.lower():
-        headers["Referer"] = "https://m.comic.naver.com/"
-    try:
-        r = creq.get(url, headers=headers, impersonate="chrome124", timeout=30)
-    except Exception as e:
-        print(f"[fast] error: {e}")
-        return None
-    print(f"[fast] status={r.status_code}, len={len(r.text)}")
-    if r.status_code != 200:
-        return None
-    soup = BeautifulSoup(r.text[:4000], "html.parser")
-    title = soup.title.get_text(strip=True) if soup.title else "(no title)"
-    print(f"[fast] title={title[:80]}")
-    return r.text
+    parsed = urlparse(url)
+    is_naver = "naver.com" in parsed.netloc.lower()
+    origin = f"{parsed.scheme}://{parsed.netloc}/" if parsed.scheme and parsed.netloc else ""
+    for attempt, fp in enumerate(("chrome124", "chrome131", "safari17_0")):
+        headers = dict(PAGE_HEADERS)
+        if is_naver:
+            headers["Referer"] = "https://m.comic.naver.com/"
+        elif attempt > 0 and origin:
+            headers["Referer"] = origin
+        try:
+            r = creq.get(url, headers=headers, impersonate=fp, timeout=30)
+        except Exception as e:
+            print(f"[fast:{fp}] error: {e}")
+            continue
+        print(f"[fast:{fp}] status={r.status_code}, len={len(r.text)}")
+        if r.status_code in (404, 410):
+            return None
+        if r.status_code in (403, 429, 503):
+            continue
+        if r.status_code != 200:
+            return None
+        soup = BeautifulSoup(r.text[:4000], "html.parser")
+        title = soup.title.get_text(strip=True) if soup.title else "(no title)"
+        print(f"[fast:{fp}] title={title[:80]}")
+        if _is_cf_or_blocked_page(title, r.text, r.status_code):
+            print(f"[fast:{fp}] blocked/CF challenge detected; retrying next profile.")
+            continue
+        return r.text
+    return None
 
 
 def safe_goto(page, url, timeout=60000):
@@ -1055,7 +1284,7 @@ def fetch_browser_on_page(page, url):
                 ctype = (resp.headers.get("content-type") or "").split(";")[0].strip().lower()
                 if ctype.startswith("image/") or IMG_EXT_RE.search(resp.url):
                     body = resp.body()
-                    if len(body) >= 3000 and not body[:20].lstrip().lower().startswith((b"<!doctype", b"<html")):
+                    if _is_valid_image_bytes(body):
                         captured[resp.url] = (ctype, body)
                         req_url = getattr(resp.request, "url", None)
                         if req_url and req_url != resp.url:
@@ -1069,21 +1298,37 @@ def fetch_browser_on_page(page, url):
             return extract_mangafire_on_page(page, url, captured)
 
         safe_goto(page, url, timeout=60000)
-        page.wait_for_timeout(6000)
+        smart_clear_cloudflare(page, label="chapter", max_attempts=6)
+        page.wait_for_timeout(1500)
 
-        for _ in range(30):
-            at_bottom = page.evaluate(
+        last_height = 0
+        stable_bottom = 0
+        for _ in range(90):
+            info = page.evaluate(
                 """() => {
-                    window.scrollBy(0, 3500);
-                    return (window.scrollY + window.innerHeight) >= (document.body.scrollHeight - 200);
+                    window.scrollBy(0, 2600);
+                    const sh = Math.max(
+                        document.body ? document.body.scrollHeight : 0,
+                        document.documentElement ? document.documentElement.scrollHeight : 0
+                    );
+                    const atBottom = (window.scrollY + window.innerHeight) >= (sh - 200);
+                    return { sh, atBottom };
                 }"""
             )
-            page.wait_for_timeout(450)
-            if at_bottom:
-                break
+            page.wait_for_timeout(350)
+            sh = info.get("sh", 0) if isinstance(info, dict) else 0
+            at_bottom = bool(info.get("atBottom")) if isinstance(info, dict) else False
+            if at_bottom and sh == last_height:
+                stable_bottom += 1
+                if stable_bottom >= 3:
+                    break
+            else:
+                stable_bottom = 0
+            last_height = sh
         page.wait_for_timeout(2000)
 
         title = page.title()
+        cur_url = getattr(page, "url", "") or url
         js_info = page.evaluate(
             """() => {
                 const allImgs = Array.from(document.querySelectorAll('img'));
@@ -1104,13 +1349,22 @@ def fetch_browser_on_page(page, url):
         cookies = {c["name"]: c["value"] for c in page.context.cookies()}
 
         print(f"[browser] title={title[:80]}, total_imgs={js_info['total']}, wide_imgs={len(js_info['wide'])}, captured={len(captured)}")
-        wide_clean = dedupe_keep_order([u for u in js_info["wide"] if not BAD_URL_RE.search(u)])
+        wide_clean = dedupe_keep_order([u for u in js_info["wide"] if not is_bad_image_url(u)])
         if len(wide_clean) >= 2:
             best = pick_best_cluster(wide_clean)
             if len(best) >= 2:
                 wide_clean = best
 
-        target_urls = wide_clean if len(wide_clean) >= 2 else (extract_json_pages(html) or extract_dom_images(html, url))
+        json_urls = extract_json_pages(html)
+        dom_urls = extract_dom_images(html, cur_url)
+        target_urls = wide_clean
+        if len(json_urls) >= max(2, len(target_urls) + 2):
+            target_urls = json_urls
+        elif len(dom_urls) >= max(2, len(target_urls) + 2, int(len(target_urls) * 1.25)):
+            target_urls = dom_urls
+        elif len(target_urls) < 2:
+            target_urls = json_urls or dom_urls
+
         browser_images = []
 
         if len(target_urls) >= 2 and (
@@ -1122,43 +1376,52 @@ def fetch_browser_on_page(page, url):
             return html, target_urls, cookies, browser_images
 
         if len(target_urls) >= 2:
-            parsed_ref = urlparse(url)
-            req_headers = {
-                "Referer": url,
-                "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
-            }
-            if "naver.com" not in parsed_ref.netloc.lower():
-                req_headers["Origin"] = f"{parsed_ref.scheme}://{parsed_ref.netloc}"
+            parsed_ref = urlparse(cur_url)
+            accept_hdr = "image/avif,image/webp,image/apng,image/*,*/*;q=0.8"
+            hdr_variants = []
+            if "naver.com" not in parsed_ref.netloc.lower() and parsed_ref.scheme and parsed_ref.netloc:
+                hdr_variants.append({
+                    "Referer": cur_url,
+                    "Origin": f"{parsed_ref.scheme}://{parsed_ref.netloc}",
+                    "Accept": accept_hdr,
+                })
+            hdr_variants.append({"Referer": cur_url, "Accept": accept_hdr})
+            hdr_variants.append({"Accept": accept_hdr})
+            best_hdr_idx = 0
 
             for idx, img_url in enumerate(target_urls, start=1):
                 if img_url in captured:
                     ctype, body = captured[img_url]
-                    ext = MIME_EXT.get(ctype) or Path(urlparse(img_url).path).suffix.lower() or ".jpg"
-                    if ext not in (".jpg", ".jpeg", ".png", ".webp", ".avif"):
-                        ext = ".jpg"
+                    ext = _detect_image_ext(body, ctype, img_url)
                     browser_images.append((f"{idx:03d}{ext}", body))
                     continue
 
-                for attempt in range(2):
+                saved = False
+                order = [best_hdr_idx] + [i for i in range(len(hdr_variants)) if i != best_hdr_idx]
+                for hi in order:
                     try:
-                        hdrs = req_headers if attempt == 0 else {
-                            "Referer": url,
-                            "Accept": req_headers["Accept"],
-                        }
-                        resp = page.context.request.get(img_url, headers=hdrs, timeout=30000)
+                        resp = page.context.request.get(img_url, headers=hdr_variants[hi], timeout=30000)
                         if resp.status == 200:
                             body = resp.body()
-                            if len(body) >= 3000 and not body[:20].lstrip().lower().startswith((b"<!doctype", b"<html")):
+                            if _is_valid_image_bytes(body):
                                 ctype = (resp.headers.get("content-type") or "").split(";")[0].strip().lower()
-                                ext = MIME_EXT.get(ctype) or Path(urlparse(img_url).path).suffix.lower() or ".jpg"
-                                if ext not in (".jpg", ".jpeg", ".png", ".webp", ".avif"):
-                                    ext = ".jpg"
+                                ext = _detect_image_ext(body, ctype, img_url)
                                 browser_images.append((f"{idx:03d}{ext}", body))
+                                best_hdr_idx = hi
+                                saved = True
                                 break
                     except Exception:
                         pass
-                    time.sleep(0.5)
+                    time.sleep(0.35)
+
+                if not saved:
+                    body, ctype = _smart_fetch_in_page(page, img_url)
+                    if body:
+                        ext = _detect_image_ext(body, ctype, img_url)
+                        browser_images.append((f"{idx:03d}{ext}", body))
             print(f"[browser] collected {len(browser_images)}/{len(target_urls)} images.")
+        elif cur_url != url and DL_PAYWALL_URL_RE.search(urlparse(cur_url).path or ""):
+            html = f"{_PAYWALL_REDIRECT_MARKER}{cur_url}-->" + (html or "")
 
         return html, target_urls, cookies, browser_images
     finally:
@@ -1304,65 +1567,151 @@ def download_hivetoon_images(img_urls, referer, cookies=None):
         session.close()
 
 
-def download_all_images(img_urls, referer, cookies=None):
-    if img_urls and (
+def _build_image_header_variants(referer):
+    parsed_ref = urlparse(referer or "")
+    base_accept = {
+        "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+    }
+    is_naver = "naver.com" in parsed_ref.netloc.lower()
+    origin = f"{parsed_ref.scheme}://{parsed_ref.netloc}" if parsed_ref.scheme and parsed_ref.netloc else ""
+    variants = []
+    if referer and origin and not is_naver:
+        variants.append({"Referer": referer, "Origin": origin, **base_accept})
+    if referer:
+        variants.append({"Referer": referer, **base_accept})
+    if origin:
+        variants.append({"Referer": f"{origin}/", **base_accept})
+    variants.append(dict(base_accept))
+    return variants
+
+
+def _retry_after_delay(resp, default_delay):
+    ra = (resp.headers.get("retry-after") or "").strip() if hasattr(resp, "headers") else ""
+    if ra.isdigit():
+        return max(1.0, min(float(ra), 10.0))
+    return default_delay
+
+
+def download_all_images(img_urls, referer, cookies=None, indices=None, allow_proxy_rescue=True):
+    if not img_urls:
+        return []
+    if indices is None and (
         "hivetoon" in urlparse(referer).netloc.lower()
         or "hivetoon" in img_urls[0].lower()
     ):
         return download_hivetoon_images(img_urls, referer, cookies=cookies)
 
+    page_indices = list(indices) if indices is not None else list(range(1, len(img_urls) + 1))
     session = creq.Session(impersonate="chrome124")
     if cookies:
         session.cookies.update(cookies)
 
-    parsed_ref = urlparse(referer)
-    headers = {
-        "Referer": referer,
-        "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
-        "Accept-Language": "en-US,en;q=0.9",
-    }
-    if "naver.com" not in parsed_ref.netloc.lower():
-        headers["Origin"] = f"{parsed_ref.scheme}://{parsed_ref.netloc}"
-
+    variants = _build_image_header_variants(referer)
+    best_variant = 0
+    is_naver = "naver.com" in urlparse(referer or "").netloc.lower()
     downloaded = []
+    failed = []
     try:
-        for idx, url in enumerate(img_urls, start=1):
+        for pos, (page_idx, url) in enumerate(zip(page_indices, img_urls), start=1):
             content = None
-            ext = ".webp"
+            ext = ".jpg"
             last_status = None
-            for attempt in range(3):
+
+            if pos == 1:
+                probe_order = list(range(len(variants)))
+            else:
+                others = [i for i in range(len(variants)) if i != best_variant]
+                probe_order = [best_variant] + others[:2]
+
+            for attempt, vi in enumerate(probe_order):
                 try:
-                    hdrs = headers if attempt < 2 else {
-                        "Referer": f"{parsed_ref.scheme}://{parsed_ref.netloc}/",
-                        "Accept": headers["Accept"],
-                        "Accept-Language": headers["Accept-Language"],
-                    }
-                    r = session.get(url, headers=hdrs, timeout=30)
+                    r = session.get(url, headers=variants[vi], timeout=30)
                     last_status = r.status_code
-                    if r.status_code == 200 and len(r.content) >= 3000:
+                    if r.status_code == 200 and _is_valid_image_bytes(r.content):
                         ctype = (r.headers.get("content-type") or "").split(";")[0].strip().lower()
-                        if ctype.startswith("image/") or not r.content[:20].lstrip().lower().startswith((b"<!doctype", b"<html")):
-                            content = r.content
-                            ext = MIME_EXT.get(ctype) or Path(urlparse(url).path).suffix.lower() or ".jpg"
-                            if ext not in (".jpg", ".jpeg", ".png", ".webp", ".avif"):
-                                ext = ".jpg"
-                            break
+                        content = r.content
+                        ext = _detect_image_ext(content, ctype, url)
+                        best_variant = vi
+                        break
+                    if r.status_code == 429:
+                        time.sleep(_retry_after_delay(r, 1.5 * (attempt + 1)))
+                        try:
+                            r2 = session.get(url, headers=variants[vi], timeout=30)
+                            last_status = r2.status_code
+                            if r2.status_code == 200 and _is_valid_image_bytes(r2.content):
+                                ctype = (r2.headers.get("content-type") or "").split(";")[0].strip().lower()
+                                content = r2.content
+                                ext = _detect_image_ext(content, ctype, url)
+                                best_variant = vi
+                                break
+                        except Exception as e2:
+                            last_status = str(e2)[:40]
+                        continue
                 except Exception as e:
                     last_status = str(e)[:40]
-                if attempt < 2:
-                    time.sleep(1 + attempt)
+                if attempt + 1 < len(probe_order):
+                    time.sleep(0.8 * (attempt + 1))
 
             if content:
-                downloaded.append((f"{idx:03d}{ext}", content))
+                downloaded.append((f"{page_idx:03d}{ext}", content))
             else:
-                if idx <= 3:
-                    print(f"[dl] img {idx} failed (status={last_status}): {url[:90]}")
-                if idx >= 3 and len(downloaded) == 0:
+                failed.append((page_idx, url))
+                if pos <= 3:
+                    print(f"[dl] img {page_idx} failed (status={last_status}): {url[:90]}")
+                if pos >= 3 and len(downloaded) == 0:
                     print("[dl] first 3 images failed; stopping fast download early.")
                     break
+
+        if (
+            allow_proxy_rescue
+            and not is_naver
+            and failed
+            and (len(downloaded) > 0 or len(img_urls) <= 8)
+            and len(failed) <= max(8, len(img_urls) // 3)
+        ):
+            rescued = 0
+            for page_idx, url in failed:
+                proxy_url = f"https://wsrv.nl/?url={quote(url, safe='')}&q=95"
+                try:
+                    r = session.get(
+                        proxy_url,
+                        headers={"Accept": "image/avif,image/webp,image/*,*/*;q=0.8"},
+                        timeout=25,
+                    )
+                    if r.status_code == 200 and _is_valid_image_bytes(r.content):
+                        ctype = (r.headers.get("content-type") or "").split(";")[0].strip().lower()
+                        ext = _detect_image_ext(r.content, ctype, url)
+                        downloaded.append((f"{page_idx:03d}{ext}", r.content))
+                        rescued += 1
+                except Exception:
+                    pass
+            if rescued:
+                print(f"[dl] rescued {rescued}/{len(failed)} stubborn image(s) via wsrv.nl.")
+                downloaded = merge_indexed_images(downloaded)
+
         return downloaded
     finally:
         session.close()
+
+
+def download_missing_images(img_urls, existing_images, referer, cookies=None):
+    """Downloads only 1-based page indices missing from existing_images and returns a sorted merged list."""
+    if not img_urls:
+        return list(existing_images or [])
+    base = merge_indexed_images(existing_images or [])
+    have = {_page_index_from_name(fname, -1) for fname, _ in base}
+    missing_urls = []
+    missing_indices = []
+    for idx, u in enumerate(img_urls, start=1):
+        if idx not in have:
+            missing_indices.append(idx)
+            missing_urls.append(u)
+    if not missing_urls:
+        return base
+    print(f"[dl] filling {len(missing_urls)} missing page(s) out of {len(img_urls)}...")
+    extra = download_all_images(missing_urls, referer, cookies=cookies, indices=missing_indices)
+    return merge_indexed_images(base, extra)
 
 
 def fetch_raw_file_from_telegram(file_id):
@@ -1713,9 +2062,19 @@ def deliver_and_cache(
     is_stitch,
     target_width,
     target_height=STITCH_TARGET_HEIGHT,
+    expected_count=0,
 ):
     base_name = clean_filename(f"{title}_{chap}" if chap else title)
-    skip_cache = (item_cache_key == "__nocache__")
+    explicit_nocache = (item_cache_key == "__nocache__")
+    partial_missing = bool(expected_count and len(images) < expected_count)
+    allow_cache = (not explicit_nocache) and should_cache_download(len(images), expected_count)
+    skip_cache = not allow_cache
+    partial_note = ""
+    if partial_missing:
+        if allow_cache:
+            partial_note = f"\n⚠️ توجه: {len(images)} از {expected_count} صفحه دریافت شد."
+        else:
+            partial_note = f"\n⚠️ توجه: {len(images)} از {expected_count} صفحه دریافت شد (برای تلاش مجدد کامل، در کش ذخیره نشد)."
 
     if is_stitch:
         stitched_imgs, final_w, _ = stitch_images_balanced(
@@ -1735,7 +2094,7 @@ def deliver_and_cache(
                 h_note = f" • طول ~{target_height}px" if target_height != STITCH_TARGET_HEIGHT else ""
                 caption = (
                     f"✂️ {title}{chap_line}{part_note}\n"
-                    f"🖼 {len(stitched_imgs)} صفحه متوازن • عرض {final_w}px{h_note}"
+                    f"🖼 {len(stitched_imgs)} صفحه متوازن • عرض {final_w}px{h_note}{partial_note}"
                 )
                 fid = send_document(CHAT_ID, zpath, caption)
                 file_ids.append(fid)
@@ -1750,6 +2109,8 @@ def deliver_and_cache(
             }
             downloads[item_cache_key] = entry
             merge_save_download_entry(item_cache_key, entry)
+        elif not explicit_nocache:
+            merge_delete_download_key(item_cache_key, only_if_pending=True)
         return
 
     file_ids = []
@@ -1758,7 +2119,7 @@ def deliver_and_cache(
         total_parts = len(zip_paths)
         for i, zpath in enumerate(zip_paths, start=1):
             part_note = f" (پارت {i} از {total_parts})" if total_parts > 1 else ""
-            caption = f"📥 {title}\n{chap}{part_note}\n🖼 {len(images)} صفحه"
+            caption = f"📥 {title}\n{chap}{part_note}\n🖼 {len(images)} صفحه{partial_note}"
             fid = send_document(CHAT_ID, zpath, caption, reply_markup=STITCH_MARKUP)
             file_ids.append(fid)
 
@@ -1773,6 +2134,8 @@ def deliver_and_cache(
         }
         downloads[item_cache_key] = entry
         merge_save_download_entry(item_cache_key, entry)
+    elif not explicit_nocache:
+        merge_delete_download_key(item_cache_key, only_if_pending=True)
 
 
 def send_cached_entry(entry, is_stitch):
@@ -1841,7 +2204,7 @@ def run_batch(use_browser, is_stitch, target_width, target_height):
             if not images and not is_browser_required_url(ch_url):
                 html = fetch_html_fast(ch_url)
                 if html:
-                    img_urls = extract_json_pages(html) or extract_dom_images(html, ch_url)
+                    img_urls = extract_best_fast_images(html, ch_url)
                     expected_count = len(img_urls)
                     if expected_count >= 2:
                         images = download_all_images(img_urls, ch_url)
@@ -1853,7 +2216,8 @@ def run_batch(use_browser, is_stitch, target_width, target_height):
                 continue
 
             deliver_and_cache(
-                downloads, ch_url, item_key, title, f"Chapter {ch_num}", images, is_stitch, target_width, target_height
+                downloads, ch_url, item_key, title, f"Chapter {ch_num}", images, is_stitch, target_width, target_height,
+                expected_count=expected_count,
             )
             time.sleep(0.5)
 
@@ -1878,6 +2242,7 @@ def run_batch(use_browser, is_stitch, target_width, target_height):
             todo.append((ch_num, ch_url, item_key))
 
     failed_chs = []
+    locked_chs = []
     if todo:
         from camoufox.sync_api import Camoufox
         with Camoufox(headless=True, geoip=True) as browser:
@@ -1885,17 +2250,23 @@ def run_batch(use_browser, is_stitch, target_width, target_height):
             try:
                 for ch_num, ch_url, item_key in todo:
                     try:
-                        _, img_urls, cookies, browser_images = fetch_browser_on_page(page, ch_url)
+                        html, img_urls, cookies, browser_images = fetch_browser_on_page(page, ch_url)
+                        if len(img_urls) < 2 and len(browser_images) < 2 and is_paywall_page(html, ch_url, 0):
+                            print(f"[batch-browser] ch {ch_num} detected as locked/paid.")
+                            locked_chs.append(ch_num)
+                            continue
                         expected_count = len(img_urls) if len(img_urls) >= 2 else len(browser_images)
-                        images = browser_images if is_download_complete(len(browser_images), expected_count) else (
-                            download_all_images(img_urls, ch_url, cookies=cookies) if len(img_urls) >= 2 else browser_images
-                        )
+                        if len(img_urls) >= 2 and len(browser_images) < len(img_urls):
+                            images = download_missing_images(img_urls, browser_images, ch_url, cookies=cookies)
+                        else:
+                            images = merge_indexed_images(browser_images)
                         if not is_download_complete(len(images), expected_count):
                             print(f"[batch-browser] ch {ch_num} incomplete ({len(images)}/{expected_count}); marking failed.")
                             failed_chs.append(ch_num)
                             continue
                         deliver_and_cache(
-                            downloads, ch_url, item_key, title, f"Chapter {ch_num}", images, is_stitch, target_width, target_height
+                            downloads, ch_url, item_key, title, f"Chapter {ch_num}", images, is_stitch, target_width, target_height,
+                            expected_count=expected_count,
                         )
                         time.sleep(0.5)
                     except Exception as e:
@@ -1910,8 +2281,13 @@ def run_batch(use_browser, is_stitch, target_width, target_height):
     merge_delete_download_key(CACHE_KEY, only_if_pending=True)
     delete_messages(CHAT_ID, CLEANUP_MSG_IDS)
 
+    notes = []
+    if locked_chs:
+        notes.append("🔒 این چپترها قفل یا پولی هستند: " + ", ".join(str(x) for x in locked_chs))
     if failed_chs:
-        send_message(CHAT_ID, "⚠️ این چپترها پیدا یا دانلود نشدند: " + ", ".join(str(x) for x in failed_chs))
+        notes.append("⚠️ این چپترها پیدا یا دانلود نشدند: " + ", ".join(str(x) for x in failed_chs))
+    if notes:
+        send_message(CHAT_ID, "\n".join(notes))
 
 
 
@@ -2176,7 +2552,7 @@ def _mine_script_image_clusters(raw_text, base_url):
         re.I,
     ):
         u = m.group(0).rstrip(".,;:")
-        if u in seen or BAD_URL_RE.search(u):
+        if u in seen or is_bad_image_url(u):
             continue
         seen.add(u)
         found.append(u)
@@ -2482,7 +2858,7 @@ def _restore_same_cluster_siblings(all_candidates, selected):
         u = c.get("url") or ""
         if not u.startswith("http") or u in selected_urls:
             continue
-        if BAD_URL_RE.search(u):
+        if is_bad_image_url(u):
             continue
         alt_low = (c.get("alt") or "").lower()
         if alt_low and BAD_URL_RE.search(alt_low):
@@ -2891,9 +3267,9 @@ def _extract_image_lists_from_json_obj(obj, base_url, out_lists, depth=0):
                     if u.startswith("//"):
                         u = "https:" + u
                     if u.startswith("http") and (IMG_EXT_RE.search(u) or "/uploads/" in u or "image" in u.lower()):
-                        if not BAD_URL_RE.search(u):
+                        if not is_bad_image_url(u):
                             str_urls.append(u)
-                    elif u.startswith("/") and IMG_EXT_RE.search(u) and not BAD_URL_RE.search(u):
+                    elif u.startswith("/") and IMG_EXT_RE.search(u) and not is_bad_image_url(u):
                         str_urls.append(urljoin(base_url, u))
                 elif isinstance(el, dict):
                     for k in ("url", "src", "image", "img", "original", "file", "link", "path"):
@@ -2902,11 +3278,11 @@ def _extract_image_lists_from_json_obj(obj, base_url, out_lists, depth=0):
                             u = val.strip()
                             if u.startswith("//"):
                                 u = "https:" + u
-                            if u.startswith("http") and not BAD_URL_RE.search(u):
+                            if u.startswith("http") and not is_bad_image_url(u):
                                 if IMG_EXT_RE.search(u) or "/uploads/" in u or "cdn" in u.lower() or "img" in u.lower():
                                     obj_urls.append(u)
                                     break
-                            elif u.startswith("/") and IMG_EXT_RE.search(u) and not BAD_URL_RE.search(u):
+                            elif u.startswith("/") and IMG_EXT_RE.search(u) and not is_bad_image_url(u):
                                 obj_urls.append(urljoin(base_url, u))
                                 break
             picked = str_urls if len(str_urls) >= len(obj_urls) else obj_urls
@@ -3446,7 +3822,7 @@ def smart_run_browser(url):
             known_patterns = {}
             for c in rendered_cands:
                 u = c.get("url") or ""
-                if u.startswith("http") and not BAD_URL_RE.search(u):
+                if u.startswith("http") and not is_bad_image_url(u):
                     pk = url_pattern_key(u)
                     known_patterns[pk] = known_patterns.get(pk, 0) + 1
             active_patterns = {pk for pk, cnt in known_patterns.items() if cnt >= 2}
@@ -3461,7 +3837,7 @@ def smart_run_browser(url):
                     re.I,
                 ):
                     u = m.group(0).rstrip(".,;:")
-                    if u in existing_urls or BAD_URL_RE.search(u):
+                    if u in existing_urls or is_bad_image_url(u):
                         continue
                     if url_pattern_key(u) in active_patterns:
                         mined_siblings.append(u)
@@ -3496,7 +3872,7 @@ def smart_run_browser(url):
 
             # 4) Include any large captured network images missed by DOM
             for net_url, (ctype, body) in captured.items():
-                if net_url not in existing_urls and len(body) >= 15000 and not BAD_URL_RE.search(net_url):
+                if net_url not in existing_urls and len(body) >= 15000 and not is_bad_image_url(net_url):
                     w_px, h_px = 0, 0
                     try:
                         with Image.open(io.BytesIO(body)) as im:
@@ -3550,7 +3926,7 @@ def smart_run_browser(url):
                     if c.get("kind") == "canvas"
                     or (
                         not c.get("in_link")
-                        and not BAD_URL_RE.search(c.get("url") or "")
+                        and not is_bad_image_url(c.get("url") or "")
                         and (c.get("w", 0) >= 400 or c.get("source") in ("ts_reader", "json_pages", "script_array", "script_json", "script_cluster", "api_json"))
                     )
                 ]
@@ -4318,38 +4694,72 @@ def main():
             set_github_output("need_browser", "true")
             return
 
+        html = ""
         cookies = None
         img_urls = []
         browser_images = []
+        expected_count = 0
 
         if use_browser:
             html, img_urls, cookies, browser_images = fetch_browser_data(CHAPTER_URL)
         else:
-            html = fetch_html_fast(CHAPTER_URL)
+            html = fetch_html_fast(CHAPTER_URL) or ""
             if html:
-                img_urls = extract_json_pages(html) or extract_dom_images(html, CHAPTER_URL)
+                img_urls = extract_best_fast_images(html, CHAPTER_URL)
 
         if len(img_urls) < 2 and len(browser_images) < 2:
             if not use_browser:
                 print("Fast method did not find enough images; triggering browser fallback.")
                 set_github_output("need_browser", "true")
                 return
+            if is_paywall_page(html, CHAPTER_URL, 0):
+                if not skip_cache:
+                    merge_delete_download_key(cache_key, only_if_pending=True)
+                delete_status_messages_on_error(CHAT_ID, CLEANUP_MSG_IDS, is_stitch=is_stitch)
+                send_message(CHAT_ID, "🔒 این چپتر قفل یا پولی است و نیاز به اشتراک یا سکه دارد.")
+                sys.exit(1)
+            if not is_browser_required_url(CHAPTER_URL):
+                print("[fallback] escalating standard download to smart_run_browser...")
+                try:
+                    smart_images, _, _, smart_report = smart_run_browser(CHAPTER_URL)
+                    if len(smart_images) >= 2:
+                        browser_images = merge_indexed_images(smart_images)
+                        expected_count = int(smart_report.get("selected_count") or len(browser_images))
+                except Exception as e:
+                    print(f"[fallback] smart_run_browser failed: {e}")
+
+        if len(img_urls) < 2 and len(browser_images) < 2:
             if not skip_cache:
                 merge_delete_download_key(cache_key, only_if_pending=True)
             delete_status_messages_on_error(CHAT_ID, CLEANUP_MSG_IDS, is_stitch=is_stitch)
             send_message(CHAT_ID, "❌ نتوانستم صفحات این چپتر را استخراج کنم.")
             sys.exit(1)
 
-        expected_count = len(img_urls) if len(img_urls) >= 2 else len(browser_images)
-        if is_download_complete(len(browser_images), expected_count):
-            images = browser_images
-        elif len(img_urls) >= 2:
-            print(f"Found {len(img_urls)} chapter pages.")
-            images = download_all_images(img_urls, CHAPTER_URL, cookies=cookies)
-            if len(browser_images) > len(images):
-                images = browser_images
+        if not expected_count:
+            expected_count = len(img_urls) if len(img_urls) >= 2 else len(browser_images)
+
+        if len(img_urls) >= 2:
+            print(f"Found {len(img_urls)} chapter pages (browser pre-collected {len(browser_images)}).")
+            if len(browser_images) >= len(img_urls):
+                images = merge_indexed_images(browser_images)
+            elif browser_images:
+                images = download_missing_images(img_urls, browser_images, CHAPTER_URL, cookies=cookies)
+            else:
+                images = download_all_images(img_urls, CHAPTER_URL, cookies=cookies)
         else:
-            images = browser_images
+            images = merge_indexed_images(browser_images)
+
+        if not is_download_complete(len(images), expected_count) and use_browser and not is_browser_required_url(CHAPTER_URL):
+            if not is_paywall_page(html, CHAPTER_URL, len(images)):
+                print(f"[fallback] incomplete ({len(images)}/{expected_count}); retrying with smart_run_browser...")
+                try:
+                    smart_images, _, _, smart_report = smart_run_browser(CHAPTER_URL)
+                    if len(smart_images) > len(images):
+                        images = merge_indexed_images(smart_images)
+                        sel_cnt = int(smart_report.get("selected_count") or len(images))
+                        expected_count = sel_cnt if sel_cnt >= 2 else len(images)
+                except Exception as e:
+                    print(f"[fallback] smart_run_browser failed: {e}")
 
         if not is_download_complete(len(images), expected_count):
             if not use_browser:
@@ -4359,7 +4769,9 @@ def main():
             if not skip_cache:
                 merge_delete_download_key(cache_key, only_if_pending=True)
             delete_status_messages_on_error(CHAT_ID, CLEANUP_MSG_IDS, is_stitch=is_stitch)
-            if len(images) >= 2 and expected_count > len(images):
+            if is_paywall_page(html, CHAPTER_URL, len(images)):
+                send_message(CHAT_ID, "🔒 این چپتر قفل یا پولی است و نیاز به اشتراک یا سکه دارد.")
+            elif len(images) >= 2 and expected_count > len(images):
                 send_message(CHAT_ID, f"❌ دانلود تصاویر چپتر ناقص بود (فقط {len(images)} از {expected_count} صفحه دریافت شد).")
             else:
                 send_message(CHAT_ID, "❌ دانلود تصاویر چپتر ناموفق بود.")
@@ -4370,7 +4782,8 @@ def main():
     chap = CHAPTER_LABEL or guessed_chap
 
     deliver_and_cache(
-        downloads, CHAPTER_URL, cache_key, title, chap, images, is_stitch, target_width, target_height
+        downloads, CHAPTER_URL, cache_key, title, chap, images, is_stitch, target_width, target_height,
+        expected_count=locals().get("expected_count", 0),
     )
     delete_messages(CHAT_ID, CLEANUP_MSG_IDS)
     print(f"Done! Delivered {title} - {chap}.")
