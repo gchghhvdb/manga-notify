@@ -14,7 +14,7 @@ from pathlib import Path
 from urllib.parse import urlparse, urljoin, parse_qs, quote
 
 import requests
-from PIL import Image
+from PIL import Image, ImageDraw, ImageFont
 from bs4 import BeautifulSoup
 from curl_cffi import requests as creq
 
@@ -1892,17 +1892,23 @@ def _extract_gemini_text(data):
 
 
 def _call_gemini_json(prompt_text, image_jpeg_bytes=None):
-    """Calls Gemini Flash and returns (parsed_json_or_None, model_name, err_str)."""
+    """Calls Gemini Flash (text or multimodal with 1+ JPEG images) and returns (parsed_json, model, err)."""
     models, list_err = _discover_gemini_models()
     if not models:
         return None, "", list_err or "مدل فعالی پیدا نشد"
 
     parts = [{"text": prompt_text}]
-    if image_jpeg_bytes:
+    img_list = []
+    if isinstance(image_jpeg_bytes, (bytes, bytearray)):
+        img_list = [bytes(image_jpeg_bytes)]
+    elif isinstance(image_jpeg_bytes, (list, tuple)):
+        img_list = [bytes(b) for b in image_jpeg_bytes if isinstance(b, (bytes, bytearray)) and b]
+
+    for img_b in img_list:
         parts.append({
             "inline_data": {
                 "mime_type": "image/jpeg",
-                "data": base64.b64encode(image_jpeg_bytes).decode("ascii"),
+                "data": base64.b64encode(img_b).decode("ascii"),
             }
         })
 
@@ -1914,11 +1920,12 @@ def _call_gemini_json(prompt_text, image_jpeg_bytes=None):
         },
     }
 
+    req_timeout = 65 if img_list else 45
     errors = []
     for model in models[:4]:
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
         try:
-            r = requests.post(url, params={"key": GEMINI_API_KEY}, json=body, timeout=45)
+            r = requests.post(url, params={"key": GEMINI_API_KEY}, json=body, timeout=req_timeout)
             if r.status_code == 200:
                 txt = _extract_gemini_text(r.json())
                 if txt:
@@ -3543,6 +3550,266 @@ def smart_run_browser(url):
                 pass
 
 
+
+def _load_vision_font(size=22):
+    for path in (
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+        "/usr/share/fonts/truetype/freefont/FreeSansBold.ttf",
+    ):
+        if os.path.exists(path):
+            try:
+                return ImageFont.truetype(path, size)
+            except Exception:
+                pass
+    try:
+        return ImageFont.load_default(size=size)
+    except TypeError:
+        return ImageFont.load_default()
+
+
+def _render_vision_tile(raw_bytes, tile_w=240, tile_h=300):
+    """Renders a clean thumbnail tile; for tall manhwa strips shows top + bottom halves clearly."""
+    tile = Image.new("RGB", (tile_w, tile_h), (30, 30, 36))
+    try:
+        im = Image.open(io.BytesIO(raw_bytes))
+        if im.mode in ("RGBA", "LA", "P"):
+            bg = Image.new("RGB", im.size, (255, 255, 255))
+            if im.mode == "P":
+                im = im.convert("RGBA")
+            bg.paste(im, mask=im.split()[-1] if im.mode in ("RGBA", "LA") else None)
+            im = bg
+        elif im.mode != "RGB":
+            im = im.convert("RGB")
+    except Exception:
+        draw = ImageDraw.Draw(tile)
+        draw.rectangle([0, 0, tile_w - 1, tile_h - 1], outline=(220, 60, 60), width=3)
+        return tile
+
+    try:
+        w, h = im.size
+        if w <= 0 or h <= 0:
+            return tile
+
+        aspect = h / float(w)
+        if aspect > 2.2:
+            # Tall vertical manhwa strip: scale to tile_w and show top half + bottom half split by yellow bar
+            scaled_h = max(tile_h, int(round(h * (tile_w / float(w)))))
+            resized = im.resize((tile_w, scaled_h), Image.Resampling.LANCZOS)
+            half_h = (tile_h - 4) // 2
+            top_part = resized.crop((0, 0, tile_w, min(half_h, scaled_h)))
+            bot_start = max(0, scaled_h - half_h)
+            bot_part = resized.crop((0, bot_start, tile_w, scaled_h))
+            tile.paste(top_part, (0, 0))
+            draw = ImageDraw.Draw(tile)
+            draw.rectangle([0, half_h, tile_w, half_h + 3], fill=(245, 195, 45))
+            tile.paste(bot_part, (0, half_h + 4))
+            resized.close()
+        else:
+            scale = min(tile_w / float(w), tile_h / float(h))
+            nw = max(1, int(round(w * scale)))
+            nh = max(1, int(round(h * scale)))
+            resized = im.resize((nw, nh), Image.Resampling.LANCZOS)
+            ox = (tile_w - nw) // 2
+            oy = (tile_h - nh) // 2
+            tile.paste(resized, (ox, oy))
+            resized.close()
+    finally:
+        im.close()
+
+    return tile
+
+
+def _build_vision_contact_sheets(indexed_images, cols=4, max_per_sheet=16, tile_w=240, tile_h=300):
+    """Builds 1 or more labeled JPEG contact sheets with crisp #N badges for Gemini Vision."""
+    font = _load_vision_font(22)
+    pad = 10
+    sheets = []
+
+    for start in range(0, len(indexed_images), max_per_sheet):
+        chunk = indexed_images[start:start + max_per_sheet]
+        rows = max(1, math.ceil(len(chunk) / float(cols)))
+        sheet_w = cols * tile_w + (cols + 1) * pad
+        sheet_h = rows * tile_h + (rows + 1) * pad
+        canvas = Image.new("RGB", (sheet_w, sheet_h), (18, 18, 22))
+        draw = ImageDraw.Draw(canvas)
+
+        for slot, (page_num, raw_bytes) in enumerate(chunk):
+            r = slot // cols
+            c = slot % cols
+            x0 = pad + c * (tile_w + pad)
+            y0 = pad + r * (tile_h + pad)
+            tile = _render_vision_tile(raw_bytes, tile_w=tile_w, tile_h=tile_h)
+            canvas.paste(tile, (x0, y0))
+            tile.close()
+
+            draw.rectangle([x0, y0, x0 + tile_w - 1, y0 + tile_h - 1], outline=(95, 95, 110), width=2)
+
+            label = f"#{page_num}"
+            try:
+                tb = draw.textbbox((0, 0), label, font=font)
+                tw = tb[2] - tb[0]
+                th = tb[3] - tb[1]
+            except Exception:
+                tw, th = len(label) * 12, 22
+            bx1 = x0 + tw + 16
+            by1 = y0 + th + 12
+            draw.rectangle([x0, y0, bx1, by1], fill=(210, 32, 48))
+            draw.text((x0 + 8, y0 + 4), label, fill=(255, 255, 255), font=font)
+
+        buf = io.BytesIO()
+        canvas.save(buf, format="JPEG", quality=78, optimize=True)
+        canvas.close()
+        sheets.append(buf.getvalue())
+
+    return sheets
+
+
+def _pick_pages_for_vision(images, max_inspect=32):
+    """
+    Selects up to 32 pages (max 2 contact sheets) to visually inspect:
+    - If <= 32 pages: inspects ALL pages.
+    - If > 32 pages: inspects first 12 + last 12 + up to 8 suspicious middle pages (outlier width/aspect/size).
+    """
+    n = len(images)
+    if n <= max_inspect:
+        return [(i + 1, images[i][1]) for i in range(n)]
+
+    # Measure widths/heights/sizes quickly to flag outlier middle images
+    dims = []
+    widths = []
+    for i, (_, raw) in enumerate(images):
+        w, h = 0, 0
+        try:
+            with Image.open(io.BytesIO(raw)) as im:
+                w, h = im.size
+        except Exception:
+            pass
+        dims.append((w, h, len(raw)))
+        if w > 0:
+            widths.append(w)
+
+    widths.sort()
+    median_w = widths[len(widths) // 2] if widths else 800
+
+    chosen = set(range(1, 13)) | set(range(n - 11, n + 1))
+
+    middle_scores = []
+    for pnum in range(13, n - 11):
+        w, h, sz = dims[pnum - 1]
+        score = 0
+        if w == 0 or h == 0:
+            score += 5
+        else:
+            if median_w > 0 and abs(w - median_w) / float(median_w) > 0.22:
+                score += 3
+            if (h / float(w)) < 0.8:
+                score += 3
+        if sz < 40000:
+            score += 2
+        if score > 0:
+            middle_scores.append((score, pnum))
+
+    middle_scores.sort(key=lambda x: (-x[0], x[1]))
+    slots_left = max_inspect - len(chosen)
+    for _, pnum in middle_scores[:slots_left]:
+        chosen.add(pnum)
+
+    ordered = sorted(chosen)
+    return [(pnum, images[pnum - 1][1]) for pnum in ordered]
+
+
+def ai_vision_inspect_images(page_url, images):
+    """
+    Uses Gemini Vision on labeled contact sheets to visually inspect downloaded chapter pages:
+    - Removes ONLY 100% confirmed non-story junk (ads, scanlation recruitment/Discord/Patreon credits,
+      broken/error placeholders, unrelated cover thumbnails).
+    - Checks whether the artwork appears visually scrambled/shuffled (DRM tile scramble).
+    Returns (cleaned_images, vision_info_dict).
+    """
+    if not GEMINI_API_KEY or len(images) < 2:
+        return images, {"status": "غیرفعال", "checked": 0, "removed": [], "scrambled": False, "summary_fa": ""}
+
+    t0 = time.time()
+    picked = _pick_pages_for_vision(images, max_inspect=32)
+    inspected_nums = {pnum for pnum, _ in picked}
+
+    try:
+        sheets = _build_vision_contact_sheets(picked, cols=4, max_per_sheet=16, tile_w=240, tile_h=300)
+    except Exception as e:
+        print(f"[smart-vision] contact sheet build error: {e}")
+        return images, {"status": f"خطای آماده‌سازی ({str(e)[:40]})", "checked": 0, "removed": [], "scrambled": False, "summary_fa": ""}
+
+    prompt = (
+        "You are visually inspecting downloaded manga/manhwa chapter pages shown in the attached contact sheet image(s).\n"
+        "Each tile has a red page number badge (#1, #2, ...) at its top-left corner.\n"
+        "Note: Very tall vertical manhwa strips are displayed as top-half + bottom-half separated by a thin yellow bar — that is normal.\n\n"
+        "TASK 1 — IDENTIFY PURE JUNK PAGES TO REMOVE (BE VERY CONSERVATIVE!):\n"
+        "Put a page number in 'remove_pages' ONLY if you are 100% visually certain the ENTIRE tile is NOT manga/manhwa story content:\n"
+        "  • External ad banners (gambling, casino, betting, adult/dating ads, app install ads)\n"
+        "  • Scanlation group credit/promo/recruitment/Discord/Patreon/Ko-fi/donation/'Read on ...' pages that contain NO comic story panels\n"
+        "  • Broken/blank/solid-color error placeholders ('404', 'Image not found', 'Forbidden', corrupted static)\n"
+        "  • Unrelated recommended manga cover thumbnails or site logos\n"
+        "STRICT SAFETY RULE: NEVER remove real comic/manga/manhwa story pages, chapter cover/title illustrations, "
+        "omake/bonus art, sound-effect panels, black/white transition panels that belong to a vertical webtoon strip, "
+        "or story pages that merely have a small watermark/logo in the corner! When in doubt, KEEP the page.\n\n"
+        "TASK 2 — CHECK FOR SCRAMBLED/SHUFFLED ARTWORK:\n"
+        "Set 'is_scrambled' to true ONLY if the comic panels inside the pages look visibly cut into misaligned/shuffled puzzle blocks (anti-scraping DRM scramble).\n\n"
+        "Return ONLY JSON:\n"
+        '{"remove_pages": [1, 21], "is_scrambled": false, "summary_fa": "یک جمله کوتاه فارسی درباره وضعیت بصری تصاویر و دلیل حذف موارد اضافی (در صورت وجود)"}\n\n'
+        f"Source URL: {page_url}\n"
+        f"Total chapter pages: {len(images)} | Inspected page numbers in sheets: {sorted(inspected_nums)}"
+    )
+
+    parsed, model, err = _call_gemini_json(prompt, image_jpeg_bytes=sheets)
+    dt = round(time.time() - t0, 1)
+    if not isinstance(parsed, dict):
+        print(f"[smart-vision] Gemini Vision failed ({err})")
+        return images, {"status": f"خطا ({err})", "checked": len(picked), "removed": [], "scrambled": False, "summary_fa": ""}
+
+    raw_remove = parsed.get("remove_pages") or []
+    valid_remove = []
+    for x in raw_remove:
+        if isinstance(x, int) and x in inspected_nums and x not in valid_remove:
+            valid_remove.append(x)
+    valid_remove.sort()
+
+    # Safety guard: never wipe out a large fraction of the chapter or leave < 2 pages
+    max_allowed_remove = max(2, int(len(images) * 0.35))
+    if len(valid_remove) > max_allowed_remove or (len(images) - len(valid_remove)) < 2:
+        print(f"[smart-vision] safety guard blocked excessive removal ({len(valid_remove)}/{len(images)}).")
+        valid_remove = []
+
+    remove_set = set(valid_remove)
+    cleaned = []
+    for idx, (fname, raw_bytes) in enumerate(images, start=1):
+        if idx in remove_set:
+            continue
+        ext = Path(fname).suffix.lower() or _detect_image_ext(raw_bytes)
+        cleaned.append((f"{len(cleaned) + 1:03d}{ext}", raw_bytes))
+
+    is_scrambled = bool(parsed.get("is_scrambled"))
+    summary_fa = str(parsed.get("summary_fa") or "").strip()[:240]
+
+    if valid_remove:
+        rm_str = "، ".join(f"#{n}" for n in valid_remove[:8])
+        if len(valid_remove) > 8:
+            rm_str += "…"
+        status_txt = f"فعال ✅ ({len(picked)} صفحه دیده شد • {len(valid_remove)} تبلیغ/بنر حذف شد [{rm_str}] • {dt}s)"
+    else:
+        status_txt = f"فعال ✅ ({len(picked)} صفحه دیده شد • همه صفحات اصلی و سالم • {dt}s)"
+
+    print(f"[smart-vision] model={model} checked={len(picked)} removed={valid_remove} scrambled={is_scrambled} dt={dt}s")
+    return cleaned, {
+        "status": status_txt,
+        "checked": len(picked),
+        "removed": valid_remove,
+        "scrambled": is_scrambled,
+        "summary_fa": summary_fa,
+        "model": model,
+    }
+
+
 def send_smart_report(url, success, pages_count, report):
     host = urlparse(url).netloc or url[:40]
     header = "🧠 <b>گزارش تست دانلود هوشمند — موفق ✅</b>" if success else "🧠 <b>گزارش تست دانلود هوشمند — ناموفق ❌</b>"
@@ -3555,6 +3822,10 @@ def send_smart_report(url, success, pages_count, report):
         f"🤖 <b>هوش مصنوعی:</b> {_smart_escape_html(report.get('ai_status') or '-')}",
         f"🔎 <b>تحلیل تصاویر:</b> {report.get('cand_count', 0)} کاندید ← {report.get('selected_count', 0)} صفحه اصلی ← <b>{pages_count} دانلودشده</b>",
     ]
+    if report.get("vision_status"):
+        lines.append(f"👁 <b>بینایی هوش مصنوعی:</b> {_smart_escape_html(report['vision_status'])}")
+    if report.get("vision_scrambled"):
+        lines.append("⚠️ <b>هشدار بصری:</b> تصاویر احتمالاً پازلی/درهم‌ریخته (DRM) هستند.")
     if report.get("dl_method"):
         lines.append(f"📥 <b>روش دریافت:</b> {_smart_escape_html(report['dl_method'])}")
     if report.get("elapsed"):
@@ -3563,6 +3834,8 @@ def send_smart_report(url, success, pages_count, report):
         lines.append(f"📊 <b>جزئیات:</b> <code>{_smart_escape_html(report['debug'])}</code>")
     if report.get("note_fa"):
         lines.append(f"\n💬 <b>توضیح هوش مصنوعی:</b> {_smart_escape_html(report['note_fa'])}")
+    if report.get("vision_summary_fa"):
+        lines.append(f"👁‍🗨 <b>گزارش بصری:</b> {_smart_escape_html(report['vision_summary_fa'])}")
     send_message(CHAT_ID, "\n".join(lines), parse_mode="HTML")
 
 
@@ -3584,6 +3857,16 @@ def run_smart_download(use_browser):
             delete_messages(CHAT_ID, CLEANUP_MSG_IDS)
             send_smart_report(CHAPTER_URL, False, len(images or []), report)
             return
+
+    # Gemini Vision post-download inspection (ONLY active in /testdl SMART_MODE)
+    if GEMINI_API_KEY and len(images) >= 2:
+        t_vis = time.time()
+        images, vis_info = ai_vision_inspect_images(CHAPTER_URL, images)
+        report["vision_status"] = vis_info.get("status") or ""
+        report["vision_scrambled"] = bool(vis_info.get("scrambled"))
+        report["vision_summary_fa"] = vis_info.get("summary_fa") or ""
+        if report.get("elapsed"):
+            report["elapsed"] = round(float(report["elapsed"]) + (time.time() - t_vis), 1)
 
     guessed_series, guessed_chap = guess_title_from_url(CHAPTER_URL)
     title = SERIES_TITLE or ai_title or guessed_series
