@@ -7,6 +7,7 @@ import math
 import time
 import base64
 import hashlib
+import zlib
 import zipfile
 import tempfile
 import unicodedata
@@ -51,6 +52,7 @@ GIST_API = f"https://api.github.com/gists/{GIST_ID}"
 GIST_HEADERS = {
     "Authorization": f"token {GIST_TOKEN}",
     "Accept": "application/vnd.github+json",
+    "User-Agent": "manga-download-bot",
 }
 TG_BASE = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}"
 TG_FILE_BASE = f"https://api.telegram.org/file/bot{TELEGRAM_TOKEN}"
@@ -139,8 +141,13 @@ def set_github_output(name, value):
 
 def normalize_cache_key(url):
     p = urlparse(url.strip())
-    base = f"{p.netloc.lower()}{p.path.rstrip('/')}"
-    if "naver.com" in p.netloc.lower() and p.query:
+    netloc = p.netloc.lower()
+    if p.scheme.lower() == "https" and netloc.endswith(":443"):
+        netloc = netloc[:-4]
+    elif p.scheme.lower() == "http" and netloc.endswith(":80"):
+        netloc = netloc[:-3]
+    base = f"{netloc}{p.path.rstrip('/')}"
+    if "naver.com" in netloc and p.query:
         qs = parse_qs(p.query)
         tid = (qs.get("titleId") or [""])[0]
         no = (qs.get("no") or [""])[0]
@@ -150,30 +157,30 @@ def normalize_cache_key(url):
 
 
 def build_chapter_url(base_url, ch_num):
+    base_str = str(base_url or "")
     clean_num = str(ch_num).strip()
-    if "rawkuma" in base_url.lower():
+    if not base_str or not clean_num:
         return None
-    if "naver.com" in base_url.lower() and re.search(r"([?&]no=)(\d+)", base_url, re.I):
+    low = base_str.lower()
+    if "rawkuma" in low:
+        return None
+    if "naver.com" in low and re.search(r"([?&]no=)(\d+)", base_str, re.I):
         return re.sub(
             r"([?&]no=)(\d+)",
             lambda m: f"{m.group(1)}{clean_num}",
-            base_url,
+            base_str,
             count=1,
             flags=re.I,
         )
-    if re.search(r"(chapter|ch|ep)([-_/])(\d+(?:[.-]\d+)?)", base_url, re.I):
-        return re.sub(
-            r"(chapter|ch|ep)([-_/])(\d+(?:[.-]\d+)?)",
-            lambda m: f"{m.group(1)}{m.group(2)}{clean_num}",
-            base_url,
-            count=1,
-            flags=re.I,
-        )
-    if re.search(r"/(\d+(?:[.-]\d+)?)(/?)(?=$|[?#])", base_url):
+    matches = list(re.finditer(r"(?<![a-z0-9])(chapter|ch|ep)([-_/])(\d+(?:[.-]\d+)?)", base_str, re.I))
+    if matches:
+        last = matches[-1]
+        return f"{base_str[:last.start()]}{last.group(1)}{last.group(2)}{clean_num}{base_str[last.end():]}"
+    if re.search(r"/(\d+(?:[.-]\d+)?)(/?)(?=$|[?#])", base_str):
         return re.sub(
             r"/(\d+(?:[.-]\d+)?)(/?)(?=$|[?#])",
             lambda m: f"/{clean_num}{m.group(2)}",
-            base_url,
+            base_str,
             count=1,
         )
     return None
@@ -223,13 +230,25 @@ def natural_sort_key(text):
 def load_downloads():
     r = requests.get(GIST_API, headers=GIST_HEADERS, timeout=30)
     r.raise_for_status()
-    files = r.json().get("files", {})
-    if DOWNLOADS_FILE not in files:
+    payload = r.json()
+    files = payload.get("files") if isinstance(payload, dict) else None
+    if not isinstance(files, dict):
+        raise ValueError("Gist response missing files object")
+    file_obj = files.get(DOWNLOADS_FILE)
+    if not isinstance(file_obj, dict):
         return {}
-    try:
-        return json.loads(files[DOWNLOADS_FILE]["content"])
-    except Exception:
+    if file_obj.get("truncated") and file_obj.get("raw_url"):
+        raw_r = requests.get(file_obj["raw_url"], headers=GIST_HEADERS, timeout=30)
+        raw_r.raise_for_status()
+        raw_text = raw_r.text
+    else:
+        raw_text = file_obj.get("content") or ""
+    if not raw_text.strip():
         return {}
+    parsed = json.loads(raw_text)
+    if not isinstance(parsed, dict):
+        raise ValueError("Invalid downloads.json payload")
+    return parsed
 
 
 def save_downloads(data):
@@ -322,14 +341,27 @@ def delete_status_messages_on_error(chat_id, msg_ids_str, is_stitch=False):
 
 
 def send_message(chat_id, text, parse_mode=None):
-    payload = {"chat_id": str(chat_id), "text": text, "disable_web_page_preview": True}
-    if parse_mode:
-        payload["parse_mode"] = parse_mode
-    requests.post(
-        f"{TG_BASE}/sendMessage",
-        json=payload,
-        timeout=30,
-    )
+    safe_text = str(text or "")
+    mode = parse_mode
+    if len(safe_text) > 4096:
+        if mode == "HTML":
+            safe_text = re.sub(r"<[^>]+>", "", safe_text)
+            mode = None
+        safe_text = safe_text[:4093] + "..."
+    payload = {"chat_id": str(chat_id), "text": safe_text, "disable_web_page_preview": True}
+    if mode:
+        payload["parse_mode"] = mode
+    try:
+        r = requests.post(f"{TG_BASE}/sendMessage", json=payload, timeout=30)
+        data = r.json()
+        if not isinstance(data, dict) or not data.get("ok"):
+            desc = data.get("description") if isinstance(data, dict) else r.text[:160]
+            print(f"[tg] sendMessage failed (HTTP {r.status_code}): {desc}")
+            return False
+        return True
+    except Exception as e:
+        print(f"[tg] sendMessage error: {e}")
+        return False
 
 
 def delete_messages(chat_id, msg_ids_str):
@@ -352,14 +384,28 @@ def delete_messages(chat_id, msg_ids_str):
 def send_document_by_id(chat_id, file_id, caption="", reply_markup=None):
     payload = {"chat_id": str(chat_id), "document": file_id}
     if caption:
-        payload["caption"] = caption
+        safe_cap = str(caption)
+        payload["caption"] = safe_cap[:1021] + "..." if len(safe_cap) > 1024 else safe_cap
     if reply_markup:
         payload["reply_markup"] = reply_markup
-    requests.post(f"{TG_BASE}/sendDocument", json=payload, timeout=30)
+    try:
+        r = requests.post(f"{TG_BASE}/sendDocument", json=payload, timeout=30)
+        data = r.json()
+        if not isinstance(data, dict) or not data.get("ok"):
+            desc = data.get("description") if isinstance(data, dict) else r.text[:160]
+            print(f"[tg] sendDocumentById failed (HTTP {r.status_code}): {desc}")
+            return False
+        return True
+    except Exception as e:
+        print(f"[tg] sendDocumentById error: {e}")
+        return False
 
 
 def send_document(chat_id, file_path, caption, reply_markup=None, mime_type="application/zip"):
-    form_data = {"chat_id": str(chat_id), "caption": caption}
+    safe_cap = str(caption or "")
+    if len(safe_cap) > 1024:
+        safe_cap = safe_cap[:1021] + "..."
+    form_data = {"chat_id": str(chat_id), "caption": safe_cap}
     if reply_markup:
         form_data["reply_markup"] = json.dumps(reply_markup, ensure_ascii=False)
     with open(file_path, "rb") as f:
@@ -369,9 +415,13 @@ def send_document(chat_id, file_path, caption, reply_markup=None, mime_type="app
             files={"document": (file_path.name, f, mime_type)},
             timeout=180,
         )
-    data = r.json()
-    if not data.get("ok"):
-        raise RuntimeError(f"Telegram sendDocument failed: {data.get('description')}")
+    try:
+        data = r.json()
+    except ValueError:
+        raise RuntimeError(f"Telegram sendDocument HTTP {r.status_code}: {r.text[:160]}")
+    if not isinstance(data, dict) or not data.get("ok"):
+        desc = data.get("description") if isinstance(data, dict) else r.text[:160]
+        raise RuntimeError(f"Telegram sendDocument failed: {desc}")
     return data["result"]["document"]["file_id"]
 
 
@@ -497,7 +547,14 @@ def extract_json_pages(html):
             and item["url"].startswith("http")
         ]
         if len(valid) >= 2:
-            valid.sort(key=lambda x: float(x.get("order", 0)))
+            def _safe_order(pair):
+                idx_pos, item = pair
+                raw_ord = item.get("order", idx_pos)
+                try:
+                    return (float(raw_ord), idx_pos) if raw_ord is not None and not isinstance(raw_ord, bool) else (float(idx_pos), idx_pos)
+                except (TypeError, ValueError):
+                    return (float(idx_pos), idx_pos)
+            valid = [item for _, item in sorted(enumerate(valid), key=_safe_order)]
             urls = [x["url"] for x in valid if not BAD_URL_RE.search(x["url"])]
             if len(urls) >= 2:
                 return dedupe_keep_order(urls)
@@ -1116,9 +1173,13 @@ def fetch_browser_data(url):
 
     with Camoufox(headless=True, geoip=True) as browser:
         page = browser.new_page()
-        result = fetch_browser_on_page(page, url)
-        page.close()
-        return result
+        try:
+            return fetch_browser_on_page(page, url)
+        finally:
+            try:
+                page.close()
+            except Exception:
+                pass
 
 
 def download_hivetoon_images(img_urls, referer, cookies=None):
@@ -1167,68 +1228,80 @@ def download_hivetoon_images(img_urls, referer, cookies=None):
     probe_url = img_urls[0]
     chosen_mode = None
     chosen_headers = None
+    probe_result = None
 
-    for name, hdrs in header_variants:
-        try:
-            r = session.get(probe_url, headers=hdrs, timeout=20)
-            ctype = (r.headers.get("content-type") or "").split(";")[0].strip().lower()
-            if r.status_code == 200 and len(r.content) >= 3000 and (
-                ctype.startswith("image/")
-                or not r.content[:20].lstrip().lower().startswith((b"<!doctype", b"<html"))
-            ):
-                chosen_mode = "direct"
-                chosen_headers = hdrs
-                print(f"[hivetoon] direct mode worked: {name}")
-                break
-            srv = r.headers.get("server", "")
-            cf = r.headers.get("cf-mitigated", "")
-            print(f"[hivetoon] probe {name} -> status={r.status_code} server={srv} cf={cf}")
-        except Exception as e:
-            print(f"[hivetoon] probe {name} error: {str(e)[:60]}")
-
-    if not chosen_mode:
-        try:
-            wsrv_probe = f"https://wsrv.nl/?url={quote(probe_url, safe='')}&q=95"
-            r = requests.get(wsrv_probe, headers={"Accept": "image/*,*/*;q=0.8"}, timeout=25)
-            ctype = (r.headers.get("content-type") or "").split(";")[0].strip().lower()
-            if r.status_code == 200 and len(r.content) >= 3000 and ctype.startswith("image/"):
-                chosen_mode = "wsrv"
-                print("[hivetoon] wsrv proxy mode worked.")
-            else:
-                print(f"[hivetoon] wsrv probe failed: status={r.status_code} body={r.text[:100]}")
-        except Exception as e:
-            print(f"[hivetoon] wsrv probe error: {str(e)[:60]}")
-
-    if not chosen_mode:
-        return []
-
-    downloaded = []
-    for idx, url in enumerate(img_urls, start=1):
-        content = None
-        ext = ".jpg"
-        for attempt in range(2):
+    try:
+        for name, hdrs in header_variants:
             try:
-                if chosen_mode == "direct":
-                    r = session.get(url, headers=chosen_headers, timeout=25)
+                r = session.get(probe_url, headers=hdrs, timeout=20)
+                ctype = (r.headers.get("content-type") or "").split(";")[0].strip().lower()
+                if r.status_code == 200 and len(r.content) >= 3000 and (
+                    ctype.startswith("image/")
+                    or not r.content[:20].lstrip().lower().startswith((b"<!doctype", b"<html"))
+                ):
+                    chosen_mode = "direct"
+                    chosen_headers = hdrs
+                    probe_result = (r.content, ctype)
+                    print(f"[hivetoon] direct mode worked: {name}")
+                    break
+                srv = r.headers.get("server", "")
+                cf = r.headers.get("cf-mitigated", "")
+                print(f"[hivetoon] probe {name} -> status={r.status_code} server={srv} cf={cf}")
+            except Exception as e:
+                print(f"[hivetoon] probe {name} error: {str(e)[:60]}")
+
+        if not chosen_mode:
+            try:
+                wsrv_probe = f"https://wsrv.nl/?url={quote(probe_url, safe='')}&q=95"
+                r = requests.get(wsrv_probe, headers={"Accept": "image/*,*/*;q=0.8"}, timeout=25)
+                ctype = (r.headers.get("content-type") or "").split(";")[0].strip().lower()
+                if r.status_code == 200 and len(r.content) >= 3000 and ctype.startswith("image/"):
+                    chosen_mode = "wsrv"
+                    probe_result = (r.content, ctype)
+                    print("[hivetoon] wsrv proxy mode worked.")
                 else:
-                    wsrv_url = f"https://wsrv.nl/?url={quote(url, safe='')}&q=95"
-                    r = requests.get(wsrv_url, headers={"Accept": "image/*,*/*;q=0.8"}, timeout=30)
-                if r.status_code == 200 and len(r.content) >= 3000:
-                    ctype = (r.headers.get("content-type") or "").split(";")[0].strip().lower()
-                    if ctype.startswith("image/") or not r.content[:20].lstrip().lower().startswith((b"<!doctype", b"<html")):
-                        content = r.content
-                        ext = MIME_EXT.get(ctype) or Path(urlparse(url).path).suffix.lower() or ".jpg"
-                        if ext not in (".jpg", ".jpeg", ".png", ".webp", ".avif"):
-                            ext = ".jpg"
-                        break
-            except Exception:
-                pass
-            time.sleep(0.5)
+                    print(f"[hivetoon] wsrv probe failed: status={r.status_code} body={r.text[:100]}")
+            except Exception as e:
+                print(f"[hivetoon] wsrv probe error: {str(e)[:60]}")
 
-        if content:
-            downloaded.append((f"{idx:03d}{ext}", content))
+        if not chosen_mode:
+            return []
 
-    return downloaded
+        downloaded = []
+        for idx, url in enumerate(img_urls, start=1):
+            content = None
+            ext = ".jpg"
+            if idx == 1 and probe_result is not None:
+                content, ctype = probe_result
+                ext = MIME_EXT.get(ctype) or Path(urlparse(url).path).suffix.lower() or ".jpg"
+                if ext not in (".jpg", ".jpeg", ".png", ".webp", ".avif"):
+                    ext = ".jpg"
+            else:
+                for attempt in range(2):
+                    try:
+                        if chosen_mode == "direct":
+                            r = session.get(url, headers=chosen_headers, timeout=25)
+                        else:
+                            wsrv_url = f"https://wsrv.nl/?url={quote(url, safe='')}&q=95"
+                            r = requests.get(wsrv_url, headers={"Accept": "image/*,*/*;q=0.8"}, timeout=30)
+                        if r.status_code == 200 and len(r.content) >= 3000:
+                            ctype = (r.headers.get("content-type") or "").split(";")[0].strip().lower()
+                            if ctype.startswith("image/") or not r.content[:20].lstrip().lower().startswith((b"<!doctype", b"<html")):
+                                content = r.content
+                                ext = MIME_EXT.get(ctype) or Path(urlparse(url).path).suffix.lower() or ".jpg"
+                                if ext not in (".jpg", ".jpeg", ".png", ".webp", ".avif"):
+                                    ext = ".jpg"
+                                break
+                    except Exception:
+                        pass
+                    time.sleep(0.5)
+
+            if content:
+                downloaded.append((f"{idx:03d}{ext}", content))
+
+        return downloaded
+    finally:
+        session.close()
 
 
 def download_all_images(img_urls, referer, cookies=None):
@@ -1252,42 +1325,44 @@ def download_all_images(img_urls, referer, cookies=None):
         headers["Origin"] = f"{parsed_ref.scheme}://{parsed_ref.netloc}"
 
     downloaded = []
-    for idx, url in enumerate(img_urls, start=1):
-        content = None
-        ext = ".webp"
-        last_status = None
-        for attempt in range(3):
-            try:
-                hdrs = headers if attempt < 2 else {
-                    "Referer": f"{parsed_ref.scheme}://{parsed_ref.netloc}/",
-                    "Accept": headers["Accept"],
-                    "Accept-Language": headers["Accept-Language"],
-                }
-                r = session.get(url, headers=hdrs, timeout=30)
-                last_status = r.status_code
-                if r.status_code == 200 and len(r.content) >= 3000:
-                    ctype = (r.headers.get("content-type") or "").split(";")[0].strip().lower()
-                    if ctype.startswith("image/") or not r.content[:20].lstrip().lower().startswith((b"<!doctype", b"<html")):
-                        content = r.content
-                        ext = MIME_EXT.get(ctype) or Path(urlparse(url).path).suffix.lower() or ".jpg"
-                        if ext not in (".jpg", ".jpeg", ".png", ".webp", ".avif"):
-                            ext = ".jpg"
-                        break
-            except Exception as e:
-                last_status = str(e)[:40]
-            if attempt < 2:
-                time.sleep(1 + attempt)
+    try:
+        for idx, url in enumerate(img_urls, start=1):
+            content = None
+            ext = ".webp"
+            last_status = None
+            for attempt in range(3):
+                try:
+                    hdrs = headers if attempt < 2 else {
+                        "Referer": f"{parsed_ref.scheme}://{parsed_ref.netloc}/",
+                        "Accept": headers["Accept"],
+                        "Accept-Language": headers["Accept-Language"],
+                    }
+                    r = session.get(url, headers=hdrs, timeout=30)
+                    last_status = r.status_code
+                    if r.status_code == 200 and len(r.content) >= 3000:
+                        ctype = (r.headers.get("content-type") or "").split(";")[0].strip().lower()
+                        if ctype.startswith("image/") or not r.content[:20].lstrip().lower().startswith((b"<!doctype", b"<html")):
+                            content = r.content
+                            ext = MIME_EXT.get(ctype) or Path(urlparse(url).path).suffix.lower() or ".jpg"
+                            if ext not in (".jpg", ".jpeg", ".png", ".webp", ".avif"):
+                                ext = ".jpg"
+                            break
+                except Exception as e:
+                    last_status = str(e)[:40]
+                if attempt < 2:
+                    time.sleep(1 + attempt)
 
-        if content:
-            downloaded.append((f"{idx:03d}{ext}", content))
-        else:
-            if idx <= 3:
-                print(f"[dl] img {idx} failed (status={last_status}): {url[:90]}")
-            if idx >= 3 and len(downloaded) == 0:
-                print("[dl] first 3 images failed; stopping fast download early.")
-                break
-
-    return downloaded
+            if content:
+                downloaded.append((f"{idx:03d}{ext}", content))
+            else:
+                if idx <= 3:
+                    print(f"[dl] img {idx} failed (status={last_status}): {url[:90]}")
+                if idx >= 3 and len(downloaded) == 0:
+                    print("[dl] first 3 images failed; stopping fast download early.")
+                    break
+        return downloaded
+    finally:
+        session.close()
 
 
 def fetch_raw_file_from_telegram(file_id):
@@ -1399,35 +1474,42 @@ def extract_cbz_images(raw_bytes):
                 if ext == ".jpeg":
                     ext = ".jpg"
                 images.append((f"{idx:03d}{ext}", data))
-    except zipfile.BadZipFile:
-        return [], "فایل CBZ معتبر نیست یا خراب است"
+    except (zipfile.BadZipFile, RuntimeError, EOFError, zlib.error):
+        return [], "فایل CBZ معتبر نیست، رمزگذاری شده یا خراب است"
     return images, None
 
 
 def fetch_images_from_telegram(file_ids):
     images = []
     for fid in file_ids:
-        r = requests.get(f"{TG_BASE}/getFile", params={"file_id": fid}, timeout=30)
-        data = r.json()
-        if not data.get("ok"):
-            print(f"[tg-zip] getFile failed (probably >20MB): {data.get('description')}")
+        try:
+            r = requests.get(f"{TG_BASE}/getFile", params={"file_id": fid}, timeout=30)
+            data = r.json()
+            if not isinstance(data, dict) or not data.get("ok"):
+                desc = data.get("description") if isinstance(data, dict) else r.text[:160]
+                print(f"[tg-zip] getFile failed (probably >20MB): {desc}")
+                return None
+            file_path = (data.get("result") or {}).get("file_path")
+            if not file_path:
+                return None
+            dl = requests.get(f"{TG_FILE_BASE}/{file_path}", timeout=120)
+            if dl.status_code != 200:
+                return None
+            with zipfile.ZipFile(io.BytesIO(dl.content), "r") as zf:
+                names = [
+                    n for n in zf.namelist()
+                    if not n.endswith("/")
+                    and not _is_zip_junk(n)
+                    and re.search(r"\.(?:jpe?g|jfif|png|webp|bmp|avif|gif)$", n, re.I)
+                ]
+                names.sort(key=natural_sort_key)
+                if names:
+                    print(f"[tg-zip] sorted {len(names)} images: {names[:5]} ... {names[-3:]}")
+                for name in names:
+                    images.append((name, zf.read(name)))
+        except (requests.RequestException, ValueError, zipfile.BadZipFile, RuntimeError, EOFError, zlib.error, KeyError) as e:
+            print(f"[tg-zip] error reading Telegram ZIP: {e}")
             return None
-        file_path = data["result"]["file_path"]
-        dl = requests.get(f"{TG_FILE_BASE}/{file_path}", timeout=120)
-        if dl.status_code != 200:
-            return None
-        with zipfile.ZipFile(io.BytesIO(dl.content), "r") as zf:
-            names = [
-                n for n in zf.namelist()
-                if not n.endswith("/")
-                and not _is_zip_junk(n)
-                and re.search(r"\.(?:jpe?g|jfif|png|webp|bmp|avif|gif)$", n, re.I)
-            ]
-            names.sort(key=natural_sort_key)
-            if names:
-                print(f"[tg-zip] sorted {len(names)} images: {names[:5]} ... {names[-3:]}")
-            for name in names:
-                images.append((name, zf.read(name)))
     return images if len(images) >= 2 else None
 
 
@@ -1473,39 +1555,62 @@ def stitch_images_single_jpg(images):
     if len(pil_pages) < 1:
         raise RuntimeError("No valid images to stitch.")
 
-    W = max(p.width for p in pil_pages)
-    scaled_heights = [max(1, round(W * p.height / p.width)) for p in pil_pages]
-    total = sum(scaled_heights)
-
-    if total > MAX_JPEG_DIM:
-        scale = MAX_JPEG_DIM / total
-        W = max(1, round(W * scale))
+    canvas = None
+    try:
+        if len(pil_pages) > MAX_JPEG_DIM:
+            raise RuntimeError("Too many images for a single JPEG.")
+        W = min(MAX_JPEG_DIM, max(p.width for p in pil_pages))
         scaled_heights = [max(1, round(W * p.height / p.width)) for p in pil_pages]
         total = sum(scaled_heights)
 
-    canvas = Image.new("RGB", (W, total), (255, 255, 255))
-    y = 0
-    for p, sh in zip(pil_pages, scaled_heights):
-        if p.width != W or p.height != sh:
-            resized = p.resize((W, sh), Image.Resampling.LANCZOS)
-            canvas.paste(resized, (0, y))
-            resized.close()
-        else:
-            canvas.paste(p, (0, y))
-        y += sh
-        p.close()
+        if total > MAX_JPEG_DIM:
+            scale = MAX_JPEG_DIM / total
+            W = max(1, min(MAX_JPEG_DIM, int(W * scale)))
+            scaled_heights = [max(1, int(W * p.height / p.width)) for p in pil_pages]
+            total = sum(scaled_heights)
+            while total > MAX_JPEG_DIM:
+                excess = total - MAX_JPEG_DIM
+                order = sorted(range(len(scaled_heights)), key=lambda i: scaled_heights[i], reverse=True)
+                reduced = False
+                for idx_h in order:
+                    if excess <= 0:
+                        break
+                    if scaled_heights[idx_h] > 1:
+                        scaled_heights[idx_h] -= 1
+                        excess -= 1
+                        reduced = True
+                if not reduced:
+                    break
+                total = sum(scaled_heights)
 
-    result_bytes = None
-    for q, subsamp in ((98, 0), (95, 0), (92, 2), (88, 2)):
-        buf = io.BytesIO()
-        canvas.save(buf, format="JPEG", quality=q, subsampling=subsamp, optimize=True)
-        data = buf.getvalue()
-        result_bytes = data
-        if len(data) <= MAX_SINGLE_JPG_BYTES:
-            break
+        canvas = Image.new("RGB", (W, total), (255, 255, 255))
+        y = 0
+        for p, sh in zip(pil_pages, scaled_heights):
+            if p.width != W or p.height != sh:
+                resized = p.resize((W, sh), Image.Resampling.LANCZOS)
+                try:
+                    canvas.paste(resized, (0, y))
+                finally:
+                    resized.close()
+            else:
+                canvas.paste(p, (0, y))
+            y += sh
 
-    canvas.close()
-    return result_bytes, W, total
+        result_bytes = None
+        for q, subsamp in ((98, 0), (95, 0), (92, 2), (88, 2), (82, 2), (75, 2)):
+            buf = io.BytesIO()
+            canvas.save(buf, format="JPEG", quality=q, subsampling=subsamp, optimize=True)
+            data = buf.getvalue()
+            result_bytes = data
+            if len(data) <= MAX_SINGLE_JPG_BYTES:
+                break
+
+        return result_bytes, W, total
+    finally:
+        if canvas is not None:
+            canvas.close()
+        for p in pil_pages:
+            p.close()
 
 
 def stitch_images_balanced(images, target_width=0, target_height=STITCH_TARGET_HEIGHT):
@@ -1513,52 +1618,60 @@ def stitch_images_balanced(images, target_width=0, target_height=STITCH_TARGET_H
     if len(pil_pages) < 1:
         raise RuntimeError("No valid images to stitch.")
 
-    W = target_width if target_width > 0 else max(p.width for p in pil_pages)
-    y = 0.0
-    items = []
-    for p in pil_pages:
-        sh = W * p.height / p.width
-        items.append({"img": p, "s": y, "e": y + sh, "sh": sh, "oh": p.height, "ow": p.width})
-        y += sh
+    try:
+        raw_w = target_width if target_width > 0 else max(p.width for p in pil_pages)
+        W = max(1, min(MAX_JPEG_DIM, raw_w))
+        y = 0.0
+        items = []
+        for p in pil_pages:
+            sh = W * p.height / p.width
+            items.append({"img": p, "s": y, "e": y + sh, "sh": sh, "oh": p.height, "ow": p.width})
+            y += sh
 
-    total = round(y)
-    safe_h = max(1000, int(target_height or STITCH_TARGET_HEIGHT))
-    N = max(1, round(total / safe_h))
-    H = math.ceil(total / N)
+        total = max(1, round(y))
+        safe_h = max(1000, min(MAX_JPEG_DIM, int(target_height or STITCH_TARGET_HEIGHT)))
+        N = max(1, round(total / safe_h), math.ceil(total / MAX_JPEG_DIM))
+        H = math.ceil(total / N)
 
-    pad = max(3, len(str(N)))
-    stitched = []
-    for k in range(N):
-        a = k * H
-        b = total if k == N - 1 else (k + 1) * H
-        ch = max(1, round(b - a))
-        canvas = Image.new("RGB", (W, ch), (255, 255, 255))
+        pad = max(3, len(str(N)))
+        stitched = []
+        for k in range(N):
+            a = k * H
+            b = total if k == N - 1 else (k + 1) * H
+            ch = max(1, min(MAX_JPEG_DIM, round(b - a)))
+            canvas = Image.new("RGB", (W, ch), (255, 255, 255))
+            try:
+                for it in items:
+                    os_y = max(it["s"], a)
+                    oe_y = min(it["e"], b)
+                    if os_y < oe_y:
+                        sy = (os_y - it["s"]) / it["sh"] * it["oh"]
+                        ey = (oe_y - it["s"]) / it["sh"] * it["oh"]
+                        sy_i = max(0, int(math.floor(sy)))
+                        ey_i = min(it["oh"], int(math.ceil(ey)))
+                        if ey_i <= sy_i:
+                            continue
+                        crop = it["img"].crop((0, sy_i, it["ow"], ey_i))
+                        try:
+                            dest_h = max(1, round(oe_y - os_y))
+                            if crop.width != W or crop.height != dest_h:
+                                resized = crop.resize((W, dest_h), Image.Resampling.LANCZOS)
+                                crop.close()
+                                crop = resized
+                            canvas.paste(crop, (0, round(os_y - a)))
+                        finally:
+                            crop.close()
 
-        for it in items:
-            os_y = max(it["s"], a)
-            oe_y = min(it["e"], b)
-            if os_y < oe_y:
-                sy = (os_y - it["s"]) / it["sh"] * it["oh"]
-                ey = (oe_y - it["s"]) / it["sh"] * it["oh"]
-                sy_i = max(0, int(math.floor(sy)))
-                ey_i = min(it["oh"], int(math.ceil(ey)))
-                if ey_i <= sy_i:
-                    continue
-                crop = it["img"].crop((0, sy_i, it["ow"], ey_i))
-                dest_h = max(1, round(oe_y - os_y))
-                if crop.width != W or crop.height != dest_h:
-                    crop = crop.resize((W, dest_h), Image.Resampling.LANCZOS)
-                canvas.paste(crop, (0, round(os_y - a)))
+                buf = io.BytesIO()
+                canvas.save(buf, format="JPEG", quality=STITCH_JPEG_QUALITY, optimize=True)
+                stitched.append((f"manhwa_page_{k + 1:0{pad}d}.jpg", buf.getvalue()))
+            finally:
+                canvas.close()
 
-        buf = io.BytesIO()
-        canvas.save(buf, format="JPEG", quality=STITCH_JPEG_QUALITY, optimize=True)
-        stitched.append((f"manhwa_page_{k + 1:0{pad}d}.jpg", buf.getvalue()))
-        canvas.close()
-
-    for p in pil_pages:
-        p.close()
-
-    return stitched, W, total
+        return stitched, W, total
+    finally:
+        for p in pil_pages:
+            p.close()
 
 
 def build_zip_parts(images, base_name, tmp_dir):
@@ -1665,18 +1778,24 @@ def deliver_and_cache(
 def send_cached_entry(entry, is_stitch):
     fids = entry.get("file_ids") or []
     total = len(fids)
+    if total == 0:
+        return False
+    all_ok = True
     for i, fid in enumerate(fids):
         part_note = f" (پارت {i + 1} از {total})" if total > 1 else ""
         if is_stitch:
             cap = f"✂️ {entry.get('title', '')}{part_note}"
             if entry.get("pages"):
                 cap += f"\n🖼 {entry['pages']} صفحه متوازن"
-            send_document_by_id(CHAT_ID, fid, cap)
+            ok = send_document_by_id(CHAT_ID, fid, cap)
         else:
             cap = f"📥 {entry.get('title', '')}{part_note}"
             if entry.get("pages"):
                 cap += f"\n🖼 {entry['pages']} صفحه"
-            send_document_by_id(CHAT_ID, fid, cap, reply_markup=STITCH_MARKUP)
+            ok = send_document_by_id(CHAT_ID, fid, cap, reply_markup=STITCH_MARKUP)
+        if not ok:
+            all_ok = False
+    return all_ok
 
 
 def run_batch(use_browser, is_stitch, target_width, target_height):
@@ -1743,7 +1862,7 @@ def run_batch(use_browser, is_stitch, target_width, target_height):
             set_github_output("need_browser", "true")
             return
 
-        merge_delete_download_key(CACHE_KEY)
+        merge_delete_download_key(CACHE_KEY, only_if_pending=True)
         delete_messages(CHAT_ID, CLEANUP_MSG_IDS)
         return
 
@@ -1763,27 +1882,32 @@ def run_batch(use_browser, is_stitch, target_width, target_height):
         from camoufox.sync_api import Camoufox
         with Camoufox(headless=True, geoip=True) as browser:
             page = browser.new_page()
-            for ch_num, ch_url, item_key in todo:
-                try:
-                    _, img_urls, cookies, browser_images = fetch_browser_on_page(page, ch_url)
-                    expected_count = len(img_urls) if len(img_urls) >= 2 else len(browser_images)
-                    images = browser_images if is_download_complete(len(browser_images), expected_count) else (
-                        download_all_images(img_urls, ch_url, cookies=cookies) if len(img_urls) >= 2 else browser_images
-                    )
-                    if not is_download_complete(len(images), expected_count):
-                        print(f"[batch-browser] ch {ch_num} incomplete ({len(images)}/{expected_count}); marking failed.")
+            try:
+                for ch_num, ch_url, item_key in todo:
+                    try:
+                        _, img_urls, cookies, browser_images = fetch_browser_on_page(page, ch_url)
+                        expected_count = len(img_urls) if len(img_urls) >= 2 else len(browser_images)
+                        images = browser_images if is_download_complete(len(browser_images), expected_count) else (
+                            download_all_images(img_urls, ch_url, cookies=cookies) if len(img_urls) >= 2 else browser_images
+                        )
+                        if not is_download_complete(len(images), expected_count):
+                            print(f"[batch-browser] ch {ch_num} incomplete ({len(images)}/{expected_count}); marking failed.")
+                            failed_chs.append(ch_num)
+                            continue
+                        deliver_and_cache(
+                            downloads, ch_url, item_key, title, f"Chapter {ch_num}", images, is_stitch, target_width, target_height
+                        )
+                        time.sleep(0.5)
+                    except Exception as e:
+                        print(f"[batch-browser] ch {ch_num} failed: {e}")
                         failed_chs.append(ch_num)
-                        continue
-                    deliver_and_cache(
-                        downloads, ch_url, item_key, title, f"Chapter {ch_num}", images, is_stitch, target_width, target_height
-                    )
-                    time.sleep(0.5)
-                except Exception as e:
-                    print(f"[batch-browser] ch {ch_num} failed: {e}")
-                    failed_chs.append(ch_num)
-            page.close()
+            finally:
+                try:
+                    page.close()
+                except Exception:
+                    pass
 
-    merge_delete_download_key(CACHE_KEY)
+    merge_delete_download_key(CACHE_KEY, only_if_pending=True)
     delete_messages(CHAT_ID, CLEANUP_MSG_IDS)
 
     if failed_chs:
@@ -1898,10 +2022,12 @@ def _discover_gemini_models():
 
     discovered = []
     api_err = ""
+    auth_failed = False
     try:
         r = requests.get(
             "https://generativelanguage.googleapis.com/v1beta/models",
-            params={"key": GEMINI_API_KEY, "pageSize": 100},
+            headers={"x-goog-api-key": GEMINI_API_KEY},
+            params={"pageSize": 100},
             timeout=20,
         )
         if r.status_code == 200:
@@ -1942,11 +2068,16 @@ def _discover_gemini_models():
                 discovered.extend(available[:3])
         else:
             api_err = _parse_gemini_error(r)
+            if r.status_code in (401, 403) or (r.status_code == 400 and "api key" in r.text.lower()):
+                auth_failed = True
     except Exception as e:
         api_err = str(e)[:70]
 
-    if not discovered and not api_err:
-        discovered = list(PREFERRED_GEMINI_MODELS)
+    if not discovered and not auth_failed:
+        fallback = list(PREFERRED_GEMINI_MODELS)
+        if not api_err:
+            _SMART_GEMINI_MODELS_CACHE = (fallback, "")
+        return fallback, api_err
 
     _SMART_GEMINI_MODELS_CACHE = (discovered, api_err)
     return _SMART_GEMINI_MODELS_CACHE
@@ -1998,7 +2129,7 @@ def _call_gemini_json(prompt_text, image_jpeg_bytes=None):
     for model in models[:4]:
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
         try:
-            r = requests.post(url, params={"key": GEMINI_API_KEY}, json=body, timeout=req_timeout)
+            r = requests.post(url, headers={"x-goog-api-key": GEMINI_API_KEY}, json=body, timeout=req_timeout)
             if r.status_code == 200:
                 txt = _extract_gemini_text(r.json())
                 if txt:
@@ -2287,7 +2418,7 @@ def ai_select_chapter_images(page_url, page_title, candidates):
     selected = []
     used = set()
     for idx in raw_indices:
-        if isinstance(idx, int) and 0 <= idx < len(capped) and idx not in used:
+        if isinstance(idx, int) and not isinstance(idx, bool) and 0 <= idx < len(capped) and idx not in used:
             used.add(idx)
             selected.append(capped[idx])
 
@@ -2411,7 +2542,7 @@ def ai_find_action_to_unblock(page_url, page_title, text_snippet, clickables):
         f"Clickables: {json.dumps(clickables[:40], ensure_ascii=False)}"
     )
     parsed, model, _ = _call_gemini_json(prompt)
-    if isinstance(parsed, dict) and isinstance(parsed.get("click_id"), int):
+    if isinstance(parsed, dict) and isinstance(parsed.get("click_id"), int) and not isinstance(parsed.get("click_id"), bool) and parsed["click_id"] >= 0:
         return parsed["click_id"], str(parsed.get("reason") or "")
     return None, ""
 
@@ -2483,7 +2614,7 @@ def smart_clear_cloudflare(page, label="page", max_attempts=8):
             or "enable javascript and cookies" in body_low
         )
 
-        if not is_challenge:
+        if state.get("directImgLoaded") or not is_challenge:
             return cf_seen, True
 
         cf_seen = True
@@ -2555,8 +2686,33 @@ def smart_clear_cloudflare(page, label="page", max_attempts=8):
 
     # Final check after loop
     try:
-        final_title = page.title() or ""
-        still_cf = bool(CF_CHALLENGE_TITLE_RE.search(final_title))
+        final_state = page.evaluate(
+            """() => {
+                const title = document.title || '';
+                const ctype = document.contentType || '';
+                const bodyText = (document.body && document.body.innerText || '').slice(0, 1200);
+                const hasTurnstile = !!document.querySelector(
+                    'iframe[src*="challenges.cloudflare.com"], iframe[src*="turnstile"], .cf-turnstile, #challenge-running, #challenge-stage'
+                );
+                const img = document.querySelector('img');
+                const directImgLoaded = ctype.startsWith('image/') || !!(
+                    document.querySelectorAll('img').length === 1 && img && img.complete && img.naturalWidth >= 250
+                );
+                return { title, bodyText, hasTurnstile, directImgLoaded };
+            }"""
+        )
+        if final_state.get("directImgLoaded"):
+            still_cf = False
+        else:
+            f_title = final_state.get("title") or ""
+            f_body = (final_state.get("bodyText") or "").lower()
+            still_cf = (
+                bool(final_state.get("hasTurnstile"))
+                or bool(CF_CHALLENGE_TITLE_RE.search(f_title))
+                or "checking your browser" in f_body
+                or "verify you are human" in f_body
+                or "enable javascript and cookies" in f_body
+            )
     except Exception:
         still_cf = True
     return cf_seen, (not still_cf)
@@ -2587,40 +2743,49 @@ def smart_download_images_fast(img_urls, referer, cookies=None):
 
     chosen_hdrs = None
     chosen_label = ""
+    probe_result = None
     probe_url = img_urls[0]
-    for label, hdrs in variants:
-        try:
-            r = session.get(probe_url, headers=hdrs, timeout=20)
-            if r.status_code == 200 and _is_valid_image_bytes(r.content):
-                chosen_hdrs = hdrs
-                chosen_label = label
-                break
-        except Exception:
-            pass
-
-    if not chosen_hdrs:
-        return [], ""
-
-    downloaded = []
-    for idx, u in enumerate(img_urls, start=1):
-        content = None
-        ext = ".jpg"
-        for attempt in range(2):
+    try:
+        for label, hdrs in variants:
             try:
-                r = session.get(u, headers=chosen_hdrs, timeout=25)
+                r = session.get(probe_url, headers=hdrs, timeout=20)
                 if r.status_code == 200 and _is_valid_image_bytes(r.content):
-                    content = r.content
-                    ext = _detect_image_ext(content, r.headers.get("content-type", ""), u)
+                    chosen_hdrs = hdrs
+                    chosen_label = label
+                    probe_result = (r.content, r.headers.get("content-type", ""))
                     break
             except Exception:
                 pass
-            time.sleep(0.5)
-        if content:
-            downloaded.append((f"{idx:03d}{ext}", content))
-        elif idx >= 3 and len(downloaded) == 0:
-            break
 
-    return downloaded, f"curl_cffi ({chosen_label})"
+        if not chosen_hdrs:
+            return [], ""
+
+        downloaded = []
+        for idx, u in enumerate(img_urls, start=1):
+            content = None
+            ext = ".jpg"
+            if idx == 1 and probe_result is not None:
+                content, ctype = probe_result
+                ext = _detect_image_ext(content, ctype, u)
+            else:
+                for attempt in range(2):
+                    try:
+                        r = session.get(u, headers=chosen_hdrs, timeout=25)
+                        if r.status_code == 200 and _is_valid_image_bytes(r.content):
+                            content = r.content
+                            ext = _detect_image_ext(content, r.headers.get("content-type", ""), u)
+                            break
+                    except Exception:
+                        pass
+                    time.sleep(0.5)
+            if content:
+                downloaded.append((f"{idx:03d}{ext}", content))
+            elif idx >= 3 and len(downloaded) == 0:
+                break
+
+        return downloaded, f"curl_cffi ({chosen_label})"
+    finally:
+        session.close()
 
 
 def smart_try_fast(url):
@@ -3531,32 +3696,42 @@ def smart_run_browser(url):
                 if url_list:
                     ext_imgs, ext_m = smart_download_images_fast(url_list, cur_url, cookies=cookies)
                     if ext_imgs:
-                        # Map back by order if full match, else individual fallback
-                        if len(ext_imgs) == len(http_missing):
-                            for (orig_idx, _), (_, data) in zip(http_missing, ext_imgs):
-                                ext = _detect_image_ext(data)
-                                images_by_idx[orig_idx] = (f"{orig_idx:03d}{ext}", data)
+                        recovered = 0
+                        for fname, data in ext_imgs:
+                            stem = fname.split(".", 1)[0]
+                            if stem.isdigit():
+                                pos_i = int(stem) - 1
+                                if 0 <= pos_i < len(http_missing):
+                                    orig_idx, orig_u = http_missing[pos_i]
+                                    ext = _detect_image_ext(data, "", orig_u)
+                                    images_by_idx[orig_idx] = (f"{orig_idx:03d}{ext}", data)
+                                    recovered += 1
+                        if recovered > 0:
                             methods_used.add(ext_m or "curl_cffi+Cookies")
-                            missing_urls = [(orig_idx, u) for orig_idx, u in missing_urls if not u.startswith("http")]
-                        else:
-                            # Individual retry with cookies
+                        remaining = [(orig_idx, u) for orig_idx, u in missing_urls if orig_idx not in images_by_idx]
+                        if remaining and any(u.startswith("http") for _, u in remaining):
                             sess = creq.Session(impersonate="chrome124")
-                            sess.cookies.update(cookies)
-                            for orig_idx, u in missing_urls:
-                                ok_one = False
-                                if u.startswith("http"):
-                                    try:
-                                        r = sess.get(u, headers=req_headers, timeout=20)
-                                        if r.status_code == 200 and _is_valid_image_bytes(r.content):
-                                            ext = _detect_image_ext(r.content, r.headers.get("content-type", ""), u)
-                                            images_by_idx[orig_idx] = (f"{orig_idx:03d}{ext}", r.content)
-                                            methods_used.add("curl_cffi+Cookies")
-                                            ok_one = True
-                                    except Exception:
-                                        pass
-                                if not ok_one:
-                                    still_missing.append((orig_idx, u))
+                            try:
+                                sess.cookies.update(cookies)
+                                for orig_idx, u in remaining:
+                                    ok_one = False
+                                    if u.startswith("http"):
+                                        try:
+                                            r = sess.get(u, headers=req_headers, timeout=20)
+                                            if r.status_code == 200 and _is_valid_image_bytes(r.content):
+                                                ext = _detect_image_ext(r.content, r.headers.get("content-type", ""), u)
+                                                images_by_idx[orig_idx] = (f"{orig_idx:03d}{ext}", r.content)
+                                                methods_used.add("curl_cffi+Cookies")
+                                                ok_one = True
+                                        except Exception:
+                                            pass
+                                    if not ok_one:
+                                        still_missing.append((orig_idx, u))
+                            finally:
+                                sess.close()
                             missing_urls = still_missing
+                        else:
+                            missing_urls = remaining
 
             # Tier 6: Separate CDN host behind its own Cloudflare Turnstile (if pages still missing)
             if len(missing_urls) >= 2 and len(images_by_idx) < len(selected) // 2:
@@ -3571,7 +3746,7 @@ def smart_run_browser(url):
                             report["cf_status"] = "عبور موفق از کلودفلر CDN ✅" if cdn_cf_ok else "قفل روی کلودفلر CDN ❌"
                         still_missing = []
                         got_cdn = 0
-                        for orig_idx, u in missing_urls:
+                        for pos, (orig_idx, u) in enumerate(missing_urls):
                             if u in captured:
                                 ctype, body = captured[u]
                                 images_by_idx[orig_idx] = (f"{orig_idx:03d}{_detect_image_ext(body, ctype, u)}", body)
@@ -3584,7 +3759,7 @@ def smart_run_browser(url):
                             else:
                                 still_missing.append((orig_idx, u))
                                 if got_cdn == 0 and len(still_missing) >= 2:
-                                    still_missing.extend(missing_urls[missing_urls.index((orig_idx, u)) + 1:])
+                                    still_missing.extend(missing_urls[pos + 1:])
                                     break
                         if got_cdn > 0:
                             methods_used.add("عبور مستقیم CDN")
@@ -3864,7 +4039,7 @@ def ai_vision_inspect_images(page_url, images):
     raw_remove = parsed.get("remove_pages") or []
     valid_remove = []
     for x in raw_remove:
-        if isinstance(x, int) and x in inspected_nums and x not in valid_remove:
+        if isinstance(x, int) and not isinstance(x, bool) and x in inspected_nums and x not in valid_remove:
             valid_remove.append(x)
     valid_remove.sort()
 
@@ -4009,6 +4184,8 @@ def main():
         delivered = 0
 
         for idx, item in enumerate(items, start=1):
+            if not isinstance(item, dict):
+                continue
             fid = (item.get("file_id") or "").strip()
             orig_name = (item.get("file_name") or f"file_{idx}").strip()
             if not fid:
@@ -4102,8 +4279,11 @@ def main():
     if not skip_cache:
         cached = downloads.get(cache_key)
         if isinstance(cached, dict) and cached.get("status") == "done" and cached.get("file_ids"):
-            send_cached_entry(cached, is_stitch)
-            delete_messages(CHAT_ID, CLEANUP_MSG_IDS)
+            if send_cached_entry(cached, is_stitch):
+                delete_messages(CHAT_ID, CLEANUP_MSG_IDS)
+            else:
+                delete_status_messages_on_error(CHAT_ID, CLEANUP_MSG_IDS, is_stitch=is_stitch)
+                send_message(CHAT_ID, "❌ ارسال فایل از کش تلگرام ناموفق بود. لطفاً دوباره امتحان کن.")
             return
 
     images = None
@@ -4127,7 +4307,10 @@ def main():
             if not skip_cache:
                 merge_delete_download_key(cache_key, only_if_pending=True)
             delete_status_messages_on_error(CHAT_ID, CLEANUP_MSG_IDS, is_stitch=is_stitch)
-            send_message(CHAT_ID, "❌ فایل اصلی بالای ۲۰ مگابایت است و لینک چپتر در کش ثبت نشده. لطفاً یک‌بار دیگر «دانلود چپتر» را بزن.")
+            if CHAPTER_URL.startswith("tgfile:"):
+                send_message(CHAT_ID, "❌ خواندن یا دانلود فایل زیپ ناموفق بود (ممکن است حجم فایل بالای ۲۰ مگابایت باشد، خراب/رمزگذاری شده باشد یا کمتر از ۲ تصویر داشته باشد).")
+            else:
+                send_message(CHAT_ID, "❌ فایل اصلی بالای ۲۰ مگابایت است و لینک چپتر در کش ثبت نشده. لطفاً یک‌بار دیگر «دانلود چپتر» را بزن.")
             sys.exit(1)
 
         if not use_browser and is_browser_required_url(CHAPTER_URL):

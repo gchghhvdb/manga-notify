@@ -19,6 +19,7 @@ GIST_API = f"https://api.github.com/gists/{GIST_ID}"
 GIST_HEADERS = {
     "Authorization": f"token {GIST_TOKEN}",
     "Accept": "application/vnd.github+json",
+    "User-Agent": "manga-notify-bot",
 }
 TG_BASE = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}"
 
@@ -88,9 +89,35 @@ def norm(s):
     return unicodedata.normalize("NFKC", str(s or ""))
 
 
-def looks_paid(text):
+HARD_PAID_ATTR_RE = re.compile(
+    r'data-locked\s*=\s*["\']true["\']|data-paid\s*=\s*["\']true["\']|data-price\s*=\s*["\'][1-9]',
+    re.I,
+)
+
+
+def is_http_url(url):
+    return isinstance(url, str) and bool(re.match(r"^https?://", url.strip(), re.I))
+
+
+def _strip_series_title(text, series_title=""):
+    title = norm(series_title).strip()
+    if len(title) >= 3:
+        text = re.sub(re.escape(title), " ", text, flags=re.I)
+    return text
+
+
+def looks_paid(text, series_title=""):
     cleaned = HREF_RE.sub("", str(text))
+    cleaned = _strip_series_title(cleaned, series_title)
     return bool(PAID_RE.search(OPEN_RE.sub(" ", cleaned)))
+
+
+def has_hard_paid_marker(href, row_html):
+    low = (href or "").strip().lower()
+    if not low or low == "#" or low.startswith("javascript:"):
+        return True
+    cleaned = HREF_RE.sub("", str(row_html))
+    return bool(HARD_PAID_ATTR_RE.search(cleaned))
 
 
 def extract_chapter_number(label):
@@ -104,31 +131,30 @@ def extract_chapter_number(label):
 
 
 def build_chapter_url(base_url, ch_num):
+    base_str = str(base_url or "")
     clean_num = str(ch_num).strip()
-    low = str(base_url or "").lower()
+    if not base_str or not clean_num:
+        return None
+    low = base_str.lower()
     if "rawkuma" in low:
         return None
-    if "naver.com" in low and re.search(r"([?&]no=)(\d+)", base_url, re.I):
+    if "naver.com" in low and re.search(r"([?&]no=)(\d+)", base_str, re.I):
         return re.sub(
             r"([?&]no=)(\d+)",
             lambda m: f"{m.group(1)}{clean_num}",
-            base_url,
+            base_str,
             count=1,
             flags=re.I,
         )
-    if re.search(r"(chapter|ch|ep)([-_/])(\d+(?:[.-]\d+)?)", base_url, re.I):
-        return re.sub(
-            r"(chapter|ch|ep)([-_/])(\d+(?:[.-]\d+)?)",
-            lambda m: f"{m.group(1)}{m.group(2)}{clean_num}",
-            base_url,
-            count=1,
-            flags=re.I,
-        )
-    if re.search(r"/(\d+(?:[.-]\d+)?)(/?)(?=$|[?#])", base_url):
+    matches = list(re.finditer(r"(?<![a-z0-9])(chapter|ch|ep)([-_/])(\d+(?:[.-]\d+)?)", base_str, re.I))
+    if matches:
+        last = matches[-1]
+        return f"{base_str[:last.start()]}{last.group(1)}{last.group(2)}{clean_num}{base_str[last.end():]}"
+    if re.search(r"/(\d+(?:[.-]\d+)?)(/?)(?=$|[?#])", base_str):
         return re.sub(
             r"/(\d+(?:[.-]\d+)?)(/?)(?=$|[?#])",
             lambda m: f"/{clean_num}{m.group(2)}",
-            base_url,
+            base_str,
             count=1,
         )
     return None
@@ -137,14 +163,32 @@ def build_chapter_url(base_url, ch_num):
 def load_state():
     r = requests.get(GIST_API, headers=GIST_HEADERS, timeout=30)
     r.raise_for_status()
-    files = r.json()["files"]
+    payload = r.json()
+    files = payload.get("files") if isinstance(payload, dict) else None
+    if not isinstance(files, dict):
+        raise ValueError("Gist response missing files object")
 
-    if STATE_FILE not in files:
+    file_obj = files.get(STATE_FILE)
+    if not isinstance(file_obj, dict):
         return {"series": {}, "subscribers": []}
 
-    state = json.loads(files[STATE_FILE]["content"])
-    state.setdefault("series", {})
-    state.setdefault("subscribers", [])
+    if file_obj.get("truncated") and file_obj.get("raw_url"):
+        raw_r = requests.get(file_obj["raw_url"], headers=GIST_HEADERS, timeout=30)
+        raw_r.raise_for_status()
+        raw_text = raw_r.text
+    else:
+        raw_text = file_obj.get("content") or ""
+
+    if not raw_text.strip():
+        return {"series": {}, "subscribers": []}
+
+    state = json.loads(raw_text)
+    if not isinstance(state, dict):
+        raise ValueError("Invalid state.json payload")
+    if not isinstance(state.get("series"), dict):
+        state["series"] = {}
+    if not isinstance(state.get("subscribers"), list):
+        state["subscribers"] = []
     state["subscribers"] = [str(x) for x in state["subscribers"]]
     return state
 
@@ -202,18 +246,48 @@ def merge_and_save_state(series_updates, dead_subscribers):
         save_state(fresh)
 
 
-def send_message(chat_id, text):
-    r = requests.post(
-        f"{TG_BASE}/sendMessage",
-        json={"chat_id": str(chat_id), "text": text, "disable_web_page_preview": True},
-        timeout=30,
-    )
-    data = r.json()
-    if not data.get("ok"):
-        if data.get("error_code") in (400, 403):
+def tg_post(method, payload):
+    body = dict(payload)
+    if method == "sendMessage" and isinstance(body.get("text"), str) and len(body["text"]) > 4096:
+        body["text"] = body["text"][:4093] + "..."
+    for attempt in range(2):
+        try:
+            r = requests.post(f"{TG_BASE}/{method}", json=body, timeout=30)
+            data = r.json()
+        except Exception as e:
+            print(f"[tg] {method} request error: {e}")
+            return "error"
+        if not isinstance(data, dict):
+            return "error"
+        if data.get("ok"):
+            return "ok"
+        code = data.get("error_code")
+        if code == 429 and attempt == 0:
+            retry_after = (data.get("parameters") or {}).get("retry_after", 2)
+            try:
+                wait_s = min(max(float(retry_after), 1.0), 30.0)
+            except Exception:
+                wait_s = 2.0
+            time.sleep(wait_s)
+            continue
+        desc = str(data.get("description", "")).lower()
+        if (
+            code == 403
+            or "chat not found" in desc
+            or "bot was blocked" in desc
+            or "user is deactivated" in desc
+        ):
             return "remove"
+        print(f"[tg] {method} failed ({code}): {data.get('description', '')}")
         return "error"
-    return "ok"
+    return "error"
+
+
+def send_message(chat_id, text):
+    return tg_post(
+        "sendMessage",
+        {"chat_id": str(chat_id), "text": text, "disable_web_page_preview": True},
+    )
 
 
 def send_long(chat_id, text):
@@ -225,18 +299,9 @@ def send_long(chat_id, text):
         time.sleep(0.2)
 
 
-def tg_post(method, payload):
-    r = requests.post(f"{TG_BASE}/{method}", json=payload, timeout=30)
-    data = r.json()
-    if data.get("ok"):
-        return "ok"
-    desc = str(data.get("description", "")).lower()
-    if data.get("error_code") == 403 or "chat not found" in desc:
-        return "remove"
-    return "error"
-
-
 def chapter_buttons(url):
+    if not is_http_url(url):
+        return None
     rows = [
         [{"text": "📖 مطالعه", "url": url}]
     ]
@@ -300,7 +365,7 @@ def broadcast_chapter(subscribers, text, poster_file_id=None, url=None):
 
         result = "error"
 
-        if poster_file_id:
+        if poster_file_id and len(text) <= 1024:
             result = tg_post(
                 "sendPhoto",
                 {**payload, "photo": poster_file_id, "caption": text},
@@ -317,7 +382,7 @@ def broadcast_chapter(subscribers, text, poster_file_id=None, url=None):
     return dead
 
 
-def parse_thunderscans_chapters(html, base_url, free_only=True):
+def parse_thunderscans_chapters(html, base_url, free_only=True, series_title=""):
     soup = BeautifulSoup(norm(html), "html.parser")
     container = (
         soup.select_one("#chapterlist")
@@ -357,15 +422,11 @@ def parse_thunderscans_chapters(html, base_url, free_only=True):
                 continue
             num = m.group(1)
 
-        li_html_no_href = THUNDER_HREF_RE.sub("", str(li))
-        paid = bool(
+        li_html_no_href = _strip_series_title(THUNDER_HREF_RE.sub("", str(li)), series_title)
+        hard_paid = has_hard_paid_marker(href, str(li))
+        paid = hard_paid or bool(
             THUNDER_PAID_RE.search(THUNDER_OPEN_RE.sub(" ", li_html_no_href))
         )
-
-        if not paid and (
-            not href or href == "#" or href.lower().startswith("javascript:")
-        ):
-            paid = True
 
         if not paid:
             raw_text = norm(li.get_text(" ", strip=True))
@@ -378,36 +439,40 @@ def parse_thunderscans_chapters(html, base_url, free_only=True):
             if re.fullmatch(r"[0-9]{1,4}", raw_text) and int(raw_text) > 0:
                 paid = True
 
-        full_url = urljoin(base_url, href) if href and href != "#" else base_url
-        cands.append((float(num), num, full_url, paid))
+        full_url = urljoin(base_url, href) if href and href != "#" and not href.lower().startswith("javascript:") else base_url
+        cands.append((float(num), num, full_url, paid, hard_paid))
 
     if not cands:
         return None
 
-    if free_only and any(not c[3] for c in cands):
-        cands = [c for c in cands if not c[3]]
+    if free_only:
+        if any(not c[3] for c in cands):
+            cands = [c for c in cands if not c[3]]
+        elif all(c[4] for c in cands):
+            return None
 
     best = max(cands, key=lambda x: x[0])
     return {"chapter": f"Chapter {best[1]}", "url": best[2]}
 
 
-def parse_chapters(html, base_url, free_only=True):
+def parse_chapters(html, base_url, free_only=True, series_title=""):
     if "thunderscans" in urlparse(base_url).netloc.lower():
-        res = parse_thunderscans_chapters(html, base_url, free_only=free_only)
+        res = parse_thunderscans_chapters(html, base_url, free_only=free_only, series_title=series_title)
         if res:
             return res
 
     soup = BeautifulSoup(norm(html), "html.parser")
     slug = urlparse(base_url).path.rstrip("/").split("/")[-1].lower()
-    by_num = {}
+    has_slug = bool(slug and len(slug) >= 4)
+    by_key = {}
 
     for a in soup.find_all("a"):
         href = (a.get("href") or "").strip()
         low = href.lower()
+        slug_match = bool(has_slug and slug in low)
         if (
-            slug
-            and len(slug) >= 4
-            and slug not in low
+            has_slug
+            and not slug_match
             and "chapter" not in low
             and not CHAPTER_RE.search(low)
         ):
@@ -426,21 +491,27 @@ def parse_chapters(html, base_url, free_only=True):
 
         num = m.group(1)
         num_val = float(num)
-        is_paid = (
-            not href
-            or href == "#"
-            or low.startswith("javascript:")
-            or looks_paid(str(row_el))
-        )
+        row_html = str(row_el)
+        hard_paid = has_hard_paid_marker(href, row_html)
+        is_paid = hard_paid or looks_paid(row_html, series_title=series_title)
         full_url = urljoin(base_url, href) if href and href != "#" and not low.startswith("javascript:") else base_url
 
-        existing = by_num.get(num_val)
+        cand_key = (slug_match, num_val)
+        existing = by_key.get(cand_key)
         if existing:
             existing[3] = existing[3] or is_paid
+            existing[4] = existing[4] and hard_paid
             if existing[2] == base_url and full_url != base_url:
                 existing[2] = full_url
         else:
-            by_num[num_val] = [num_val, num, full_url, is_paid]
+            by_key[cand_key] = [num_val, num, full_url, is_paid, hard_paid]
+
+    has_slug_matches = any(k[0] for k in by_key)
+    by_num = {
+        num_val: vals
+        for (is_match, num_val), vals in by_key.items()
+        if not has_slug_matches or is_match
+    }
 
     if by_num:
         for el in soup.find_all(["li", "div", "button"]):
@@ -453,35 +524,48 @@ def parse_chapters(html, base_url, free_only=True):
             if not m:
                 continue
             num_val = float(m.group(1))
-            if num_val in by_num and looks_paid(str(el)):
+            if num_val in by_num and looks_paid(str(el), series_title=series_title):
                 by_num[num_val][3] = True
 
     cands = [tuple(v) for v in by_num.values()]
     if not cands:
         return None
 
-    if free_only and any(not c[3] for c in cands):
-        cands = [c for c in cands if not c[3]]
+    if free_only:
+        if any(not c[3] for c in cands):
+            cands = [c for c in cands if not c[3]]
+        elif all(c[4] for c in cands):
+            return None
 
     best = max(cands, key=lambda x: x[0])
     return {"chapter": f"Chapter {best[1]}", "url": best[2]}
 
 
-def m_rss(series):
-    feed = feedparser.parse(series["url"])
-    if not feed.entries:
+def _fetch_rss_latest(url):
+    r = requests.get(url, headers=SITE_HEADERS, timeout=25)
+    if r.status_code != 200 or not r.content:
+        return None
+    feed = feedparser.parse(r.content)
+    if not getattr(feed, "entries", None):
         return None
     latest = feed.entries[0]
-    return {"chapter": latest.title, "url": latest.link}
+    chapter = norm(latest.get("title") or "").strip()
+    link = norm(latest.get("link") or "").strip()
+    if not chapter or not link:
+        return None
+    return {"chapter": chapter, "url": link}
+
+
+def m_rss(series):
+    return _fetch_rss_latest(series["url"])
 
 
 def m_rss_guess(series):
     base = series["url"].rstrip("/")
     for suffix in ("/feed", "/feed/"):
-        feed = feedparser.parse(base + suffix)
-        if feed.entries:
-            latest = feed.entries[0]
-            return {"chapter": latest.title, "url": latest.link}
+        res = _fetch_rss_latest(base + suffix)
+        if res:
+            return res
     return None
 
 
@@ -495,7 +579,7 @@ def m_html(series):
     )
     if r.status_code != 200:
         return None
-    return parse_chapters(r.text, series["url"], series.get("free_only", True))
+    return parse_chapters(r.text, series["url"], series.get("free_only", True), series_title=series.get("title", ""))
 
 
 def m_naver(series):
@@ -510,10 +594,21 @@ def m_naver(series):
     )
     if r.status_code != 200:
         return None
-    articles = r.json().get("articleList", [])
+    try:
+        payload = r.json()
+    except ValueError:
+        return None
+    articles = payload.get("articleList", []) if isinstance(payload, dict) else []
+    if not isinstance(articles, list):
+        return None
+    free_only = series.get("free_only", True)
     for article in articles:
-        if not article.get("charge", True):
-            no = article["no"]
+        if not isinstance(article, dict):
+            continue
+        if not free_only or not article.get("charge", True):
+            no = article.get("no")
+            if no is None:
+                continue
             ch_url = f"https://m.comic.naver.com/webtoon/detail?titleId={title_id}&no={no}"
             return {"chapter": f"Chapter {no}", "url": ch_url}
     return None
@@ -532,7 +627,7 @@ def m_madara(series):
     )
     if r.status_code != 200 or not r.text.strip():
         return None
-    return parse_chapters(r.text, series["url"], series.get("free_only", True))
+    return parse_chapters(r.text, series["url"], series.get("free_only", True), series_title=series.get("title", ""))
 
 
 def m_browser(series, page):
@@ -542,7 +637,7 @@ def m_browser(series, page):
         page.wait_for_timeout(6000 + attempt * 7000)
         title = page.title()
         result = parse_chapters(
-            page.content(), series["url"], series.get("free_only", True)
+            page.content(), series["url"], series.get("free_only", True), series_title=series.get("title", "")
         )
         if result:
             return result
@@ -603,7 +698,9 @@ def apply_result(state, key, series, result, method, report, series_updates, dea
     old_num = extract_chapter_number(series["last_chapter"])
     new_num = extract_chapter_number(result["chapter"])
     if old_num is not None and new_num is not None and new_num <= old_num:
-        if new_num == old_num:
+        if new_num == old_num and (
+            result["url"] != series.get("url") or not series.get("last_url")
+        ):
             series["last_url"] = result["url"]
             fields["last_url"] = result["url"]
         series_updates[key] = {"expected_url": series.get("url"), "fields": fields}
@@ -643,8 +740,9 @@ def apply_result(state, key, series, result, method, report, series_updates, dea
         series_updates[key] = {"expected_url": series.get("url"), "fields": fields}
         report.append(f"NEW | {title} | {result['chapter']} | {method}")
     else:
-        series["last_url"] = result["url"]
-        fields["last_url"] = result["url"]
+        if result["url"] != series.get("url") or not series.get("last_url"):
+            series["last_url"] = result["url"]
+            fields["last_url"] = result["url"]
         series_updates[key] = {"expected_url": series.get("url"), "fields": fields}
         report.append(f"OK | {title} | {method}")
 
@@ -657,6 +755,8 @@ def check_manga(state):
     dead_subscribers = set()
 
     for key, series in series_map.items():
+        if not isinstance(series, dict) or not isinstance(series.get("url"), str) or not series["url"].strip():
+            continue
         result, method, errors = try_cheap(series)
         if result:
             apply_result(state, key, series, result, method, report, series_updates, dead_subscribers)
@@ -664,30 +764,39 @@ def check_manga(state):
             pending.append((key, series, errors))
 
     if pending:
+        handled_keys = set()
         try:
             from camoufox.sync_api import Camoufox
             with Camoufox(headless=True, geoip=True) as browser:
                 page = browser.new_page()
-                for key, series, errors in pending:
-                    title = series.get("title", key)
+                try:
+                    for key, series, errors in pending:
+                        title = series.get("title", key)
+                        try:
+                            result = m_browser(series, page)
+                        except Exception as e:
+                            result = None
+                            errors.append(f"browser: {str(e)[:60]}")
+                        if result:
+                            apply_result(state, key, series, result, "browser", report, series_updates, dead_subscribers)
+                        else:
+                            new_fail = series.get("fail_count", 0) + 1
+                            series["fail_count"] = new_fail
+                            series_updates[key] = {
+                                "expected_url": series.get("url"),
+                                "fields": {"fail_count": new_fail},
+                            }
+                            report.append(f"FAILED | {title} | {' / '.join(errors[-2:])}")
+                        handled_keys.add(key)
+                finally:
                     try:
-                        result = m_browser(series, page)
-                    except Exception as e:
-                        result = None
-                        errors.append(f"browser: {str(e)[:60]}")
-                    if result:
-                        apply_result(state, key, series, result, "browser", report, series_updates, dead_subscribers)
-                    else:
-                        new_fail = series.get("fail_count", 0) + 1
-                        series["fail_count"] = new_fail
-                        series_updates[key] = {
-                            "expected_url": series.get("url"),
-                            "fields": {"fail_count": new_fail},
-                        }
-                        report.append(f"FAILED | {title} | {' / '.join(errors[-2:])}")
-                page.close()
+                        page.close()
+                    except Exception:
+                        pass
         except Exception as e:
             for key, series, errors in pending:
+                if key in handled_keys:
+                    continue
                 new_fail = series.get("fail_count", 0) + 1
                 series["fail_count"] = new_fail
                 series_updates[key] = {

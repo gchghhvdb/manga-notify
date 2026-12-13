@@ -600,8 +600,76 @@ function isDownloadableUrl(url) {
   }
 }
 
+function isHttpUrl(url) {
+  return /^https?:\/\//i.test(String(url || '').trim());
+}
+
+function isAdminUser(env, fromId, chatId) {
+  const adminId = String((env && env.ADMIN_CHAT_ID) || '').trim();
+  if (!adminId) return false;
+  if (adminId.startsWith('-')) return String(chatId || '') === adminId;
+  const f = String(fromId || '');
+  return f ? f === adminId : String(chatId || '') === adminId;
+}
+
+function timingSafeEqualStr(a, b) {
+  const enc = new TextEncoder();
+  const ab = enc.encode(String(a));
+  const bb = enc.encode(String(b));
+  const len = Math.max(ab.length, bb.length);
+  let diff = ab.length ^ bb.length;
+  for (let i = 0; i < len; i++) {
+    diff |= (ab[i] || 0) ^ (bb[i] || 0);
+  }
+  return diff === 0;
+}
+
+function sleepMs(ms) {
+  return new Promise(function (resolve) { setTimeout(resolve, ms); });
+}
+
+function clampTgText(text, maxLen) {
+  const s = String(text || '');
+  const limit = maxLen || 4096;
+  return s.length > limit ? (s.slice(0, limit - 3) + '...') : s;
+}
+
+async function flushPendingBurst(burstMap, chatId) {
+  const bucket = burstMap.get(chatId);
+  if (bucket && bucket.promise) {
+    try {
+      await bucket.promise;
+    } catch (e) {
+      console.error('Burst flush error:', e);
+    }
+  }
+}
+
+function restoreCooldown(downloads, field, userId, prevTs) {
+  const map = (downloads[field] && typeof downloads[field] === 'object') ? downloads[field] : {};
+  if (prevTs === undefined) {
+    delete map[userId];
+  } else {
+    map[userId] = prevTs;
+  }
+  downloads[field] = map;
+}
+
+async function rollbackDownloads(env, mutator) {
+  try {
+    const fresh = await loadDownloads(env);
+    mutator(fresh);
+    await saveDownloads(env, fresh);
+  } catch (e) {
+    console.error('Rollback downloads error:', e);
+  }
+}
+
 function chapterButtons(url) {
-  const rows = [[{ text: '📖 مطالعه', url: url }]];
+  const rows = [];
+  if (isHttpUrl(url)) {
+    rows.push([{ text: '📖 مطالعه', url: url }]);
+  }
   if (isDownloadableUrl(url)) {
     const actionRow = [{ text: '📥 دانلود چپتر', callback_data: 'dl:asura' }];
     if (buildChapterUrl(url, '1')) {
@@ -763,20 +831,34 @@ function normalizeDigits(str) {
 }
 
 function buildChapterUrl(baseUrl, chNum) {
+  const baseStr = String(baseUrl || '');
   const cleanNum = String(chNum).trim();
-  if (String(baseUrl).toLowerCase().includes('rawkuma')) {
+  if (!baseStr || !cleanNum) {
     return null;
   }
-  if (String(baseUrl).toLowerCase().includes('naver.com') && /([?&]no=)(\d+)/i.test(baseUrl)) {
-    return baseUrl.replace(/([?&]no=)(\d+)/i, '$1' + cleanNum);
+  const low = baseStr.toLowerCase();
+  if (low.includes('rawkuma')) {
+    return null;
   }
-  const re1 = /(chapter|ch|ep)([-_/])(\d+(?:[.-]\d+)?)/i;
-  if (re1.test(baseUrl)) {
-    return baseUrl.replace(re1, '$1$2' + cleanNum);
+  if (low.includes('naver.com') && /([?&]no=)(\d+)/i.test(baseStr)) {
+    return baseStr.replace(/([?&]no=)(\d+)/i, function (_, p1) {
+      return p1 + cleanNum;
+    });
+  }
+  const re1 = /(?<![a-z0-9])(chapter|ch|ep)([-_/])(\d+(?:[.-]\d+)?)/gi;
+  let lastMatch = null;
+  let m;
+  while ((m = re1.exec(baseStr)) !== null) {
+    lastMatch = m;
+  }
+  if (lastMatch) {
+    return baseStr.slice(0, lastMatch.index) + lastMatch[1] + lastMatch[2] + cleanNum + baseStr.slice(lastMatch.index + lastMatch[0].length);
   }
   const re2 = /\/(\d+(?:[.-]\d+)?)(\/?)(?=($|[?#]))/;
-  if (re2.test(baseUrl)) {
-    return baseUrl.replace(re2, '/' + cleanNum + '$2');
+  if (re2.test(baseStr)) {
+    return baseStr.replace(re2, function (_, _num, slash) {
+      return '/' + cleanNum + slash;
+    });
   }
   return null;
 }
@@ -814,7 +896,7 @@ function buildRequestsPage(requestsList, page) {
     const chap = escapeHtml(req.chapter || '-');
     const who = escapeHtml(req.user_name || 'کاربر') +
       (req.username ? ' (' + escapeHtml(req.username) + ')' : ' (ID: ' + escapeHtml(req.user_id || '-') + ')');
-    const linkPart = (req.url && String(req.url).startsWith('http'))
+    const linkPart = isHttpUrl(req.url)
       ? ' • <a href="' + escapeHtml(req.url) + '">لینک</a>'
       : '';
     lines.push('<b>' + num + '. ' + title + '</b> — ' + chap + linkPart + '\n└ 👤 ' + who);
@@ -1214,24 +1296,32 @@ function setUserNotifyPrefs(state, userId, mode, seriesList) {
 function getBroadcastRecipients(state, adminId) {
   const adminStr = String(adminId || '');
   const set = new Set();
-  const approved = (state && state.approved_users) || {};
-  Object.keys(approved).forEach(function (uid) {
-    if (uid && uid !== adminStr) set.add(String(uid));
-  });
+  const approved = (state && state.approved_users && typeof state.approved_users === 'object' && !Array.isArray(state.approved_users))
+    ? state.approved_users
+    : null;
+  if (approved) {
+    Object.keys(approved).forEach(function (uid) {
+      if (uid && uid !== adminStr && approved[uid]) set.add(String(uid));
+    });
+  }
   ((state && state.subscribers) || []).map(String).forEach(function (uid) {
-    if (uid && uid !== adminStr) set.add(uid);
+    if (!uid || uid === adminStr) return;
+    if (approved && !approved[uid]) return;
+    set.add(uid);
   });
   return Array.from(set);
 }
 
-function getNewsRecipients(state, seriesKey, adminId) {
+function getNewsRecipients(state, seriesKeyOrKeys, adminId) {
   const adminStr = String(adminId || '');
   const subs = ((state && state.subscribers) || []).map(String);
   const prefsMap = (state && state.user_prefs && typeof state.user_prefs === 'object') ? state.user_prefs : {};
   const approved = (state && state.approved_users && typeof state.approved_users === 'object' && !Array.isArray(state.approved_users))
     ? state.approved_users
     : null;
-  const targetKey = String(seriesKey || '');
+  const targetKeys = Array.isArray(seriesKeyOrKeys)
+    ? seriesKeyOrKeys.map(String).filter(Boolean)
+    : (seriesKeyOrKeys ? [String(seriesKeyOrKeys)] : []);
   const out = [];
   const seen = new Set();
 
@@ -1246,7 +1336,7 @@ function getNewsRecipients(state, seriesKey, adminId) {
       if (mode === 'mute') return;
       if (mode === 'selected') {
         const wanted = Array.isArray(pref.series) ? pref.series.map(String) : [];
-        if (targetKey && !wanted.includes(targetKey)) return;
+        if (targetKeys.length > 0 && !targetKeys.some(function (k) { return wanted.includes(k); })) return;
       }
     }
     out.push(uid);
@@ -1265,7 +1355,7 @@ function buildPublicNewsMessage(newsItem) {
     meta.icon + ' <b>' + meta.label + '</b>\n' +
     '📝 <b>' + headline + '</b>\n\n' +
     summary;
-  const markup = (newsItem.source_url && String(newsItem.source_url).startsWith('http'))
+  const markup = isHttpUrl(newsItem.source_url)
     ? { inline_keyboard: [[{ text: '🔗 مشاهده منبع خبر', url: newsItem.source_url }]] }
     : null;
   return { text: text, markup: markup };
@@ -2097,7 +2187,7 @@ async function loadState(env) {
   const raw = await fetchGistFileText(env, 'state.json');
   if (raw === null) return { series: {}, subscribers: [] };
   const parsed = JSON.parse(raw);
-  if (!parsed || typeof parsed !== 'object') {
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
     throw new Error('Invalid state.json payload');
   }
   return parsed;
@@ -2111,7 +2201,7 @@ async function loadDownloads(env) {
   const raw = await fetchGistFileText(env, DOWNLOADS_FILE);
   if (raw === null) return {};
   const parsed = JSON.parse(raw);
-  if (!parsed || typeof parsed !== 'object') {
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
     throw new Error('Invalid downloads.json payload');
   }
   return parsed;
@@ -2125,7 +2215,7 @@ async function loadNewsData(env) {
   const raw = await fetchGistFileText(env, NEWS_FILE);
   if (raw === null) return { pending: {}, seen_hashes: [], mu_cache: {}, last_run: 0 };
   const parsed = JSON.parse(raw);
-  if (!parsed || typeof parsed !== 'object') {
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
     return { pending: {}, seen_hashes: [], mu_cache: {}, last_run: 0 };
   }
   if (!parsed.pending || typeof parsed.pending !== 'object') parsed.pending = {};
@@ -2143,15 +2233,16 @@ async function sendMessage(env, chatId, text, markup, parseMode, replyToId) {
   if (markup) payload.reply_markup = markup;
   if (parseMode) payload.parse_mode = parseMode;
   if (replyToId) payload.reply_to_message_id = replyToId;
-  const r = await fetch('https://api.telegram.org/bot' + env.TELEGRAM_TOKEN + '/sendMessage', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
-  });
   try {
+    const r = await fetch('https://api.telegram.org/bot' + env.TELEGRAM_TOKEN + '/sendMessage', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
     const d = await r.json();
-    return d && d.result ? d.result : null;
+    return d && d.ok && d.result ? d.result : null;
   } catch (e) {
+    console.error('sendMessage error:', e);
     return null;
   }
 }
@@ -2160,15 +2251,16 @@ async function sendPhoto(env, chatId, photoId, caption, markup) {
   const payload = { chat_id: String(chatId), photo: photoId };
   if (caption) payload.caption = caption;
   if (markup) payload.reply_markup = markup;
-  const r = await fetch('https://api.telegram.org/bot' + env.TELEGRAM_TOKEN + '/sendPhoto', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
-  });
   try {
+    const r = await fetch('https://api.telegram.org/bot' + env.TELEGRAM_TOKEN + '/sendPhoto', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
     const d = await r.json();
     return d && d.ok ? d.result : null;
   } catch (e) {
+    console.error('sendPhoto error:', e);
     return null;
   }
 }
@@ -2184,7 +2276,7 @@ async function sendSeriesCard(env, chatId, item, state, seriesKey) {
     (item.title || 'Manga') + '\n' +
     (item.last_chapter || 'Chapter') +
     (folderName ? '\n📁 پوشه: ' + folderName : '');
-  const markup = targetUrl && targetUrl.startsWith('http')
+  const markup = isHttpUrl(targetUrl)
     ? chapterButtonsForUser(targetUrl, state, chatId, seriesKey)
     : null;
   if (item.poster_file_id) {
@@ -2198,11 +2290,17 @@ async function editMessageText(env, chatId, messageId, text, markup, parseMode) 
   const payload = { chat_id: String(chatId), message_id: messageId, text: text, disable_web_page_preview: true };
   if (markup) payload.reply_markup = markup;
   if (parseMode) payload.parse_mode = parseMode;
-  await fetch('https://api.telegram.org/bot' + env.TELEGRAM_TOKEN + '/editMessageText', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
-  });
+  try {
+    const r = await fetch('https://api.telegram.org/bot' + env.TELEGRAM_TOKEN + '/editMessageText', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    return r.ok;
+  } catch (e) {
+    console.error('editMessageText error:', e);
+    return false;
+  }
 }
 
 async function deleteMessage(env, chatId, messageId) {
@@ -2234,26 +2332,38 @@ async function sendDocumentById(env, chatId, fileId, caption, markup) {
 }
 
 async function editMessageReplyMarkup(env, chatId, messageId, markup) {
-  await fetch('https://api.telegram.org/bot' + env.TELEGRAM_TOKEN + '/editMessageReplyMarkup', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      chat_id: String(chatId),
-      message_id: messageId,
-      reply_markup: markup,
-    }),
-  });
+  try {
+    const r = await fetch('https://api.telegram.org/bot' + env.TELEGRAM_TOKEN + '/editMessageReplyMarkup', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        chat_id: String(chatId),
+        message_id: messageId,
+        reply_markup: markup,
+      }),
+    });
+    return r.ok;
+  } catch (e) {
+    console.error('editMessageReplyMarkup error:', e);
+    return false;
+  }
 }
 
 async function answerCallback(env, callbackId, text, showAlert) {
   const payload = { callback_query_id: callbackId };
   if (text) payload.text = text;
   if (showAlert) payload.show_alert = true;
-  await fetch('https://api.telegram.org/bot' + env.TELEGRAM_TOKEN + '/answerCallbackQuery', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
-  });
+  try {
+    const r = await fetch('https://api.telegram.org/bot' + env.TELEGRAM_TOKEN + '/answerCallbackQuery', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    return r.ok;
+  } catch (e) {
+    console.error('answerCallback error:', e);
+    return false;
+  }
 }
 
 async function sendLong(env, chatId, text) {
@@ -2286,56 +2396,66 @@ function extractChapterMeta(message) {
 }
 
 async function triggerDownloadWorkflow(env, payload) {
-  return await fetch(
-    'https://api.github.com/repos/' + env.GITHUB_REPO + '/actions/workflows/download.yml/dispatches',
-    {
-      method: 'POST',
-      headers: {
-        'Authorization': 'Bearer ' + env.GITHUB_ACTIONS_TOKEN,
-        'Accept': 'application/vnd.github+json',
-        'User-Agent': 'manga-bot',
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        ref: 'main',
-        inputs: {
-          chapter_url: payload.url || 'tg://cached',
-          chat_id: String(payload.chatId),
-          series_title: payload.seriesTitle || '',
-          chapter_label: payload.chapterLabel || '',
-          cache_key: payload.cacheKey || '',
-          stitch_width: payload.stitchWidth !== undefined ? String(payload.stitchWidth) : '',
-          source_cache_key: payload.sourceCacheKey || '',
-          cleanup_msg_ids: payload.cleanupMsgIds || '',
-          chapter_range: payload.chapterRange || '',
-          smart_mode: payload.smartMode ? 'true' : '',
+  try {
+    return await fetch(
+      'https://api.github.com/repos/' + env.GITHUB_REPO + '/actions/workflows/download.yml/dispatches',
+      {
+        method: 'POST',
+        headers: {
+          'Authorization': 'Bearer ' + env.GITHUB_ACTIONS_TOKEN,
+          'Accept': 'application/vnd.github+json',
+          'User-Agent': 'manga-bot',
+          'Content-Type': 'application/json',
         },
-      }),
-    }
-  );
+        body: JSON.stringify({
+          ref: 'main',
+          inputs: {
+            chapter_url: payload.url || 'tg://cached',
+            chat_id: String(payload.chatId),
+            series_title: payload.seriesTitle || '',
+            chapter_label: payload.chapterLabel || '',
+            cache_key: payload.cacheKey || '',
+            stitch_width: payload.stitchWidth !== undefined ? String(payload.stitchWidth) : '',
+            source_cache_key: payload.sourceCacheKey || '',
+            cleanup_msg_ids: payload.cleanupMsgIds || '',
+            chapter_range: payload.chapterRange || '',
+            smart_mode: payload.smartMode ? 'true' : '',
+          },
+        }),
+      }
+    );
+  } catch (e) {
+    console.error('triggerDownloadWorkflow error:', e);
+    return { ok: false, status: 0 };
+  }
 }
 
 async function triggerNewsWorkflow(env, payload) {
-  return await fetch(
-    'https://api.github.com/repos/' + env.GITHUB_REPO + '/actions/workflows/news.yml/dispatches',
-    {
-      method: 'POST',
-      headers: {
-        'Authorization': 'Bearer ' + env.GITHUB_ACTIONS_TOKEN,
-        'Accept': 'application/vnd.github+json',
-        'User-Agent': 'manga-bot',
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        ref: 'main',
-        inputs: {
-          chat_id: String(payload.chatId || ''),
-          manual_trigger: payload.manualTrigger ? 'true' : 'false',
-          cleanup_msg_ids: payload.cleanupMsgIds || '',
+  try {
+    return await fetch(
+      'https://api.github.com/repos/' + env.GITHUB_REPO + '/actions/workflows/news.yml/dispatches',
+      {
+        method: 'POST',
+        headers: {
+          'Authorization': 'Bearer ' + env.GITHUB_ACTIONS_TOKEN,
+          'Accept': 'application/vnd.github+json',
+          'User-Agent': 'manga-bot',
+          'Content-Type': 'application/json',
         },
-      }),
-    }
-  );
+        body: JSON.stringify({
+          ref: 'main',
+          inputs: {
+            chat_id: String(payload.chatId || ''),
+            manual_trigger: payload.manualTrigger ? 'true' : 'false',
+            cleanup_msg_ids: payload.cleanupMsgIds || '',
+          },
+        }),
+      }
+    );
+  } catch (e) {
+    console.error('triggerNewsWorkflow error:', e);
+    return { ok: false, status: 0 };
+  }
 }
 
 async function startBatchDownload(cb, env, chatId, fromId, messageId, isAdmin, stitchWidth) {
@@ -2383,6 +2503,11 @@ async function startBatchDownload(cb, env, chatId, fromId, messageId, isAdmin, s
     return;
   }
 
+  if (!env.GITHUB_ACTIONS_TOKEN || !env.GITHUB_REPO) {
+    await answerCallback(env, cb.id, 'تنظیمات GITHUB_ACTIONS_TOKEN یا GITHUB_REPO کامل نیست.', true);
+    return;
+  }
+
   const modeLabel = isStitch
     ? ('چسبیده ' + (stitchWidth === '0' ? 'عرض اصلی' : stitchWidth + 'px'))
     : 'خام';
@@ -2395,6 +2520,7 @@ async function startBatchDownload(cb, env, chatId, fromId, messageId, isAdmin, s
     '⏳ در حال آماده‌سازی چپترهای ' + batch.start + ' تا ' + batch.end + ' (' + modeLabel + ')...\nهر چپتر به محض آماده شدن ارسال می‌شود.'
   );
 
+  const prevCooldown = Object.prototype.hasOwnProperty.call(cooldowns, fromId) ? cooldowns[fromId] : undefined;
   delete downloads._batch[chatId];
   cooldowns[fromId] = now;
   downloads._batch_cooldowns = cooldowns;
@@ -2413,8 +2539,12 @@ async function startBatchDownload(cb, env, chatId, fromId, messageId, isAdmin, s
   });
 
   if (!res.ok) {
-    delete downloads[batchKey];
-    await saveDownloads(env, downloads);
+    await rollbackDownloads(env, function (fresh) {
+      if (fresh[batchKey] && fresh[batchKey].status === 'pending') {
+        delete fresh[batchKey];
+      }
+      restoreCooldown(fresh, '_batch_cooldowns', fromId, prevCooldown);
+    });
     await deleteMessage(env, chatId, statusMsg && statusMsg.message_id);
     await sendMessage(env, chatId, '❌ خطا در شروع دانلود گروهی (کد ' + res.status + ')');
   }
@@ -2425,7 +2555,7 @@ async function handleCallback(cb, env) {
   const fromId = String((cb.from && cb.from.id) || '');
   const chatId = String((cb.message && cb.message.chat && cb.message.chat.id) || fromId);
   const messageId = cb.message && cb.message.message_id;
-  const isAdmin = fromId === String(env.ADMIN_CHAT_ID) || chatId === String(env.ADMIN_CHAT_ID);
+  const isAdmin = isAdminUser(env, fromId, chatId);
 
   if (data === 'noop') {
     await answerCallback(env, cb.id);
@@ -3302,6 +3432,7 @@ async function handleCallback(cb, env) {
       }
       if (sentOk) okCount++;
       else failCount++;
+      await sleepMs(40);
     }
 
     const doneReport =
@@ -3329,14 +3460,14 @@ async function handleCallback(cb, env) {
     if (!newsItem) {
       if (messageId && cb.message && cb.message.text) {
         const keepUrl = extractButtonUrl(cb.message);
-        const keepMarkup = (keepUrl && String(keepUrl).startsWith('http'))
+        const keepMarkup = isHttpUrl(keepUrl)
           ? { inline_keyboard: [[{ text: '🔗 مشاهده منبع خبر', url: keepUrl }]] }
           : null;
         await editMessageText(
           env,
           chatId,
           messageId,
-          cb.message.text + '\n\nℹ️ این خبر قبلاً بررسی شده است.',
+          clampTgText(cb.message.text + '\n\nℹ️ این خبر قبلاً بررسی شده است.', 4096),
           keepMarkup
         );
       }
@@ -3348,7 +3479,7 @@ async function handleCallback(cb, env) {
     await saveNewsData(env, newsData);
 
     const keepUrl = newsItem.source_url || extractButtonUrl(cb.message);
-    const keepMarkup = (keepUrl && String(keepUrl).startsWith('http'))
+    const keepMarkup = isHttpUrl(keepUrl)
       ? { inline_keyboard: [[{ text: '🔗 مشاهده منبع خبر', url: keepUrl }]] }
       : null;
 
@@ -3358,7 +3489,7 @@ async function handleCallback(cb, env) {
           env,
           chatId,
           messageId,
-          cb.message.text + '\n\n❌ رد شد و برای اعضا منتشر نگردید.',
+          clampTgText(cb.message.text + '\n\n❌ رد شد و برای اعضا منتشر نگردید.', 4096),
           keepMarkup
         );
       }
@@ -3368,8 +3499,17 @@ async function handleCallback(cb, env) {
 
     const state = await loadState(env);
     ensureAccessState(state, env.ADMIN_CHAT_ID);
-    const recipients = getNewsRecipients(state, newsItem.series_key, env.ADMIN_CHAT_ID);
+    const targetKeys = (Array.isArray(newsItem.series_keys) && newsItem.series_keys.length > 0)
+      ? newsItem.series_keys
+      : newsItem.series_key;
+    const recipients = getNewsRecipients(state, targetKeys, env.ADMIN_CHAT_ID);
     const pub = buildPublicNewsMessage(newsItem);
+
+    await answerCallback(
+      env,
+      cb.id,
+      recipients.length === 0 ? '✅ تایید شد (گیرنده فعالی نبود)' : '📰 در حال انتشار خبر...'
+    );
 
     let okCount = 0;
     let failCount = 0;
@@ -3381,6 +3521,7 @@ async function handleCallback(cb, env) {
       } catch (e) {
         failCount++;
       }
+      await sleepMs(40);
     }
 
     const statusLine = recipients.length === 0
@@ -3388,13 +3529,8 @@ async function handleCallback(cb, env) {
       : ('\n\n✅ منتشر شد (ارسال به ' + okCount + ' عضو' + (failCount > 0 ? ' • ناموفق: ' + failCount : '') + ').');
 
     if (messageId && cb.message && cb.message.text) {
-      await editMessageText(env, chatId, messageId, cb.message.text + statusLine, keepMarkup);
+      await editMessageText(env, chatId, messageId, clampTgText(cb.message.text + statusLine, 4096), keepMarkup);
     }
-    await answerCallback(
-      env,
-      cb.id,
-      recipients.length === 0 ? '✅ تایید شد (گیرنده فعالی نبود)' : ('✅ برای ' + okCount + ' عضو منتشر شد')
-    );
     return;
   }
 
@@ -3517,6 +3653,7 @@ async function handleCallback(cb, env) {
 
 
   if (data === 'ext:cancel') {
+    await flushPendingBurst(extractBurst, chatId);
     await runSerialExtract(chatId, async function () {
       const downloads = await loadDownloads(env);
       if (downloads._extract && downloads._extract[chatId]) {
@@ -3530,6 +3667,7 @@ async function handleCallback(cb, env) {
   }
 
   if (data === 'ext:clear') {
+    await flushPendingBurst(extractBurst, chatId);
     await runSerialExtract(chatId, async function () {
       const downloads = await loadDownloads(env);
       const now = Math.floor(Date.now() / 1000);
@@ -3550,7 +3688,12 @@ async function handleCallback(cb, env) {
       await answerCallback(env, cb.id, 'این قابلیت فعلاً فقط برای مدیر فعال است.', true);
       return;
     }
+    if (!env.GITHUB_ACTIONS_TOKEN || !env.GITHUB_REPO) {
+      await answerCallback(env, cb.id, 'تنظیمات GITHUB_ACTIONS_TOKEN یا GITHUB_REPO کامل نیست.', true);
+      return;
+    }
 
+    await flushPendingBurst(extractBurst, chatId);
     await runSerialExtract(chatId, async function () {
       const downloads = await loadDownloads(env);
       const now = Math.floor(Date.now() / 1000);
@@ -3590,6 +3733,8 @@ async function handleCallback(cb, env) {
       const picked = files.slice(0, MAX_EXTRACT_FILES).map(function (f) {
         return { file_id: f.file_id, file_name: f.file_name || 'file' };
       });
+      const savedSession = { files: files.slice(), status_msg_id: null, updated_at: now };
+      const prevCooldown = Object.prototype.hasOwnProperty.call(cooldowns, fromId) ? cooldowns[fromId] : undefined;
       jobs[jobId] = { files: picked, updated_at: now };
       downloads._extract_jobs = jobs;
       delete downloads._extract[chatId];
@@ -3616,16 +3761,27 @@ async function handleCallback(cb, env) {
       });
 
       if (!res.ok) {
-        delete downloads._extract_jobs[jobId];
-        await saveDownloads(env, downloads);
         await deleteMessage(env, chatId, statusMsg && statusMsg.message_id);
-        await sendMessage(env, chatId, '❌ خطا در شروع استخراج فایل‌ها (کد ' + res.status + ')');
+        const retryMsg = await sendMessage(
+          env,
+          chatId,
+          '❌ خطا در شروع استخراج فایل‌ها (کد ' + res.status + '). لیست فایل‌های شما حفظ شد:',
+          extractStatusMarkup(savedSession.files.length)
+        );
+        savedSession.status_msg_id = retryMsg && retryMsg.message_id ? retryMsg.message_id : null;
+        await rollbackDownloads(env, function (fresh) {
+          if (fresh._extract_jobs) delete fresh._extract_jobs[jobId];
+          fresh._extract = (fresh._extract && typeof fresh._extract === 'object') ? fresh._extract : {};
+          if (!fresh._extract[chatId]) fresh._extract[chatId] = savedSession;
+          restoreCooldown(fresh, '_cooldowns', fromId, prevCooldown);
+        });
       }
     });
     return;
   }
 
   if (data === 'gal:cancel') {
+    await flushPendingBurst(galleryBurst, chatId);
     await runSerialGallery(chatId, async function () {
       const downloads = await loadDownloads(env);
       if (downloads._gallery && downloads._gallery[chatId]) {
@@ -3639,6 +3795,7 @@ async function handleCallback(cb, env) {
   }
 
   if (data === 'gal:clear') {
+    await flushPendingBurst(galleryBurst, chatId);
     await runSerialGallery(chatId, async function () {
       const downloads = await loadDownloads(env);
       const now = Math.floor(Date.now() / 1000);
@@ -3659,7 +3816,12 @@ async function handleCallback(cb, env) {
       await answerCallback(env, cb.id, 'این قابلیت فعلاً فقط برای مدیر فعال است.', true);
       return;
     }
+    if (!env.GITHUB_ACTIONS_TOKEN || !env.GITHUB_REPO) {
+      await answerCallback(env, cb.id, 'تنظیمات GITHUB_ACTIONS_TOKEN یا GITHUB_REPO کامل نیست.', true);
+      return;
+    }
 
+    await flushPendingBurst(galleryBurst, chatId);
     await runSerialGallery(chatId, async function () {
       const downloads = await loadDownloads(env);
       const now = Math.floor(Date.now() / 1000);
@@ -3696,6 +3858,8 @@ async function handleCallback(cb, env) {
       for (const [jk, jv] of Object.entries(jobs)) {
         if (!jv || (now - (jv.updated_at || 0)) > 3600) delete jobs[jk];
       }
+      const savedSession = { files: files.slice(), status_msg_id: null, updated_at: now };
+      const prevCooldown = Object.prototype.hasOwnProperty.call(cooldowns, fromId) ? cooldowns[fromId] : undefined;
       jobs[jobId] = {
         file_ids: files.slice(0, MAX_GALLERY_IMAGES).map(function (f) { return f.file_id; }),
         updated_at: now,
@@ -3725,10 +3889,20 @@ async function handleCallback(cb, env) {
       });
 
       if (!res.ok) {
-        delete downloads._gallery_jobs[jobId];
-        await saveDownloads(env, downloads);
         await deleteMessage(env, chatId, statusMsg && statusMsg.message_id);
-        await sendMessage(env, chatId, '❌ خطا در شروع چسباندن تصاویر (کد ' + res.status + ')');
+        const retryMsg = await sendMessage(
+          env,
+          chatId,
+          '❌ خطا در شروع چسباندن تصاویر (کد ' + res.status + '). لیست تصاویر شما حفظ شد:',
+          galleryStatusMarkup(savedSession.files.length)
+        );
+        savedSession.status_msg_id = retryMsg && retryMsg.message_id ? retryMsg.message_id : null;
+        await rollbackDownloads(env, function (fresh) {
+          if (fresh._gallery_jobs) delete fresh._gallery_jobs[jobId];
+          fresh._gallery = (fresh._gallery && typeof fresh._gallery === 'object') ? fresh._gallery : {};
+          if (!fresh._gallery[chatId]) fresh._gallery[chatId] = savedSession;
+          restoreCooldown(fresh, '_cooldowns', fromId, prevCooldown);
+        });
       }
     });
     return;
@@ -3867,7 +4041,7 @@ async function handleCallback(cb, env) {
     await saveDownloads(env, downloads);
     if (messageId && cb.message && cb.message.text) {
       const linkUrl = (target && target.url) || extractButtonUrl(cb.message);
-      const keepMarkup = (linkUrl && String(linkUrl).startsWith('http'))
+      const keepMarkup = isHttpUrl(linkUrl)
         ? { inline_keyboard: [[{ text: '📖 مشاهده لینک', url: linkUrl }]] }
         : null;
       await editMessageText(
@@ -4008,10 +4182,15 @@ async function handleCallback(cb, env) {
       }
 
       const total = cached.file_ids.length;
+      let allSent = true;
       for (let i = 0; i < total; i++) {
         const partNote = total > 1 ? ' (پارت ' + (i + 1) + ' از ' + total + ')' : '';
         const cap = '📥 ' + draft.title + '\n' + displayChap + partNote;
-        await sendDocumentById(env, chatId, cached.file_ids[i], cap, null);
+        const ok = await sendDocumentById(env, chatId, cached.file_ids[i], cap, null);
+        if (!ok) allSent = false;
+      }
+      if (!allSent) {
+        await sendMessage(env, chatId, '⚠️ ارسال فایل (یا یکی از پارت‌ها) از کش ناموفق بود. لطفاً دوباره امتحان کنید.');
       }
       return;
     }
@@ -4056,7 +4235,7 @@ async function handleCallback(cb, env) {
         '📖 چپتر: ' + reqItem.chapter + '\n' +
         '👤 کاربر: ' + who;
       const alertRows = [];
-      if (reqItem.url && reqItem.url.startsWith('http')) {
+      if (isHttpUrl(reqItem.url)) {
         alertRows.push([{ text: '📖 مشاهده لینک', url: reqItem.url }]);
       }
       alertRows.push([{ text: '📤 انجام دادن درخواست', callback_data: 'req:fulfill:' + reqItem.id }]);
@@ -4186,7 +4365,13 @@ async function handleCallback(cb, env) {
       await answerCallback(env, cb.id, 'فایل زیپ پیدا نشد. دوباره فوروارد کن.', true);
       return;
     }
+    if (!env.GITHUB_ACTIONS_TOKEN || !env.GITHUB_REPO) {
+      await answerCallback(env, cb.id, 'تنظیمات GITHUB_ACTIONS_TOKEN یا GITHUB_REPO کامل نیست.', true);
+      return;
+    }
 
+    let cooldownUpdated = false;
+    let prevCooldown;
     if (!isAdmin) {
       const downloads = await loadDownloads(env);
       const now = Math.floor(Date.now() / 1000);
@@ -4196,9 +4381,11 @@ async function handleCallback(cb, env) {
         await answerCallback(env, cb.id, '⏳ لطفاً ' + waitLeft + ' ثانیه صبر کن و دوباره امتحان کن.', true);
         return;
       }
+      prevCooldown = Object.prototype.hasOwnProperty.call(cooldowns, fromId) ? cooldowns[fromId] : undefined;
       cooldowns[fromId] = now;
       downloads._cooldowns = cooldowns;
       await saveDownloads(env, downloads);
+      cooldownUpdated = true;
     }
 
     const parts = data.split(':');
@@ -4226,6 +4413,11 @@ async function handleCallback(cb, env) {
     });
 
     if (!res.ok) {
+      if (cooldownUpdated) {
+        await rollbackDownloads(env, function (fresh) {
+          restoreCooldown(fresh, '_cooldowns', fromId, prevCooldown);
+        });
+      }
       await deleteMessage(env, chatId, statusMsg && statusMsg.message_id);
       await sendMessage(env, chatId, '❌ خطا در شروع چسباندن (کد ' + res.status + ')');
     }
@@ -4334,14 +4526,20 @@ async function handleCallback(cb, env) {
     if (entry && entry.status === 'done' && Array.isArray(entry.file_ids) && entry.file_ids.length > 0) {
       await answerCallback(env, cb.id, '📤 در حال ارسال نسخه چسبیده...');
       const total = entry.file_ids.length;
+      let allSent = true;
       for (let i = 0; i < total; i++) {
         const partNote = total > 1 ? ' (پارت ' + (i + 1) + ' از ' + total + ')' : '';
         const cap = entry.title
           ? '✂️ ' + entry.title + partNote + (entry.pages ? '\n🖼 ' + entry.pages + ' صفحه متوازن' : '')
           : '';
-        await sendDocumentById(env, chatId, entry.file_ids[i], cap);
+        const ok = await sendDocumentById(env, chatId, entry.file_ids[i], cap);
+        if (!ok) allSent = false;
       }
-      await deleteMessage(env, chatId, messageId);
+      if (allSent) {
+        await deleteMessage(env, chatId, messageId);
+      } else {
+        await sendMessage(env, chatId, '❌ ارسال نسخه چسبیده (یا یکی از پارت‌ها) ناموفق بود. فایل اصلی حفظ شد.');
+      }
       return;
     }
 
@@ -4371,11 +4569,17 @@ async function handleCallback(cb, env) {
       return;
     }
 
+    if (!env.GITHUB_ACTIONS_TOKEN || !env.GITHUB_REPO) {
+      await answerCallback(env, cb.id, 'تنظیمات GITHUB_ACTIONS_TOKEN یا GITHUB_REPO کامل نیست.', true);
+      return;
+    }
+
     const wLabel = width === '0' ? 'عرض اصلی' : (width + 'px');
     await answerCallback(env, cb.id, '✂️ درخواست چسباندن ثبت شد');
     const statusMsg = await sendMessage(env, chatId, '✂️ در حال چسباندن و تقسیم متوازن (' + wLabel + ')...\nحدود ۲۰ تا ۴۰ ثانیه صبر کن.');
     const cleanupIds = [messageId, statusMsg && statusMsg.message_id].filter(Boolean).join(',');
 
+    const prevCooldown = Object.prototype.hasOwnProperty.call(cooldowns, fromId) ? cooldowns[fromId] : undefined;
     cooldowns[fromId] = now;
     downloads._cooldowns = cooldowns;
     downloads[stitchKey] = { status: 'pending', updated_at: now };
@@ -4394,8 +4598,12 @@ async function handleCallback(cb, env) {
     });
 
     if (!res.ok) {
-      delete downloads[stitchKey];
-      await saveDownloads(env, downloads);
+      await rollbackDownloads(env, function (fresh) {
+        if (fresh[stitchKey] && fresh[stitchKey].status === 'pending') {
+          delete fresh[stitchKey];
+        }
+        restoreCooldown(fresh, '_cooldowns', fromId, prevCooldown);
+      });
       await deleteMessage(env, chatId, statusMsg && statusMsg.message_id);
       await sendMessage(env, chatId, '❌ خطا در شروع چسباندن (کد ' + res.status + ')');
     }
@@ -4440,7 +4648,7 @@ async function handleCallback(cb, env) {
     }
 
     const url = extractButtonUrl(cb.message);
-    if (!url || !url.startsWith('http')) {
+    if (!isHttpUrl(url)) {
       await answerCallback(env, cb.id, 'لینک چپتر پیدا نشد.', true);
       return;
     }
@@ -4502,12 +4710,17 @@ async function handleCallback(cb, env) {
   if (entry && entry.status === 'done' && Array.isArray(entry.file_ids) && entry.file_ids.length > 0) {
     await answerCallback(env, cb.id, '📤 در حال ارسال فایل...');
     const total = entry.file_ids.length;
+    let allSent = true;
     for (let i = 0; i < total; i++) {
       const partNote = total > 1 ? ' (پارت ' + (i + 1) + ' از ' + total + ')' : '';
       const cap = entry.title
         ? '📥 ' + entry.title + partNote + (entry.pages ? '\n🖼 ' + entry.pages + ' صفحه' : '')
         : '';
-      await sendDocumentById(env, chatId, entry.file_ids[i], cap, STITCH_BUTTON_MARKUP);
+      const ok = await sendDocumentById(env, chatId, entry.file_ids[i], cap, STITCH_BUTTON_MARKUP);
+      if (!ok) allSent = false;
+    }
+    if (!allSent) {
+      await sendMessage(env, chatId, '❌ ارسال فایل (یا یکی از پارت‌ها) از کش ناموفق بود. لطفاً دوباره امتحان کن.');
     }
     return;
   }
@@ -4546,6 +4759,7 @@ async function handleCallback(cb, env) {
   await answerCallback(env, cb.id, '⏳ درخواست دانلود ثبت شد');
   const statusMsg = await sendMessage(env, chatId, '⏳ در حال دانلود و بسته‌بندی چپتر...\nحدود ۲۰ تا ۶۰ ثانیه صبر کن.');
 
+  const prevCooldown = Object.prototype.hasOwnProperty.call(cooldowns, fromId) ? cooldowns[fromId] : undefined;
   cooldowns[fromId] = now;
   downloads._cooldowns = cooldowns;
   downloads[cacheKey] = { status: 'pending', updated_at: now };
@@ -4562,8 +4776,12 @@ async function handleCallback(cb, env) {
   });
 
   if (!res.ok) {
-    delete downloads[cacheKey];
-    await saveDownloads(env, downloads);
+    await rollbackDownloads(env, function (fresh) {
+      if (fresh[cacheKey] && fresh[cacheKey].status === 'pending') {
+        delete fresh[cacheKey];
+      }
+      restoreCooldown(fresh, '_cooldowns', fromId, prevCooldown);
+    });
     await deleteMessage(env, chatId, statusMsg && statusMsg.message_id);
     await sendMessage(env, chatId, '❌ خطا در شروع دانلود (کد ' + res.status + ')');
   }
@@ -4575,12 +4793,12 @@ async function processUpdate(update, env) {
     return;
   }
 
-  const message = update.message || update.edited_message;
+  const message = update.message;
   if (!message) return;
   const chat = message.chat || {};
   const chatId = String(chat.id);
   const fromId = String((message.from && message.from.id) || chatId);
-  const isAdmin = chatId === String(env.ADMIN_CHAT_ID);
+  const isAdmin = isAdminUser(env, fromId, chatId);
 
   let preloadedState = null;
   if (!isAdmin) {
@@ -4657,11 +4875,14 @@ async function processUpdate(update, env) {
           updated_at: now,
         };
 
-        downloads._requests = list.filter(function (r) {
-          if (!r) return false;
-          const rk = r.cache_key || makeManualCacheKey(r.title, r.chapter);
-          return r.id !== pendingFulfill.req_id && rk !== cacheKey;
-        });
+        const allFailed = recipients.size > 0 && deliveredCount === 0;
+        if (!allFailed) {
+          downloads._requests = list.filter(function (r) {
+            if (!r) return false;
+            const rk = r.cache_key || makeManualCacheKey(r.title, r.chapter);
+            return r.id !== pendingFulfill.req_id && rk !== cacheKey;
+          });
+        }
 
         delete downloads._req_fulfill[chatId];
         await saveDownloads(env, downloads);
@@ -4669,29 +4890,40 @@ async function processUpdate(update, env) {
         if (pendingFulfill.prompt_msg_id) {
           await deleteMessage(env, chatId, pendingFulfill.prompt_msg_id);
         }
-        if (pendingFulfill.alert_msg_id && pendingFulfill.alert_text) {
-          const keepMarkup = (pendingFulfill.url && String(pendingFulfill.url).startsWith('http'))
+        if (!allFailed && pendingFulfill.alert_msg_id && pendingFulfill.alert_text) {
+          const keepMarkup = isHttpUrl(pendingFulfill.url)
             ? { inline_keyboard: [[{ text: '📖 مشاهده لینک', url: pendingFulfill.url }]] }
             : null;
-          try {
-            await editMessageText(
-              env,
-              chatId,
-              pendingFulfill.alert_msg_id,
-              pendingFulfill.alert_text + '\n\n✅ انجام و ارسال شد.',
-              keepMarkup
-            );
-          } catch (e) {}
+          await editMessageText(
+            env,
+            chatId,
+            pendingFulfill.alert_msg_id,
+            clampTgText(pendingFulfill.alert_text + '\n\n✅ انجام و ارسال شد.', 4096),
+            keepMarkup
+          );
         }
 
-        const extraNote = deliveredCount > 1 ? ' (برای ' + deliveredCount + ' کاربر ارسال شد)' : '';
-        await sendMessage(
-          env,
-          chatId,
-          '✅ فایل چپتر ارسال و در کش ذخیره شد' + extraNote + '.\n\n' +
-          '📚 کار: ' + pendingFulfill.title + '\n' +
-          '📖 چپتر: ' + displayChap
-        );
+        if (allFailed) {
+          await sendMessage(
+            env,
+            chatId,
+            '⚠️ فایل در کش ذخیره شد اما ارسال آن به کاربر ناموفق بود (احتمالاً ربات را بلاک کرده است). درخواست برای بررسی در لیست باقی ماند.\n\n' +
+            '📚 کار: ' + pendingFulfill.title + '\n' +
+            '📖 چپتر: ' + displayChap
+          );
+        } else {
+          const extraNote = deliveredCount > 1 ? ' (برای ' + deliveredCount + ' کاربر ارسال شد)' : '';
+          const partialNote = (recipients.size > deliveredCount)
+            ? ' (ناموفق برای ' + (recipients.size - deliveredCount) + ' کاربر)'
+            : '';
+          await sendMessage(
+            env,
+            chatId,
+            '✅ فایل چپتر ارسال و در کش ذخیره شد' + extraNote + partialNote + '.\n\n' +
+            '📚 کار: ' + pendingFulfill.title + '\n' +
+            '📖 چپتر: ' + displayChap
+          );
+        }
         return;
       }
 
@@ -5306,6 +5538,7 @@ async function processUpdate(update, env) {
       const seriesMap = state.series || {};
       const matches = [];
       for (const [k, item] of Object.entries(seriesMap)) {
+        if (!item || typeof item !== 'object') continue;
         const titleStr = String(item.title || '').toLowerCase();
         if (titleStr.includes(q) || k.toLowerCase().includes(q)) {
           matches.push({ key: k, item: item });
@@ -5349,8 +5582,8 @@ async function processUpdate(update, env) {
 
   if (command === '/testdl') {
     if (!isAdmin) { await sendMessage(env, chatId, 'Not allowed.'); return; }
-    const url = text.slice(7).trim();
-    if (!url || !url.startsWith('http')) {
+    const url = text.replace(/^\/\S+\s*/, '').trim();
+    if (!isHttpUrl(url)) {
       await sendMessage(env, chatId, 'Format:\n/testdl URL');
       return;
     }
@@ -5372,10 +5605,12 @@ async function processUpdate(update, env) {
   const seriesMap = state.series || {};
   let changed = false;
 
+  const prefId = fromId || chatId;
+
   if (command === '/start') {
     const startParts = text.split(/\s+/);
     const startParam = startParts.length > 1 ? startParts[1].trim() : '';
-    const existingPref = state.user_prefs && state.user_prefs[chatId];
+    const existingPref = state.user_prefs && state.user_prefs[prefId];
 
     if (!subscribers.includes(chatId) && (!existingPref || existingPref.mode !== 'mute')) {
       subscribers.push(chatId);
@@ -5383,11 +5618,12 @@ async function processUpdate(update, env) {
       changed = true;
     }
 
+    if (changed) {
+      await saveState(env, state);
+      changed = false;
+    }
+
     if (startParam && startParam.startsWith('w_')) {
-      if (changed) {
-        await saveState(env, state);
-        changed = false;
-      }
       await deleteMessage(env, chatId, message.message_id);
       const foundEntry = findSeriesEntryByStartPayload(seriesMap, startParam);
       if (foundEntry) {
@@ -5409,9 +5645,9 @@ async function processUpdate(update, env) {
   } else if (command === '/hide') {
     await sendMessage(env, chatId, 'Menu hidden. Send /menu to show it again.', { remove_keyboard: true });
   } else if (command === '/stop') {
-    const cur = getUserNotifyPrefs(state, chatId);
-    setUserNotifyPrefs(state, chatId, 'mute', cur.series);
-    changed = true;
+    const cur = getUserNotifyPrefs(state, prefId);
+    setUserNotifyPrefs(state, prefId, 'mute', cur.series);
+    await saveState(env, state);
     await sendMessage(env, chatId, '🔕 اعلان چپترهای جدید برای شما بی‌صدا شد. هر وقت خواستی از دکمه «🔔 تنظیم اعلان‌ها» دوباره فعالش کن.');
   } else if (command === '/chapters' || command === '/list') {
     const folders = getSortedFolders(state);
@@ -5456,18 +5692,19 @@ async function processUpdate(update, env) {
     }
     seriesMap[key].poster_file_id = posterId;
     state.series = seriesMap;
-    changed = true;
+    await saveState(env, state);
     await sendMessage(env, chatId, 'Poster saved.\n\nkey: ' + key + '\ntitle: ' + seriesMap[key].title);
   } else if (command === '/add') {
     if (!isAdmin) { await sendMessage(env, chatId, 'Not allowed.'); return; }
-    const parts = text.slice(4).split('|').map(function (p) { return p.trim(); }).filter(Boolean);
-    if (parts.length < 2) {
+    const rawArg = text.replace(/^\/\S+\s*/, '').trim();
+    const pipeIdx = rawArg.indexOf('|');
+    const title = pipeIdx >= 0 ? rawArg.slice(0, pipeIdx).trim() : '';
+    const url = pipeIdx >= 0 ? rawArg.slice(pipeIdx + 1).trim() : '';
+    if (!title || !url) {
       await sendMessage(env, chatId, 'Wrong format. Use: /add Title | URL');
       return;
     }
-    const title = parts[0];
-    const url = parts[1];
-    if (!/^https?:\/\//i.test(url)) {
+    if (!isHttpUrl(url)) {
       await sendMessage(env, chatId, '❌ لینک باید با http:// یا https:// شروع شود.');
       return;
     }
@@ -5489,7 +5726,7 @@ async function processUpdate(update, env) {
     if (poster) seriesMap[key].poster_file_id = poster;
     if (old.folder_id) seriesMap[key].folder_id = old.folder_id;
     state.series = seriesMap;
-    changed = true;
+    await saveState(env, state);
     const statusLabel = resolved.existedSameUrl
       ? (posterId ? 'Updated existing series with poster.' : 'Updated existing series.')
       : (posterId ? 'Added with poster.' : 'Added.');
@@ -5516,7 +5753,7 @@ async function processUpdate(update, env) {
         }
       });
     }
-    changed = true;
+    await saveState(env, state);
     await sendMessage(env, chatId, 'Removed.\n\nkey: ' + key + '\ntitle: ' + title);
   }
 
@@ -5527,8 +5764,9 @@ export default {
   async fetch(request, env) {
     if (request.method !== 'POST') return new Response('OK', { status: 200 });
 
-    const token = request.headers.get('X-Telegram-Bot-Api-Secret-Token');
-    if (token !== env.WEBHOOK_SECRET) {
+    const secret = String(env.WEBHOOK_SECRET || '');
+    const token = request.headers.get('X-Telegram-Bot-Api-Secret-Token') || '';
+    if (!secret || !timingSafeEqualStr(token, secret)) {
       return new Response('Forbidden', { status: 403 });
     }
 
@@ -5556,7 +5794,11 @@ export default {
           },
           body: JSON.stringify({ ref: 'main' }),
         }
-      )
+      ).then(function (r) {
+        if (!r.ok) console.error('Scheduled check dispatch failed: HTTP ' + r.status);
+      }).catch(function (e) {
+        console.error('Scheduled check dispatch error:', e);
+      })
     );
   },
 };

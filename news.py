@@ -117,7 +117,7 @@ def slug_to_title(url, key):
     for raw in candidates:
         s = str(raw).strip()
         # Strip trailing hex hashes (6+ hex chars with at least one letter or 8+ hex) and numeric IDs (e.g. -2729, -829743)
-        s = re.sub(r"-(?:[0-9a-f]{6,}|\d{2,})$", "", s, flags=re.I)
+        s = re.sub(r"-(?:(?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{6,}|\d{3,})$", "", s, flags=re.I)
         s = re.sub(r"^\d+[-_]+", "", s)
         s = re.sub(r"[-_]+", " ", s).strip()
         if not s or s.lower() in GENERIC_SLUGS or s.isdigit():
@@ -180,29 +180,50 @@ def get_search_names(key, item):
     return primary, alts
 
 
+def is_http_url(url):
+    return isinstance(url, str) and bool(re.match(r"^https?://", url.strip(), re.I))
+
+
+def _read_gist_file_text(file_obj):
+    if not isinstance(file_obj, dict):
+        return None
+    if file_obj.get("truncated") and file_obj.get("raw_url"):
+        raw_r = requests.get(file_obj["raw_url"], headers=GIST_HEADERS, timeout=30)
+        raw_r.raise_for_status()
+        return raw_r.text
+    content = file_obj.get("content")
+    return content if isinstance(content, str) else None
+
+
 def load_gist_files():
     r = requests.get(GIST_API, headers=GIST_HEADERS, timeout=30)
     r.raise_for_status()
-    return r.json().get("files", {})
+    payload = r.json()
+    files = payload.get("files") if isinstance(payload, dict) else None
+    if not isinstance(files, dict):
+        raise ValueError("Gist response missing files object")
+    return files
 
 
 def load_state_and_news():
     files = load_gist_files()
     state = {"series": {}, "subscribers": []}
     if STATE_FILE in files:
-        try:
-            state = json.loads(files[STATE_FILE]["content"])
-        except Exception:
-            pass
+        raw_state = _read_gist_file_text(files[STATE_FILE])
+        if raw_state and raw_state.strip():
+            loaded_state = json.loads(raw_state)
+            if not isinstance(loaded_state, dict):
+                raise ValueError("Invalid state.json payload")
+            state = loaded_state
 
     news_data = {"pending": {}, "seen_hashes": [], "mu_cache": {}, "last_run": 0}
     if NEWS_FILE in files:
-        try:
-            loaded = json.loads(files[NEWS_FILE]["content"])
-            if isinstance(loaded, dict):
-                news_data.update(loaded)
-        except Exception:
-            pass
+        raw_news = _read_gist_file_text(files[NEWS_FILE])
+        if raw_news and raw_news.strip():
+            loaded = json.loads(raw_news)
+            if not isinstance(loaded, dict):
+                raise ValueError("Invalid news.json payload")
+            news_data.update(loaded)
 
     if not isinstance(news_data.get("pending"), dict):
         news_data["pending"] = {}
@@ -211,6 +232,32 @@ def load_state_and_news():
     if not isinstance(news_data.get("mu_cache"), dict):
         news_data["mu_cache"] = {}
     return state, news_data
+
+
+def merge_and_save_news_data(new_pending=None, remove_pending_ids=None, new_seen=None, mu_updates=None):
+    """Reloads latest news.json before saving so concurrent admin approvals/rejections are preserved."""
+    _, fresh = load_state_and_news()
+    pending = fresh.get("pending") or {}
+    for nid, record in (new_pending or {}).items():
+        pending[nid] = record
+    for nid in (remove_pending_ids or ()):
+        pending.pop(nid, None)
+    fresh["pending"] = pending
+
+    seen = list(fresh.get("seen_hashes") or [])
+    seen_set = set(seen)
+    for fp in (new_seen or ()):
+        if fp not in seen_set:
+            seen_set.add(fp)
+            seen.append(fp)
+    fresh["seen_hashes"] = seen
+
+    mu_cache = fresh.get("mu_cache") or {}
+    for k, val in (mu_updates or {}).items():
+        mu_cache[k] = val
+    fresh["mu_cache"] = mu_cache
+
+    save_news_data(fresh)
 
 
 def save_news_data(news_data):
@@ -239,18 +286,30 @@ def save_news_data(news_data):
 
 
 def send_telegram_message(chat_id, text, reply_markup=None, parse_mode=None):
+    safe_text = str(text or "")
+    mode = parse_mode
+    if len(safe_text) > 4096:
+        if mode == "HTML":
+            safe_text = html.unescape(re.sub(r"<[^>]+>", "", safe_text))
+            mode = None
+        safe_text = safe_text[:4093] + "..."
     payload = {
         "chat_id": str(chat_id),
-        "text": text,
+        "text": safe_text,
         "disable_web_page_preview": True,
     }
     if reply_markup:
         payload["reply_markup"] = reply_markup
-    if parse_mode:
-        payload["parse_mode"] = parse_mode
+    if mode:
+        payload["parse_mode"] = mode
     try:
         r = requests.post(f"{TG_BASE}/sendMessage", json=payload, timeout=30)
-        return r.json().get("ok", False)
+        data = r.json()
+        if not isinstance(data, dict) or not data.get("ok"):
+            desc = data.get("description") if isinstance(data, dict) else r.text[:160]
+            print(f"[tg] send failed (HTTP {r.status_code}): {desc}")
+            return False
+        return True
     except Exception as e:
         print(f"[tg] send error: {e}")
         return False
@@ -297,7 +356,7 @@ def pick_gnews_query_name(primary, alts):
     return primary
 
 
-def fetch_google_news_candidates(series_key, display_title, search_name, seen_set):
+def fetch_google_news_candidates(series_key, display_title, search_name, seen_set, series_keys=None):
     if not search_name or len(normalize_for_match(search_name)) < 3:
         return []
 
@@ -343,13 +402,14 @@ def fetch_google_news_candidates(series_key, display_title, search_name, seen_se
         if fp in seen_set:
             continue
 
-        summary_raw = re.sub(r"<[^>]+>", " ", norm(entry.get("summary") or ""))
+        summary_raw = html.unescape(re.sub(r"<[^>]+>", " ", norm(entry.get("summary") or "")))
         summary_raw = re.sub(r"\s+", " ", summary_raw).strip()[:320]
         published_str = norm(entry.get("published") or "")
 
         out.append({
             "fingerprint": fp,
             "series_key": series_key,
+            "series_keys": list(series_keys) if series_keys else [series_key],
             "series_title": display_title,
             "search_name": search_name,
             "source_type": "google_news",
@@ -580,6 +640,8 @@ def check_mangaupdates_group(group, mu_cache, seen_set):
     cand = {
         "fingerprint": fp,
         "series_key": primary_key,
+        "series_keys": list(all_keys),
+        "prev_status": prev_status,
         "series_title": display_title,
         "search_name": search_name,
         "source_type": "mangaupdates",
@@ -621,10 +683,12 @@ def discover_gemini_models():
 
     discovered = []
     api_err = ""
+    auth_failed = False
     try:
         r = requests.get(
             "https://generativelanguage.googleapis.com/v1beta/models",
-            params={"key": GEMINI_API_KEY, "pageSize": 100},
+            headers={"x-goog-api-key": GEMINI_API_KEY},
+            params={"pageSize": 100},
             timeout=25,
         )
         if r.status_code == 200:
@@ -669,13 +733,18 @@ def discover_gemini_models():
                 discovered.extend(available[:3])
         else:
             api_err = parse_gemini_error(r)
+            if r.status_code in (401, 403) or (r.status_code == 400 and "api key" in r.text.lower()):
+                auth_failed = True
             print(f"[gemini] list models failed: {api_err}")
     except Exception as e:
         api_err = str(e)[:80]
         print(f"[gemini] list models error: {e}")
 
-    if not discovered and not api_err:
-        discovered = list(PREFERRED_GEMINI_MODELS)
+    if not discovered and not auth_failed:
+        fallback = list(PREFERRED_GEMINI_MODELS)
+        if not api_err:
+            _DISCOVERED_MODELS_CACHE = (fallback, "")
+        return fallback, api_err
 
     _DISCOVERED_MODELS_CACHE = (discovered, api_err)
     return _DISCOVERED_MODELS_CACHE
@@ -759,7 +828,7 @@ def filter_candidates_with_gemini(candidates):
         try:
             r = requests.post(
                 url,
-                params={"key": GEMINI_API_KEY},
+                headers={"x-goog-api-key": GEMINI_API_KEY},
                 json=body,
                 timeout=45,
             )
@@ -794,12 +863,14 @@ def filter_candidates_with_gemini(candidates):
         return [], False, f"خروجی نامعتبر ({used_model})"
 
     verified = []
+    seen_cids = set()
     for item in parsed:
         if not isinstance(item, dict) or not item.get("relevant"):
             continue
         cid = item.get("cid")
-        if not isinstance(cid, int) or cid < 0 or cid >= len(candidates):
+        if not isinstance(cid, int) or isinstance(cid, bool) or cid < 0 or cid >= len(candidates) or cid in seen_cids:
             continue
+        seen_cids.add(cid)
         cat = str(item.get("category") or "delay").strip().lower()
         if cat not in CATEGORY_META:
             cat = "delay"
@@ -875,7 +946,7 @@ def send_admin_approval_card(news_item):
     )
 
     rows = []
-    if news_item.get("source_url", "").startswith("http"):
+    if is_http_url(news_item.get("source_url", "")):
         rows.append([{"text": "🔗 مشاهده منبع خبر", "url": news_item["source_url"]}])
     rows.append([
         {"text": "✅ انتشار برای اعضا", "callback_data": f"news:pub:{news_item['id']}"},
@@ -909,7 +980,8 @@ def main():
 
     seen_list = list(news_data.get("seen_hashes") or [])
     seen_set = set(seen_list)
-    mu_cache = news_data.get("mu_cache") or {}
+    mu_cache = dict(news_data.get("mu_cache") or {})
+    mu_updated_keys = set()
     work_groups = build_work_groups(series_map)
 
     raw_candidates = []
@@ -921,13 +993,17 @@ def main():
     for grp in work_groups:
         gnews_name = pick_gnews_query_name(grp["search_name"], grp["alt_names"])
         g_cands = fetch_google_news_candidates(
-            grp["primary_key"], grp["display_title"], gnews_name, seen_set
+            grp["primary_key"], grp["display_title"], gnews_name, seen_set, series_keys=grp["keys"]
         )
         gnews_raw_count += len(g_cands)
         raw_candidates.extend(g_cands)
         time.sleep(0.3)
 
+        mu_before = {k: dict(mu_cache[k]) if isinstance(mu_cache.get(k), dict) else mu_cache.get(k) for k in grp["keys"]}
         mu_cand, mu_ok = check_mangaupdates_group(grp, mu_cache, seen_set)
+        for k in grp["keys"]:
+            if mu_cache.get(k) != mu_before.get(k):
+                mu_updated_keys.add(k)
         if mu_ok:
             mu_matched_count += 1
         else:
@@ -971,21 +1047,37 @@ def main():
             gemini_status_str = f"خطا ⚠️ ({' / '.join(gemini_errors[:2])})"
 
     # Only mark successfully processed candidates as seen (never drop candidates on transient Gemini error)
+    processed_fps = set()
+    new_seen = []
     for cand in processed_candidates:
         fp = cand["fingerprint"]
+        processed_fps.add(fp)
         if fp not in seen_set:
             seen_set.add(fp)
             seen_list.append(fp)
+            new_seen.append(fp)
 
-    pending = news_data.get("pending") or {}
+    # Revert MangaUpdates last_status for candidates whose Gemini batch failed so changes are retried next run
+    for cand in raw_candidates:
+        if cand.get("source_type") == "mangaupdates" and cand["fingerprint"] not in processed_fps:
+            prev_status = cand.get("prev_status", "")
+            for k in cand.get("series_keys") or [cand["series_key"]]:
+                entry = mu_cache.get(k)
+                if isinstance(entry, dict):
+                    entry["last_status"] = prev_status
+                    mu_updated_keys.add(k)
+
     now = int(time.time())
-    sent_count = 0
+    new_pending = {}
+    records_to_send = []
 
     for item in verified_all:
         nid = make_news_id()
+        s_keys = list(dict.fromkeys(item.get("series_keys") or [item["series_key"]]))
         record = {
             "id": nid,
             "series_key": item["series_key"],
+            "series_keys": s_keys,
             "series_title": item["series_title"],
             "category": item["category"],
             "headline_fa": item["headline_fa"],
@@ -995,15 +1087,24 @@ def main():
             "source_type": item["source_type"],
             "created_at": now,
         }
-        pending[nid] = record
+        new_pending[nid] = record
+        records_to_send.append(record)
+
+    mu_updates = {k: mu_cache[k] for k in mu_updated_keys if k in mu_cache}
+    # Persist pending items BEFORE sending Telegram approval cards so immediate taps resolve cleanly
+    merge_and_save_news_data(new_pending=new_pending, new_seen=new_seen, mu_updates=mu_updates)
+
+    sent_count = 0
+    failed_nids = []
+    for record in records_to_send:
         if send_admin_approval_card(record):
             sent_count += 1
+        else:
+            failed_nids.append(record["id"])
         time.sleep(0.2)
 
-    news_data["pending"] = pending
-    news_data["seen_hashes"] = seen_list
-    news_data["mu_cache"] = mu_cache
-    save_news_data(news_data)
+    if failed_nids:
+        merge_and_save_news_data(remove_pending_ids=failed_nids)
 
     delete_messages(CHAT_ID, CLEANUP_MSG_IDS)
     if MANUAL_TRIGGER:
