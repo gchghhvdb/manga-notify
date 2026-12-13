@@ -15,6 +15,7 @@ _REPO_DIR = os.path.dirname(os.path.abspath(__file__))
 if _REPO_DIR not in sys.path:
     sys.path.insert(0, _REPO_DIR)
 
+from sites.common import extract_json_chapter_locks as _site_extract_json_locks
 from sites import (
     build_chapter_url_for_url,
     naver as naver_site,
@@ -189,6 +190,10 @@ CHAPTER_PAYWALL_TEXT_RE = re.compile(
     r"|requires? \d+ (?:coins?|keys?|tickets?|tokens?|points?)"
     r"|insufficient (?:coins?|balance|credits?)"
     r"|this (?:chapter|episode) is (?:currently )?(?:locked|paid|premium|vip|early[\s-]*access|for (?:members|subscribers|vip))"
+    r"|(?:chapter|chap|ch|episode|ep)[\s\-_.:#]*\d{1,5}(?:\.\d+)?\s+is\s+(?:currently\s+)?(?:locked|paid|premium|vip|early[\s-]*access)"
+    r"|unlock\s+(?:it|this)(?:\s+once)?\s+(?:for|with)\s+(?:\d+\s+)?(?:coins?|keys?|tickets?|tokens?|points?|credits?)"
+    r"|(?:log\s*in|sign\s*in|register|subscribe|upgrade)\s+to\s+unlock\b"
+    r"|your\s+balance.{0,40}(?:sign\s*in|log\s*in|coins?|unlock|top[\s-]*up|buy)"
     r"|early[\s-]*access (?:chapter|episode)"
     r"|(?:subscribers?|members?|supporters?|vip)[\s-]*only (?:chapter|episode|content)"
     r"|(?:log\s*in|sign\s*in|subscribe|upgrade) to (?:read|unlock|view|access) this (?:chapter|episode)"
@@ -388,35 +393,7 @@ def _parse_timestamp(iso_str=None, epoch_str=None):
 
 
 def _extract_json_chapter_locks(html, now_ts=None):
-    """Extract chapter numbers marked locked/paid/coin-priced/future-unlock inside embedded JSON or Next.js RSC scripts."""
-    if not html or "{" not in html:
-        return set()
-    now = float(time.time() if now_ts is None else now_ts)
-    scripts = re.findall(r"<script\b[^>]*>(.*?)</script>", str(html), flags=re.I | re.S)
-    blob = _unescape_embedded_json("\n".join(scripts) if scripts else str(html))
-    locked = set()
-    for m in JSON_OBJ_RE.finditer(blob):
-        obj = m.group(0)
-        if not JSON_CHAPTER_DOMAIN_RE.search(obj):
-            continue
-        is_locked = bool(JSON_LOCK_BOOL_RE.search(obj) or JSON_LOCK_PRICE_RE.search(obj))
-        if not is_locked:
-            for tm in JSON_UNLOCK_TS_RE.finditer(obj):
-                ts = _parse_timestamp(tm.group(1), tm.group(2))
-                if ts is not None and ts > now + 60:
-                    is_locked = True
-                    break
-        if not is_locked:
-            continue
-        nm = JSON_NUM_FIELD_RE.search(obj) or JSON_TITLE_NUM_RE.search(obj)
-        if not nm:
-            continue
-        try:
-            locked.add(float(nm.group(1)))
-        except Exception:
-            continue
-    return locked
-
+    return _site_extract_json_locks(html, now_ts=now_ts)
 
 def _is_in_excluded_section(el, root):
     cur = el.parent
@@ -979,7 +956,7 @@ def verify_chapter_free(url, series_title="", series_url=""):
         return "unknown"
 
     img_count = _count_reader_images(soup)
-    if img_count >= 2:
+    if img_count >= 4:
         return "free"
 
     ch_num = extract_chapter_number(url)
@@ -998,6 +975,8 @@ def verify_chapter_free(url, series_title="", series_url=""):
     )
     if CHAPTER_PAYWALL_TEXT_RE.search(visible):
         return "locked"
+    if img_count >= 2:
+        return "free"
     return "unknown"
 
 
@@ -1191,6 +1170,16 @@ def apply_result(state, key, series, result, method, report, series_updates, dea
         fields["last_status"] = "ok"
 
     if series.get("last_chapter") is None:
+        if series.get("free_only", True) and result.get("url") and result["url"] != series.get("url"):
+            seed_verdict = verify_chapter_free(
+                result["url"], series_title=title, series_url=series.get("url", "")
+            )
+            if seed_verdict == "locked":
+                series["last_locked_chapter"] = result["chapter"]
+                fields["last_locked_chapter"] = result["chapter"]
+                series_updates[key] = {"expected_url": series.get("url"), "fields": fields}
+                report.append(f"LOCKED | {title} | {result['chapter']} is locked (skip seed) | {method}")
+                return
         now = int(time.time())
         series["last_chapter"] = result["chapter"]
         series["last_url"] = result["url"]

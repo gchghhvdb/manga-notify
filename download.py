@@ -139,6 +139,10 @@ DL_PAYWALL_TEXT_RE = re.compile(
     r"|requires? \d+ (?:coins?|keys?|tickets?|tokens?|points?)"
     r"|insufficient (?:coins?|balance|credits?)"
     r"|this (?:chapter|episode) is (?:currently )?(?:locked|paid|premium|vip|early[\s-]*access|for (?:members|subscribers|vip))"
+    r"|(?:chapter|chap|ch|episode|ep)[\s\-_.:#]*\d{1,5}(?:\.\d+)?\s+is\s+(?:currently\s+)?(?:locked|paid|premium|vip|early[\s-]*access)"
+    r"|unlock\s+(?:it|this)(?:\s+once)?\s+(?:for|with)\s+(?:\d+\s+)?(?:coins?|keys?|tickets?|tokens?|points?|credits?)"
+    r"|(?:log\s*in|sign\s*in|register|subscribe|upgrade)\s+to\s+unlock\b"
+    r"|your\s+balance.{0,40}(?:sign\s*in|log\s*in|coins?|unlock|top[\s-]*up|buy)"
     r"|early[\s-]*access (?:chapter|episode)"
     r"|(?:subscribers?|members?|supporters?|vip)[\s-]*only (?:chapter|episode|content)"
     r"|(?:log\s*in|sign\s*in|subscribe|upgrade) to (?:read|unlock|view|access) this (?:chapter|episode)"
@@ -154,7 +158,7 @@ DL_PAYWALL_TEXT_RE = re.compile(
 
 
 def is_paywall_page(html_text, url="", found_images=0):
-    if found_images >= 2:
+    if found_images >= 4:
         return False
     raw = str(html_text or "")
     if raw.startswith(_PAYWALL_REDIRECT_MARKER):
