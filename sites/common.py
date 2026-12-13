@@ -91,7 +91,8 @@ DATE_TEXT_RE = re.compile(
     r"dec(?:ember)?),?\s+\d{2,4}\b"
     r"|\b\d{4}[-/.]\d{1,2}[-/.]\d{1,2}\b"
     r"|\b\d{1,2}[-/.]\d{1,2}[-/.]\d{2,4}\b"
-    r"|\b\d+\s+(?:sec(?:ond)?s?|min(?:ute)?s?|hours?|days?|weeks?|months?|years?)\s+ago\b",
+    r"|\b(?:an?|\d+)\s+(?:sec(?:ond)?s?|min(?:ute)?s?|hours?|hrs?|days?|weeks?|months?|years?)\s+ago\b"
+    r"|\b(?:just\s+now|yesterday|today)\b",
     re.I,
 )
 FULL_DATETIME_RE = re.compile(
@@ -119,6 +120,25 @@ LOCK_SVG_PATH_RE = re.compile(
     re.I,
 )
 SVG_OPEN_HINT_RE = re.compile(r"unlock|lock[\w-]*open|open[\w-]*lock", re.I)
+COIN_SVG_HINT_RE = re.compile(
+    r"lucide-coins|fa-coins?|bi-coin|ri-coin|mdi-coin|circle-stack"
+    r"|M18\.09\s*10\.37A6\s*6|M16\.71\s*13\.88"
+    r"|M20\.25\s*6\.375c0\s*2\.278",
+    re.I,
+)
+FREE_BADGE_NOISE_RE = re.compile(
+    r"(?:not\s+free|free\s+(?:in|after|on)\s+\S|free\s+release|wait[\s_-]*until[\s_-]*free)",
+    re.I,
+)
+FREE_BADGE_RE = re.compile(
+    r"(?<![a-z])(?:free|gratuit|gratis)(?![a-z])|無料|무료|مجاني|رایگان",
+    re.I,
+)
+SHORTCUT_LINK_TEXT_RE = re.compile(
+    r"^(?:start\s+reading|continue\s+reading|read\s+first|read\s+last|read\s+latest|first\s+chapter|latest\s+chapter)\b",
+    re.I,
+)
+VIEW_COUNT_HINT_RE = re.compile(r"view|eye|seen|comment|reply|like|heart|bookmark", re.I)
 
 SHORTCUT_EXCLUDE_RE = re.compile(
     r"(?:lastend|epcur|epcurlast|epcurfirst|btn-read-last|btn-read-first|"
@@ -153,7 +173,7 @@ DEFAULT_LIST_SELECTORS = (
 JSON_OBJ_RE = re.compile(r"\{[^{}]{10,1600}\}")
 JSON_CHAPTER_DOMAIN_RE = re.compile(
     r'"(?:chapter|chapter_number|chapterNumber|chap_num|chapNum|chapter_no|episode_number|'
-    r'is_locked|isLocked|is_paid|isPaid|is_premium|isPremium|coin_locked|coinLocked|'
+    r'is_locked|isLocked|is_paid|isPaid|is_premium|isPremium|is_free|isFree|coin_locked|coinLocked|'
     r'coin_price|coinPrice|unlock_at|unlockAt|free_at|freeAt|public_at|publicAt|'
     r'free_release_at|freeReleaseAt|early_access_until|earlyAccessUntil|published_at|'
     r'series_id|seriesId|comic_id|comicId|manga_id|mangaId)"\s*:',
@@ -170,6 +190,10 @@ JSON_LOCK_BOOL_RE = re.compile(
     r'"(?:is_locked|locked|isLocked|is_paid|paid|isPaid|is_premium|premium|isPremium|'
     r'coin_locked|coinLocked|early_access|earlyAccess|vip_only|vipOnly|requires_coins|need_coin)"'
     r'\s*:\s*(?:true|1|"true"|"1")(?=\s*[,}])',
+    re.I,
+)
+JSON_FREE_FALSE_RE = re.compile(
+    r'"(?:is_free|isFree|free)"\s*:\s*(?:false|0|"false"|"0")(?=\s*[,}])',
     re.I,
 )
 JSON_LOCK_PRICE_RE = re.compile(
@@ -316,6 +340,62 @@ def has_lock_svg(html_fragment):
     return False
 
 
+def has_coin_svg(html_fragment, allow_multi_ellipse=False):
+    for m in SVG_BLOCK_RE.finditer(str(html_fragment or '')):
+        svg = m.group(0)
+        if COIN_SVG_HINT_RE.search(svg):
+            return True
+        if allow_multi_ellipse and len(re.findall(r'<ellipse\b', svg, re.I)) >= 2:
+            return True
+    return False
+
+
+def has_explicit_free_badge(row_text, series_title='', series_url='', extra_slugs=()):
+    cleaned = strip_series_title(norm(row_text), series_title=series_title, series_url=series_url, extra_slugs=extra_slugs)
+    cleaned = FREE_BADGE_NOISE_RE.sub(' ', cleaned)
+    return bool(FREE_BADGE_RE.search(cleaned))
+
+
+def has_bare_coin_price(row_el, row_text, series_title='', series_url='', extra_slugs=()):
+    if has_explicit_free_badge(row_text, series_title=series_title, series_url=series_url, extra_slugs=extra_slugs):
+        return False
+    raw = to_ascii_digits(row_text)
+    for dt_el in row_el.select('.chapterdate, .dt, time'):
+        dt_txt = to_ascii_digits(dt_el.get_text(' ', strip=True))
+        if dt_txt:
+            raw = raw.replace(dt_txt, ' ')
+    raw = strip_series_title(raw, series_title=series_title, series_url=series_url, extra_slugs=extra_slugs)
+    raw = FULL_DATETIME_RE.sub(' ', raw)
+    raw = DATE_TEXT_RE.sub(' ', raw)
+    raw = CHAPTER_RE.sub(' ', raw, count=1)
+    raw = INTL_CHAPTER_RE.sub(' ', raw, count=1)
+    rem = re.sub(r'[\s•·|\-–—:/,()\[\]]+', '', raw)
+    if re.fullmatch(r'\d{1,5}', rem) and 0 < int(rem) <= 50000:
+        if not (1990 <= int(rem) <= 2039):
+            return True
+    # Also support titled chapter rows whose trailing standalone badge element is a pure coin count.
+    leaves = []
+    for el in row_el.find_all(['span', 'div', 'p', 'small', 'strong', 'b', 'button']):
+        if el.find(['span', 'div', 'p', 'small', 'strong', 'b', 'button', 'a']):
+            continue
+        txt = to_ascii_digits(el.get_text(' ', strip=True))
+        if txt:
+            leaves.append((el, txt))
+    if len(leaves) >= 2:
+        last_el, last_txt = leaves[-1]
+        if re.fullmatch(r'\d{1,5}', last_txt) and 0 < int(last_txt) <= 50000 and not (1990 <= int(last_txt) <= 2039):
+            hint_cls = ' '.join(
+                [str(last_el.get('class') or ''), str(last_el.get('aria-label') or ''),
+                 str(last_el.parent.get('class') or '') if last_el.parent else '',
+                 str(last_el.parent.get('aria-label') or '') if last_el.parent else '']
+            )
+            if not VIEW_COUNT_HINT_RE.search(hint_cls):
+                earlier = ' '.join(t for _, t in leaves[:-1])
+                if match_chapter_num(earlier):
+                    return True
+    return False
+
+
 def has_visible_countdown(html_or_text):
     visible = norm(HTML_TAG_RE.sub(" ", str(html_or_text)))
     visible = FULL_DATETIME_RE.sub(" ", visible)
@@ -331,7 +411,7 @@ def looks_paid(text, series_title="", series_url="", extra_slugs=()):
         return True
     if CAMEL_PAID_RE.search(cleaned):
         return True
-    if "<svg" in raw.lower() and has_lock_svg(raw):
+    if "<svg" in raw.lower() and (has_lock_svg(raw) or has_coin_svg(raw, allow_multi_ellipse=False)):
         return True
     if has_visible_countdown(cleaned):
         return True
@@ -395,7 +475,7 @@ def extract_json_chapter_locks(html, now_ts=None):
         obj = m.group(0)
         if not JSON_CHAPTER_DOMAIN_RE.search(obj):
             continue
-        is_locked = bool(JSON_LOCK_BOOL_RE.search(obj) or JSON_LOCK_PRICE_RE.search(obj))
+        is_locked = bool(JSON_LOCK_BOOL_RE.search(obj) or JSON_FREE_FALSE_RE.search(obj) or JSON_LOCK_PRICE_RE.search(obj))
         if not is_locked:
             for tm in JSON_UNLOCK_TS_RE.finditer(obj):
                 ts = _parse_timestamp(tm.group(1), tm.group(2))
@@ -563,6 +643,8 @@ def parse_modern_ssr_chapters(
     container_selectors=DEFAULT_LIST_SELECTORS,
     chapter_path_tokens=("chapter",),
     allow_bare_in_list=True,
+    check_bare_coin=False,
+    free_label_contrast=False,
 ):
     soup = BeautifulSoup(norm(html), "html.parser")
     variants = list(slug_variants) if slug_variants else slug_variants_for_url(base_url)
@@ -571,6 +653,7 @@ def parse_modern_ssr_chapters(
     def collect(root, is_dedicated):
         by_key = {}
         paid_signals = {}
+        free_badges = set()
         non_link_locked = {}
 
         for a in root.find_all("a"):
@@ -592,6 +675,8 @@ def parse_modern_ssr_chapters(
             row_el = climb_chapter_row(a, root)
             a_text = norm(a.get_text(" ", strip=True))
             row_text = norm(row_el.get_text(" ", strip=True))
+            if SHORTCUT_LINK_TEXT_RE.match(a_text) or SHORTCUT_LINK_TEXT_RE.match(row_text):
+                continue
 
             if (
                 not is_dedicated
@@ -629,10 +714,24 @@ def parse_modern_ssr_chapters(
             is_paid = hard_paid or looks_paid(
                 row_html, series_title=series_title, series_url=base_url, extra_slugs=variants
             )
+            if not is_paid and check_bare_coin:
+                if ("<svg" in row_html.lower() and has_coin_svg(row_html, allow_multi_ellipse=True)) or has_bare_coin_price(
+                    row_el, row_text, series_title=series_title, series_url=base_url, extra_slugs=variants
+                ):
+                    is_paid = True
+                    hard_paid = True
             full_url = urljoin(base_url, href) if not dead else base_url
 
             if is_paid and (slug_match or dead or is_dedicated):
                 paid_signals[num_val] = paid_signals.get(num_val, False) or hard_paid
+            elif (
+                free_label_contrast
+                and not is_paid
+                and not dead
+                and (slug_match or is_dedicated)
+                and has_explicit_free_badge(row_text, series_title=series_title, series_url=base_url, extra_slugs=variants)
+            ):
+                free_badges.add(num_val)
 
             cand_key = (slug_match, num_val)
             existing = by_key.get(cand_key)
@@ -664,14 +763,14 @@ def parse_modern_ssr_chapters(
                 paid_signals[num_val] = True
                 non_link_locked[num_val] = num
 
-        return by_key, paid_signals, non_link_locked
+        return by_key, paid_signals, free_badges, non_link_locked
 
     container = find_best_container(soup, container_selectors)
-    by_key, paid_signals, non_link_locked = ({}, {}, {})
+    by_key, paid_signals, free_badges, non_link_locked = ({}, {}, set(), {})
     if container is not None:
-        by_key, paid_signals, non_link_locked = collect(container, is_dedicated=True)
+        by_key, paid_signals, free_badges, non_link_locked = collect(container, is_dedicated=True)
     if not by_key and not non_link_locked:
-        by_key, paid_signals, non_link_locked = collect(soup, is_dedicated=False)
+        by_key, paid_signals, free_badges, non_link_locked = collect(soup, is_dedicated=False)
 
     has_slug_matches = any(k[0] for k in by_key)
     by_num = {}
@@ -689,6 +788,16 @@ def parse_modern_ssr_chapters(
         if num_val in by_num:
             by_num[num_val][3] = True
             by_num[num_val][4] = True
+            free_badges.discard(num_val)
+
+    for num_val in paid_signals:
+        free_badges.discard(num_val)
+
+    if free_label_contrast and len(by_num) >= 2 and (free_badges & set(by_num.keys())):
+        for num_val, vals in by_num.items():
+            if num_val not in free_badges:
+                vals[3] = True
+                vals[4] = True
 
     if not by_num and non_link_locked:
         if free_only:

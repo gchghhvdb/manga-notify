@@ -1,4 +1,9 @@
-"""Site adapter for Lua Comic (luacomic.org — Next.js / Iken CMS)."""
+"""Site adapter for Lua Comic (luacomic.org — Next.js / Iken CMS).
+
+Lua Comic marks free rows explicitly with "Free" and locked rows with a coin-stack icon
+plus a bare integer price (e.g. "100") without the word "coins", so both bare-coin price
+detection and sibling "Free"-badge contrast are enabled here.
+"""
 from .common import (
     build_slug_chapter_url,
     extract_embedded_page_urls,
@@ -23,6 +28,8 @@ def parse_chapters(html, base_url, free_only=True, series_title="", allow_status
         allow_status=allow_status,
         allowed_host_tokens=DOMAINS,
         chapter_path_tokens=("/chapter-", "chapter-"),
+        check_bare_coin=True,
+        free_label_contrast=True,
     )
 
 
