@@ -278,6 +278,8 @@ DOWNLOAD_SITES = (
     "hivetoons",
     "hivetoon",
     "luacomic",
+    "comix.li",
+    "comix.to",
 )
 
 
