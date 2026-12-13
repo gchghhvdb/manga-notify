@@ -18,6 +18,7 @@ if _REPO_DIR not in sys.path:
 from sites.common import extract_json_chapter_locks as _site_extract_json_locks
 from sites import (
     build_chapter_url_for_url,
+    get_adapter,
     naver as naver_site,
     parse_chapters_for_url,
     rss_feeds as rss_site,
@@ -1081,14 +1082,18 @@ def m_browser(series, page):
     series_title = series.get("title", "")
     page.goto(series["url"], wait_until="domcontentloaded", timeout=60000)
 
-    for step in range(6):
-        page.wait_for_timeout(4500 if step == 0 else 5000)
+    adapter = get_adapter(series["url"])
+    step_waits_ms = getattr(adapter, "BROWSER_WAITS_MS", (4500, 5000, 5000, 5000, 5000, 5000))
+    cf_reload_step = getattr(adapter, "BROWSER_CHALLENGE_RELOAD_STEP", 4)
+    empty_reload_step = getattr(adapter, "BROWSER_EMPTY_RELOAD_STEP", 3)
+    for step, wait_ms in enumerate(step_waits_ms):
+        page.wait_for_timeout(wait_ms)
         title = page.title() or ""
         html = page.content() or ""
         raw_cur = getattr(page, "url", None)
         cur_url = raw_cur if isinstance(raw_cur, str) and raw_cur.startswith("http") else series["url"]
         if "/challenge" in (urlparse(cur_url).path or "").lower() or _is_cf_challenge(html, title):
-            if step == 4:
+            if step == cf_reload_step:
                 try:
                     page.goto(series["url"], wait_until="domcontentloaded", timeout=60000)
                 except Exception:
@@ -1109,7 +1114,7 @@ def m_browser(series, page):
         )
         if result:
             return result
-        if step == 3:
+        if step == empty_reload_step:
             try:
                 page.goto(series["url"], wait_until="domcontentloaded", timeout=60000)
             except Exception:
