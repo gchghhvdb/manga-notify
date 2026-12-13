@@ -17,6 +17,12 @@ from urllib.parse import urlparse, urljoin, parse_qs, quote
 import requests
 from PIL import Image, ImageDraw, ImageFont
 from bs4 import BeautifulSoup
+
+_REPO_DIR = os.path.dirname(os.path.abspath(__file__))
+if _REPO_DIR not in sys.path:
+    sys.path.insert(0, _REPO_DIR)
+
+from sites import build_chapter_url_for_url, extract_images_for_url
 from curl_cffi import requests as creq
 
 Image.MAX_IMAGE_PIXELS = None
@@ -250,33 +256,8 @@ def normalize_cache_key(url):
 
 
 def build_chapter_url(base_url, ch_num):
-    base_str = str(base_url or "")
-    clean_num = str(ch_num).strip()
-    if not base_str or not clean_num:
-        return None
-    low = base_str.lower()
-    if "rawkuma" in low:
-        return None
-    if "naver.com" in low and re.search(r"([?&]no=)(\d+)", base_str, re.I):
-        return re.sub(
-            r"([?&]no=)(\d+)",
-            lambda m: f"{m.group(1)}{clean_num}",
-            base_str,
-            count=1,
-            flags=re.I,
-        )
-    matches = list(re.finditer(r"(?<![a-z0-9])(chapter|ch|ep)([-_/])(\d+(?:[.-]\d+)?)", base_str, re.I))
-    if matches:
-        last = matches[-1]
-        return f"{base_str[:last.start()]}{last.group(1)}{last.group(2)}{clean_num}{base_str[last.end():]}"
-    if re.search(r"/(\d+(?:[.-]\d+)?)(/?)(?=$|[?#])", base_str):
-        return re.sub(
-            r"/(\d+(?:[.-]\d+)?)(/?)(?=$|[?#])",
-            lambda m: f"/{clean_num}{m.group(2)}",
-            base_str,
-            count=1,
-        )
-    return None
+    _, built = build_chapter_url_for_url(base_url, ch_num)
+    return built
 
 
 PERSIAN_ARABIC_DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
@@ -810,11 +791,17 @@ def pick_img_src(img, base_url):
 
 
 def extract_best_fast_images(html, base_url):
+    adapter_urls = extract_images_for_url(html, base_url)
     json_urls = extract_json_pages(html)
     dom_urls = extract_dom_images(html, base_url)
-    if len(dom_urls) >= len(json_urls) + 2 and len(dom_urls) >= 2:
-        return dom_urls
-    return json_urls or dom_urls
+    best_legacy = (
+        dom_urls if (len(dom_urls) >= len(json_urls) + 2 and len(dom_urls) >= 2) else (json_urls or dom_urls)
+    )
+    if len(adapter_urls) >= 2:
+        if len(best_legacy) >= len(adapter_urls) + 2:
+            return best_legacy
+        return adapter_urls
+    return best_legacy or adapter_urls
 
 
 def extract_dom_images(html, base_url):
@@ -1355,15 +1342,18 @@ def fetch_browser_on_page(page, url):
             if len(best) >= 2:
                 wide_clean = best
 
+        adapter_urls = extract_images_for_url(html, cur_url)
         json_urls = extract_json_pages(html)
         dom_urls = extract_dom_images(html, cur_url)
         target_urls = wide_clean
-        if len(json_urls) >= max(2, len(target_urls) + 2):
+        if len(adapter_urls) >= max(2, len(target_urls) + 2):
+            target_urls = adapter_urls
+        elif len(json_urls) >= max(2, len(target_urls) + 2):
             target_urls = json_urls
         elif len(dom_urls) >= max(2, len(target_urls) + 2, int(len(target_urls) * 1.25)):
             target_urls = dom_urls
         elif len(target_urls) < 2:
-            target_urls = json_urls or dom_urls
+            target_urls = adapter_urls or json_urls or dom_urls
 
         browser_images = []
 

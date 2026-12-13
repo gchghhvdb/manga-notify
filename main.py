@@ -6,9 +6,21 @@ import unicodedata
 from datetime import datetime, timezone
 from urllib.parse import urljoin, urlparse, unquote
 
+import sys
 import requests
 import feedparser
 from bs4 import BeautifulSoup
+
+_REPO_DIR = os.path.dirname(os.path.abspath(__file__))
+if _REPO_DIR not in sys.path:
+    sys.path.insert(0, _REPO_DIR)
+
+from sites import (
+    build_chapter_url_for_url,
+    naver as naver_site,
+    parse_chapters_for_url,
+    rss_feeds as rss_site,
+)
 
 TELEGRAM_TOKEN = os.environ["TELEGRAM_TOKEN"]
 ADMIN_CHAT_ID = str(os.environ["ADMIN_CHAT_ID"])
@@ -30,7 +42,7 @@ SITE_HEADERS = {
 }
 
 CHAPTER_RE = re.compile(
-    r"(?<![a-z])(?:chapter|chap|ch|episode|ep)[\s\-_.:#/]*(\d{1,5}(?:\.\d+)?)(?!\d)",
+    r"(?<![a-z0-9])(?:chapter|chap|ch|episode|ep)[\s\-_.:#/]*(\d{1,5}(?:\.\d+)?)(?!\d)",
     re.I,
 )
 _DIGIT_TRANS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
@@ -257,6 +269,9 @@ DOWNLOAD_SITES = (
     "asterscans",
     "kingofshojo",
     "gomuraw",
+    "hivetoons",
+    "hivetoon",
+    "luacomic",
 )
 
 
@@ -458,33 +473,8 @@ def extract_chapter_number(label):
 
 
 def build_chapter_url(base_url, ch_num):
-    base_str = str(base_url or "")
-    clean_num = str(ch_num).strip()
-    if not base_str or not clean_num:
-        return None
-    low = base_str.lower()
-    if "rawkuma" in low:
-        return None
-    if "naver.com" in low and re.search(r"([?&]no=)(\d+)", base_str, re.I):
-        return re.sub(
-            r"([?&]no=)(\d+)",
-            lambda m: f"{m.group(1)}{clean_num}",
-            base_str,
-            count=1,
-            flags=re.I,
-        )
-    matches = list(re.finditer(r"(?<![a-z0-9])(chapter|ch|ep)([-_/])(\d+(?:[.-]\d+)?)", base_str, re.I))
-    if matches:
-        last = matches[-1]
-        return f"{base_str[:last.start()]}{last.group(1)}{last.group(2)}{clean_num}{base_str[last.end():]}"
-    if re.search(r"/(\d+(?:[.-]\d+)?)(/?)(?=$|[?#])", base_str):
-        return re.sub(
-            r"/(\d+(?:[.-]\d+)?)(/?)(?=$|[?#])",
-            lambda m: f"/{clean_num}{m.group(2)}",
-            base_str,
-            count=1,
-        )
-    return None
+    _, built = build_chapter_url_for_url(base_url, ch_num)
+    return built
 
 
 def load_state():
@@ -913,73 +903,13 @@ def _collect_chapters_from_root(root, base_url, slug, has_slug, series_title, is
 
 
 def parse_chapters(html, base_url, free_only=True, series_title="", allow_status=False):
-    if "thunderscans" in urlparse(base_url).netloc.lower():
-        res = parse_thunderscans_chapters(
-            html, base_url, free_only=free_only, series_title=series_title, allow_status=True
-        )
-        if res:
-            if res.get("_all_paid"):
-                return _all_paid_result(allow_status)
-            return res
-
-    soup = BeautifulSoup(norm(html), "html.parser")
-    slug = unquote(urlparse(base_url).path).rstrip("/").split("/")[-1].lower()
-    has_slug = bool(slug and len(slug) >= 4)
-
-    container = _find_chapter_list_container(soup)
-    by_key, paid_signals, non_link_locked = ({}, {}, {})
-    if container is not None:
-        by_key, paid_signals, non_link_locked = _collect_chapters_from_root(
-            container, base_url, slug, has_slug, series_title, is_dedicated_list=True
-        )
-
-    if not by_key and not non_link_locked:
-        by_key, paid_signals, non_link_locked = _collect_chapters_from_root(
-            soup, base_url, slug, has_slug, series_title, is_dedicated_list=False
-        )
-    elif container is not None:
-        # Also pick up locked non-slug signals from the page only if same container already holds chapters
-        pass
-
-    has_slug_matches = any(k[0] for k in by_key)
-    by_num = {}
-    for (is_match, num_val), vals in by_key.items():
-        if has_slug_matches and not is_match:
-            continue
-        by_num[num_val] = list(vals)
-
-    # Propagate lock status from dead/hash href rows & locked non-<a> rows sharing the same chapter number
-    for num_val, is_hp in paid_signals.items():
-        if num_val in by_num:
-            by_num[num_val][3] = True
-            by_num[num_val][4] = by_num[num_val][4] or is_hp
-
-    # Cross-check embedded JSON / Next.js RSC chapter lock metadata
-    json_locked = _extract_json_chapter_locks(html)
-    for num_val in json_locked:
-        if num_val in by_num:
-            by_num[num_val][3] = True
-            by_num[num_val][4] = True
-
-    if not by_num and non_link_locked:
-        if free_only:
-            return _all_paid_result(allow_status)
-        best_nv = max(non_link_locked)
-        return {"chapter": f"Chapter {non_link_locked[best_nv]}", "url": base_url}
-
-    cands = [tuple(v) for v in by_num.values()]
-    if not cands:
-        return None
-
-    if free_only:
-        if any(not c[3] for c in cands):
-            cands = [c for c in cands if not c[3]]
-        elif all(c[4] for c in cands) or len(cands) <= 8:
-            return _all_paid_result(allow_status)
-
-    best = max(cands, key=lambda x: x[0])
-    return {"chapter": f"Chapter {best[1]}", "url": best[2]}
-
+    return parse_chapters_for_url(
+        html,
+        base_url,
+        free_only=free_only,
+        series_title=series_title,
+        allow_status=allow_status,
+    )
 
 def _is_cf_challenge(html_text, title=""):
     if CF_BLOCK_RE.search(title or ""):
@@ -1072,31 +1002,15 @@ def verify_chapter_free(url, series_title="", series_url=""):
 
 
 def _fetch_rss_latest(url, free_only=True, series_title=""):
-    r = requests.get(url, headers=SITE_HEADERS, timeout=25)
-    if r.status_code != 200 or not r.content:
-        return None
-    feed = feedparser.parse(r.content)
-    entries = getattr(feed, "entries", None)
-    if not entries:
-        return None
-    for entry in entries[:20]:
-        chapter = norm(entry.get("title") or "").strip()
-        link = norm(entry.get("link") or "").strip()
-        if not chapter or not link:
-            continue
-        if free_only:
-            tags_txt = " ".join(
-                str(t.get("term") or t.get("label") or "")
-                for t in (entry.get("tags") or [])
-                if isinstance(t, dict)
-            )
-            summary_txt = norm(entry.get("summary") or entry.get("description") or "")
-            combined = f"{chapter} {tags_txt} {summary_txt[:300]}"
-            if looks_paid(combined, series_title=series_title, series_url=url):
-                continue
-        return {"chapter": chapter, "url": link}
-    return None
-
+    return rss_site.fetch_latest(
+        url,
+        requests_mod=requests,
+        feedparser_mod=feedparser,
+        headers=SITE_HEADERS,
+        free_only=free_only,
+        series_title=series_title,
+        timeout=25,
+    )
 
 def m_rss(series):
     return _fetch_rss_latest(
@@ -1140,11 +1054,15 @@ def m_html(series):
             continue
         if r.status_code != 200 or not r.text:
             return None
+        raw_final = getattr(r, "url", None)
+        final_url = raw_final if isinstance(raw_final, str) and raw_final.startswith("http") else series["url"]
+        if "/challenge" in (urlparse(final_url).path or "").lower():
+            continue
         if _is_cf_challenge(r.text):
             continue
         return parse_chapters(
             r.text,
-            series["url"],
+            final_url,
             series.get("free_only", True),
             series_title=series.get("title", ""),
             allow_status=True,
@@ -1153,50 +1071,7 @@ def m_html(series):
 
 
 def m_naver(series):
-    m = re.search(r"titleId=(\d+)", series["url"])
-    if not m:
-        return None
-    title_id = m.group(1)
-    r = requests.get(
-        f"https://comic.naver.com/api/article/list?titleId={title_id}&page=1",
-        headers={"Accept": "application/json", "Accept-Language": "ko,en;q=0.9"},
-        timeout=30,
-    )
-    if r.status_code != 200:
-        return None
-    try:
-        payload = r.json()
-    except ValueError:
-        return None
-    articles = payload.get("articleList", []) if isinstance(payload, dict) else []
-    if not isinstance(articles, list) or not articles:
-        return None
-    free_only = series.get("free_only", True)
-    valid_total = 0
-    best = None
-    for pos, article in enumerate(articles):
-        if not isinstance(article, dict):
-            continue
-        no = article.get("no")
-        if no is None:
-            continue
-        valid_total += 1
-        if free_only and article.get("charge", True):
-            continue
-        try:
-            sort_key = (1, float(no), -pos)
-        except (TypeError, ValueError):
-            sort_key = (0, 0.0, -pos)
-        ch_url = f"https://m.comic.naver.com/webtoon/detail?titleId={title_id}&no={no}"
-        cand = (sort_key, {"chapter": f"Chapter {no}", "url": ch_url})
-        if best is None or cand[0] > best[0]:
-            best = cand
-    if best is not None:
-        return best[1]
-    if free_only and valid_total > 0:
-        return {"_all_paid": True}
-    return None
-
+    return naver_site.fetch_latest(series, requests_mod=requests, timeout=30)
 
 def m_madara(series):
     from curl_cffi import requests as creq
@@ -1231,7 +1106,9 @@ def m_browser(series, page):
         page.wait_for_timeout(4500 if step == 0 else 5000)
         title = page.title() or ""
         html = page.content() or ""
-        if _is_cf_challenge(html, title):
+        raw_cur = getattr(page, "url", None)
+        cur_url = raw_cur if isinstance(raw_cur, str) and raw_cur.startswith("http") else series["url"]
+        if "/challenge" in (urlparse(cur_url).path or "").lower() or _is_cf_challenge(html, title):
             if step == 4:
                 try:
                     page.goto(series["url"], wait_until="domcontentloaded", timeout=60000)
@@ -1243,10 +1120,13 @@ def m_browser(series, page):
                 page.evaluate("() => window.scrollBy(0, 1800)")
                 page.wait_for_timeout(1200)
                 html = page.content() or html
+                raw_cur = getattr(page, "url", None)
+                if isinstance(raw_cur, str) and raw_cur.startswith("http"):
+                    cur_url = raw_cur
             except Exception:
                 pass
         result = parse_chapters(
-            html, series["url"], free_only, series_title=series_title, allow_status=True
+            html, cur_url, free_only, series_title=series_title, allow_status=True
         )
         if result:
             return result

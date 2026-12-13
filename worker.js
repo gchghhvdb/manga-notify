@@ -38,6 +38,9 @@ const DOWNLOAD_SITES = [
   'kingofshojo',
   'gomuraw',
   'naver.com',
+  'hivetoons',
+  'hivetoon',
+  'luacomic',
 ];
 
 let cachedBotUsername = null;
