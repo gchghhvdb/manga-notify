@@ -90,13 +90,37 @@ jobs:
           CHAPTER_RANGE: ${{ inputs.chapter_range }}
           SMART_MODE: ${{ inputs.smart_mode }}
 
+      - name: Install Camoufox library (fallback only)
+        if: steps.fast.outputs.need_browser == 'true'
+        id: camo_lib
+        run: |
+          pip install "camoufox[geoip]"
+          VER=$(python -c 'import importlib.metadata as m; print(m.version("camoufox"))')
+          echo "ver=$VER" >> "$GITHUB_OUTPUT"
+
+      - name: Cache stealth browser (fallback only)
+        if: steps.fast.outputs.need_browser == 'true'
+        id: camo_cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/camoufox
+          key: camoufox-${{ runner.os }}-${{ steps.camo_lib.outputs.ver }}
+
       - name: Install stealth browser (fallback only)
         if: steps.fast.outputs.need_browser == 'true'
         env:
+          GITHUB_TOKEN: ${{ github.token }}
           SMART_MODE: ${{ inputs.smart_mode }}
+          CACHE_HIT: ${{ steps.camo_cache.outputs.cache-hit }}
         run: |
-          pip install "camoufox[geoip]"
-          python -m camoufox fetch
+          if [ "$CACHE_HIT" != "true" ]; then
+            for i in 1 2 3; do
+              python -m camoufox fetch && break
+              if [ "$i" -eq 3 ]; then rm -rf ~/.cache/camoufox; exit 1; fi
+              echo "camoufox fetch failed (attempt $i), retrying..."
+              sleep $((i * 5))
+            done
+          fi
           if [ "$SMART_MODE" = "true" ]; then
             command -v xvfb-run >/dev/null 2>&1 || (sudo apt-get update && sudo apt-get install -y xvfb)
           fi
@@ -110,6 +134,7 @@ jobs:
             python download.py --browser
           fi
         env:
+          GITHUB_TOKEN: ${{ github.token }}
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           ADMIN_CHAT_ID: ${{ secrets.ADMIN_CHAT_ID }}
           GIST_ID: ${{ secrets.GIST_ID }}
