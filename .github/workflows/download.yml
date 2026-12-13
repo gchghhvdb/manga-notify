@@ -92,17 +92,19 @@ jobs:
 
       - name: Install stealth browser (fallback only)
         if: steps.fast.outputs.need_browser == 'true'
+        env:
+          SMART_MODE: ${{ inputs.smart_mode }}
         run: |
           pip install "camoufox[geoip]"
           python -m camoufox fetch
-          if [ "${{ inputs.smart_mode }}" = "true" ]; then
+          if [ "$SMART_MODE" = "true" ]; then
             command -v xvfb-run >/dev/null 2>&1 || (sudo apt-get update && sudo apt-get install -y xvfb)
           fi
 
       - name: Download chapter (browser fallback)
         if: steps.fast.outputs.need_browser == 'true'
         run: |
-          if [ "${{ inputs.smart_mode }}" = "true" ] && command -v xvfb-run >/dev/null 2>&1; then
+          if [ "$SMART_MODE" = "true" ] && command -v xvfb-run >/dev/null 2>&1; then
             xvfb-run --auto-servernum --server-args="-screen 0 1366x768x24" python download.py --browser
           else
             python download.py --browser
