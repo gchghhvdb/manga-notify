@@ -4,6 +4,7 @@ from urllib.parse import urlparse
 from . import (
     asterscans,
     asura,
+    comix,
     generic,
     gomuraw,
     hivetoons,
@@ -30,6 +31,7 @@ ADAPTERS = (
     kingofshojo,
     rawkuma,
     gomuraw,
+    comix,
     naver,
     rss_feeds,
 )
