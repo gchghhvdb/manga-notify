@@ -47,6 +47,32 @@ const extractBurst = new Map();
 const extractWriteChain = new Map();
 const unapprovedNoticeMap = new Map();
 
+const DRAFT_KEYS = [
+  '_search',
+  '_worksearch',
+  '_batch',
+  '_req_draft',
+  '_req_fulfill',
+  '_gallery',
+  '_extract',
+  '_edit_draft',
+  '_bcast_draft',
+  '_folder_draft',
+];
+
+function clearChatDrafts(downloads, chatId, exceptKey) {
+  if (!downloads || typeof downloads !== 'object') return false;
+  let dirty = false;
+  DRAFT_KEYS.forEach(function (k) {
+    if (k === exceptKey) return;
+    if (downloads[k] && typeof downloads[k] === 'object' && Object.prototype.hasOwnProperty.call(downloads[k], chatId)) {
+      delete downloads[k][chatId];
+      dirty = true;
+    }
+  });
+  return dirty;
+}
+
 const STITCH_BUTTON_MARKUP = {
   inline_keyboard: [
     [{ text: '✂️ چسباندن متوازن (10000px)', callback_data: 'stitch:menu' }],
@@ -652,17 +678,67 @@ async function getBotUsername(env) {
   return '';
 }
 
+const GENERIC_PATH_SLUGS = new Set([
+  'rss', 'feed', 'list', 'detail', 'chapters', 'chapter',
+  'index', 'home', 'manga', 'series', 'comic', 'comics', 'title',
+]);
+
 function makeKey(title, url) {
   const m = url.match(/title(?:Id|_no)=(\d+)/);
   if (m) return slugify(title) + '-' + m[1];
   try {
-    const path = new URL(url).pathname.replace(/\/$/, '');
+    const path = new URL(url).pathname.replace(/\/+$/, '');
     const last = path.split('/').pop() || '';
-    if (last && !['rss', 'feed', 'list', 'detail'].includes(last.toLowerCase())) {
+    if (last && !GENERIC_PATH_SLUGS.has(last.toLowerCase())) {
       return slugify(last);
     }
   } catch (e) {}
   return slugify(title);
+}
+
+function normalizeSeriesUrl(url) {
+  try {
+    const u = new URL(String(url || '').trim());
+    u.hash = '';
+    return u.protocol + '//' + u.host.toLowerCase() + u.pathname.replace(/\/+$/, '') + u.search;
+  } catch (e) {
+    return String(url || '').trim().replace(/\/+$/, '').toLowerCase();
+  }
+}
+
+function resolveSeriesKey(seriesMap, title, url) {
+  const map = seriesMap || {};
+  const normUrl = normalizeSeriesUrl(url);
+  for (const [k, item] of Object.entries(map)) {
+    if (item && item.url && normalizeSeriesUrl(item.url) === normUrl) {
+      return { key: k, existedSameUrl: true };
+    }
+  }
+
+  const baseKey = makeKey(title, url);
+  if (!map[baseKey]) {
+    return { key: baseKey, existedSameUrl: false };
+  }
+
+  let hostTag = '';
+  try {
+    const hostParts = new URL(url).hostname.toLowerCase().replace(/^www\./, '').split('.');
+    hostTag = slugify(hostParts.length >= 2 ? hostParts[hostParts.length - 2] : hostParts[0]);
+  } catch (e) {}
+
+  if (hostTag) {
+    const withHost = baseKey + '-' + hostTag;
+    if (!map[withHost]) {
+      return { key: withHost, existedSameUrl: false };
+    }
+  }
+
+  const prefix = hostTag ? (baseKey + '-' + hostTag) : baseKey;
+  let n = 2;
+  while (map[prefix + '-' + n]) {
+    n++;
+  }
+  return { key: prefix + '-' + n, existedSameUrl: false };
 }
 
 function normalizeCacheKey(url) {
@@ -1967,7 +2043,7 @@ function buildPosterPage(seriesMap, page) {
   };
 }
 
-async function loadState(env) {
+async function fetchGistFileText(env, filename) {
   const r = await fetch('https://api.github.com/gists/' + env.GIST_ID, {
     headers: {
       'Authorization': 'token ' + env.GIST_TOKEN,
@@ -1975,101 +2051,91 @@ async function loadState(env) {
       'User-Agent': 'manga-bot',
     },
   });
+  if (!r.ok) {
+    throw new Error('Gist load failed (' + filename + '): HTTP ' + r.status);
+  }
   const data = await r.json();
-  const files = data.files || {};
-  const file = files['state.json'];
-  if (!file) return { series: {}, subscribers: [] };
-  return JSON.parse(file.content);
+  if (!data || typeof data.files !== 'object' || data.files === null) {
+    throw new Error('Gist response missing files object (' + filename + ')');
+  }
+  const file = data.files[filename];
+  if (!file) return null;
+  if (file.truncated && file.raw_url) {
+    const rawResp = await fetch(file.raw_url, {
+      headers: {
+        'Authorization': 'token ' + env.GIST_TOKEN,
+        'User-Agent': 'manga-bot',
+      },
+    });
+    if (!rawResp.ok) {
+      throw new Error('Gist raw load failed (' + filename + '): HTTP ' + rawResp.status);
+    }
+    return await rawResp.text();
+  }
+  return typeof file.content === 'string' ? file.content : null;
+}
+
+async function patchGistFileText(env, filename, content) {
+  const r = await fetch('https://api.github.com/gists/' + env.GIST_ID, {
+    method: 'PATCH',
+    headers: {
+      'Authorization': 'token ' + env.GIST_TOKEN,
+      'Accept': 'application/vnd.github+json',
+      'User-Agent': 'manga-bot',
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      files: { [filename]: { content: content } },
+    }),
+  });
+  if (!r.ok) {
+    throw new Error('Gist save failed (' + filename + '): HTTP ' + r.status);
+  }
+}
+
+async function loadState(env) {
+  const raw = await fetchGistFileText(env, 'state.json');
+  if (raw === null) return { series: {}, subscribers: [] };
+  const parsed = JSON.parse(raw);
+  if (!parsed || typeof parsed !== 'object') {
+    throw new Error('Invalid state.json payload');
+  }
+  return parsed;
 }
 
 async function saveState(env, state) {
-  await fetch('https://api.github.com/gists/' + env.GIST_ID, {
-    method: 'PATCH',
-    headers: {
-      'Authorization': 'token ' + env.GIST_TOKEN,
-      'Accept': 'application/vnd.github+json',
-      'User-Agent': 'manga-bot',
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({
-      files: { 'state.json': { content: JSON.stringify(state, null, 2) } },
-    }),
-  });
+  await patchGistFileText(env, 'state.json', JSON.stringify(state, null, 2));
 }
 
 async function loadDownloads(env) {
-  const r = await fetch('https://api.github.com/gists/' + env.GIST_ID, {
-    headers: {
-      'Authorization': 'token ' + env.GIST_TOKEN,
-      'Accept': 'application/vnd.github+json',
-      'User-Agent': 'manga-bot',
-    },
-  });
-  const data = await r.json();
-  const files = data.files || {};
-  const file = files[DOWNLOADS_FILE];
-  if (!file) return {};
-  try {
-    return JSON.parse(file.content);
-  } catch (e) {
-    return {};
+  const raw = await fetchGistFileText(env, DOWNLOADS_FILE);
+  if (raw === null) return {};
+  const parsed = JSON.parse(raw);
+  if (!parsed || typeof parsed !== 'object') {
+    throw new Error('Invalid downloads.json payload');
   }
+  return parsed;
 }
 
 async function saveDownloads(env, downloads) {
-  await fetch('https://api.github.com/gists/' + env.GIST_ID, {
-    method: 'PATCH',
-    headers: {
-      'Authorization': 'token ' + env.GIST_TOKEN,
-      'Accept': 'application/vnd.github+json',
-      'User-Agent': 'manga-bot',
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({
-      files: { [DOWNLOADS_FILE]: { content: JSON.stringify(downloads, null, 2) } },
-    }),
-  });
+  await patchGistFileText(env, DOWNLOADS_FILE, JSON.stringify(downloads, null, 2));
 }
 
 async function loadNewsData(env) {
-  const r = await fetch('https://api.github.com/gists/' + env.GIST_ID, {
-    headers: {
-      'Authorization': 'token ' + env.GIST_TOKEN,
-      'Accept': 'application/vnd.github+json',
-      'User-Agent': 'manga-bot',
-    },
-  });
-  const data = await r.json();
-  const files = data.files || {};
-  const file = files[NEWS_FILE];
-  if (!file) return { pending: {}, seen_hashes: [], mu_cache: {}, last_run: 0 };
-  try {
-    const parsed = JSON.parse(file.content);
-    if (!parsed || typeof parsed !== 'object') {
-      return { pending: {}, seen_hashes: [], mu_cache: {}, last_run: 0 };
-    }
-    if (!parsed.pending || typeof parsed.pending !== 'object') parsed.pending = {};
-    if (!Array.isArray(parsed.seen_hashes)) parsed.seen_hashes = [];
-    if (!parsed.mu_cache || typeof parsed.mu_cache !== 'object') parsed.mu_cache = {};
-    return parsed;
-  } catch (e) {
+  const raw = await fetchGistFileText(env, NEWS_FILE);
+  if (raw === null) return { pending: {}, seen_hashes: [], mu_cache: {}, last_run: 0 };
+  const parsed = JSON.parse(raw);
+  if (!parsed || typeof parsed !== 'object') {
     return { pending: {}, seen_hashes: [], mu_cache: {}, last_run: 0 };
   }
+  if (!parsed.pending || typeof parsed.pending !== 'object') parsed.pending = {};
+  if (!Array.isArray(parsed.seen_hashes)) parsed.seen_hashes = [];
+  if (!parsed.mu_cache || typeof parsed.mu_cache !== 'object') parsed.mu_cache = {};
+  return parsed;
 }
 
 async function saveNewsData(env, newsData) {
-  await fetch('https://api.github.com/gists/' + env.GIST_ID, {
-    method: 'PATCH',
-    headers: {
-      'Authorization': 'token ' + env.GIST_TOKEN,
-      'Accept': 'application/vnd.github+json',
-      'User-Agent': 'manga-bot',
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({
-      files: { [NEWS_FILE]: { content: JSON.stringify(newsData, null, 2) } },
-    }),
-  });
+  await patchGistFileText(env, NEWS_FILE, JSON.stringify(newsData, null, 2));
 }
 
 async function sendMessage(env, chatId, text, markup, parseMode, replyToId) {
@@ -2832,13 +2898,7 @@ async function handleCallback(cb, env) {
       updated_at: now,
     };
     downloads._edit_draft = drafts;
-    if (downloads._search && downloads._search[chatId]) delete downloads._search[chatId];
-    if (downloads._worksearch && downloads._worksearch[chatId]) delete downloads._worksearch[chatId];
-    if (downloads._req_draft && downloads._req_draft[chatId]) delete downloads._req_draft[chatId];
-    if (downloads._bcast_draft && downloads._bcast_draft[chatId]) delete downloads._bcast_draft[chatId];
-    if (downloads._gallery && downloads._gallery[chatId]) delete downloads._gallery[chatId];
-    if (downloads._extract && downloads._extract[chatId]) delete downloads._extract[chatId];
-    if (downloads._folder_draft && downloads._folder_draft[chatId]) delete downloads._folder_draft[chatId];
+    clearChatDrafts(downloads, chatId, '_edit_draft');
     await saveDownloads(env, downloads);
 
     await answerCallback(env, cb.id, action === 'title' ? 'اسم جدید رو بفرست' : 'لینک جدید رو بفرست');
@@ -2932,13 +2992,7 @@ async function handleCallback(cb, env) {
       const drafts = (downloads._folder_draft && typeof downloads._folder_draft === 'object') ? downloads._folder_draft : {};
       drafts[chatId] = { action: 'create', updated_at: now };
       downloads._folder_draft = drafts;
-      if (downloads._search && downloads._search[chatId]) delete downloads._search[chatId];
-      if (downloads._worksearch && downloads._worksearch[chatId]) delete downloads._worksearch[chatId];
-      if (downloads._req_draft && downloads._req_draft[chatId]) delete downloads._req_draft[chatId];
-      if (downloads._edit_draft && downloads._edit_draft[chatId]) delete downloads._edit_draft[chatId];
-      if (downloads._bcast_draft && downloads._bcast_draft[chatId]) delete downloads._bcast_draft[chatId];
-      if (downloads._gallery && downloads._gallery[chatId]) delete downloads._gallery[chatId];
-      if (downloads._extract && downloads._extract[chatId]) delete downloads._extract[chatId];
+      clearChatDrafts(downloads, chatId, '_folder_draft');
       await saveDownloads(env, downloads);
 
       await answerCallback(env, cb.id, 'اسم پوشه جدید رو بفرست');
@@ -3039,13 +3093,7 @@ async function handleCallback(cb, env) {
       const drafts = (downloads._folder_draft && typeof downloads._folder_draft === 'object') ? downloads._folder_draft : {};
       drafts[chatId] = { action: 'rename', folder_id: fid, page: listPage, updated_at: now };
       downloads._folder_draft = drafts;
-      if (downloads._search && downloads._search[chatId]) delete downloads._search[chatId];
-      if (downloads._worksearch && downloads._worksearch[chatId]) delete downloads._worksearch[chatId];
-      if (downloads._req_draft && downloads._req_draft[chatId]) delete downloads._req_draft[chatId];
-      if (downloads._edit_draft && downloads._edit_draft[chatId]) delete downloads._edit_draft[chatId];
-      if (downloads._bcast_draft && downloads._bcast_draft[chatId]) delete downloads._bcast_draft[chatId];
-      if (downloads._gallery && downloads._gallery[chatId]) delete downloads._gallery[chatId];
-      if (downloads._extract && downloads._extract[chatId]) delete downloads._extract[chatId];
+      clearChatDrafts(downloads, chatId, '_folder_draft');
       await saveDownloads(env, downloads);
 
       await answerCallback(env, cb.id, 'اسم جدید پوشه رو بفرست');
@@ -3801,6 +3849,7 @@ async function handleCallback(cb, env) {
       updated_at: now,
     };
     downloads._req_fulfill = fulfillMap;
+    clearChatDrafts(downloads, chatId, '_req_fulfill');
     await saveDownloads(env, downloads);
     return;
   }
@@ -3855,13 +3904,7 @@ async function handleCallback(cb, env) {
       updated_at: now,
     };
     downloads._req_draft = drafts;
-    if (downloads._search && downloads._search[chatId]) delete downloads._search[chatId];
-    if (downloads._worksearch && downloads._worksearch[chatId]) delete downloads._worksearch[chatId];
-    if (downloads._gallery && downloads._gallery[chatId]) delete downloads._gallery[chatId];
-    if (downloads._extract && downloads._extract[chatId]) delete downloads._extract[chatId];
-    if (downloads._edit_draft && downloads._edit_draft[chatId]) delete downloads._edit_draft[chatId];
-    if (downloads._bcast_draft && downloads._bcast_draft[chatId]) delete downloads._bcast_draft[chatId];
-    if (downloads._folder_draft && downloads._folder_draft[chatId]) delete downloads._folder_draft[chatId];
+    clearChatDrafts(downloads, chatId, '_req_draft');
     await saveDownloads(env, downloads);
 
     await answerCallback(env, cb.id, 'چپتر مورد نظر رو مشخص کن');
@@ -4080,6 +4123,9 @@ async function handleCallback(cb, env) {
     const state = await loadState(env);
     const seriesMap = state.series || {};
     let resolvedKey = seriesMap[subKey] ? subKey : null;
+    if (!resolvedKey) {
+      resolvedKey = findSeriesKeyByHash(seriesMap, subKey);
+    }
     if (!resolvedKey) {
       resolvedKey = Object.keys(seriesMap).find(function (k) { return k.startsWith(subKey); }) || null;
     }
@@ -4372,13 +4418,7 @@ async function handleCallback(cb, env) {
       updated_at: Math.floor(Date.now() / 1000),
     };
     downloads._search = searchMap;
-    if (downloads._worksearch && downloads._worksearch[chatId]) delete downloads._worksearch[chatId];
-    if (downloads._req_draft && downloads._req_draft[chatId]) delete downloads._req_draft[chatId];
-    if (downloads._gallery && downloads._gallery[chatId]) delete downloads._gallery[chatId];
-    if (downloads._extract && downloads._extract[chatId]) delete downloads._extract[chatId];
-    if (downloads._edit_draft && downloads._edit_draft[chatId]) delete downloads._edit_draft[chatId];
-    if (downloads._bcast_draft && downloads._bcast_draft[chatId]) delete downloads._bcast_draft[chatId];
-    if (downloads._folder_draft && downloads._folder_draft[chatId]) delete downloads._folder_draft[chatId];
+    clearChatDrafts(downloads, chatId, '_search');
     await saveDownloads(env, downloads);
     await answerCallback(env, cb.id, 'شماره یا بازه چپتر رو بفرست');
     const maxBatch = isAdmin ? MAX_BATCH_ADMIN : MAX_BATCH_USER;
@@ -4795,18 +4835,7 @@ async function processUpdate(update, env) {
 
   if (command === '/cancel') {
     const downloads = await loadDownloads(env);
-    let dirty = false;
-    if (downloads._search && downloads._search[chatId]) { delete downloads._search[chatId]; dirty = true; }
-    if (downloads._worksearch && downloads._worksearch[chatId]) { delete downloads._worksearch[chatId]; dirty = true; }
-    if (downloads._batch && downloads._batch[chatId]) { delete downloads._batch[chatId]; dirty = true; }
-    if (downloads._req_draft && downloads._req_draft[chatId]) { delete downloads._req_draft[chatId]; dirty = true; }
-    if (downloads._req_fulfill && downloads._req_fulfill[chatId]) { delete downloads._req_fulfill[chatId]; dirty = true; }
-    if (downloads._gallery && downloads._gallery[chatId]) { delete downloads._gallery[chatId]; dirty = true; }
-    if (downloads._extract && downloads._extract[chatId]) { delete downloads._extract[chatId]; dirty = true; }
-    if (downloads._edit_draft && downloads._edit_draft[chatId]) { delete downloads._edit_draft[chatId]; dirty = true; }
-    if (downloads._bcast_draft && downloads._bcast_draft[chatId]) { delete downloads._bcast_draft[chatId]; dirty = true; }
-    if (downloads._folder_draft && downloads._folder_draft[chatId]) { delete downloads._folder_draft[chatId]; dirty = true; }
-    if (dirty) await saveDownloads(env, downloads);
+    if (clearChatDrafts(downloads, chatId)) await saveDownloads(env, downloads);
     await sendMessage(env, chatId, '✅ عملیات لغو شد.');
     return;
   }
@@ -4863,11 +4892,7 @@ async function processUpdate(update, env) {
       return;
     }
     const downloads = await loadDownloads(env);
-    let dirty = false;
-    if (downloads._edit_draft && downloads._edit_draft[chatId]) { delete downloads._edit_draft[chatId]; dirty = true; }
-    if (downloads._bcast_draft && downloads._bcast_draft[chatId]) { delete downloads._bcast_draft[chatId]; dirty = true; }
-    if (downloads._folder_draft && downloads._folder_draft[chatId]) { delete downloads._folder_draft[chatId]; dirty = true; }
-    if (dirty) await saveDownloads(env, downloads);
+    if (clearChatDrafts(downloads, chatId)) await saveDownloads(env, downloads);
 
     const st = await loadState(env);
     const view = buildEditListPage(st.series || {}, 1);
@@ -4885,13 +4910,7 @@ async function processUpdate(update, env) {
     const drafts = (downloads._bcast_draft && typeof downloads._bcast_draft === 'object') ? downloads._bcast_draft : {};
     drafts[chatId] = { step: 'input', updated_at: now };
     downloads._bcast_draft = drafts;
-    if (downloads._search && downloads._search[chatId]) delete downloads._search[chatId];
-    if (downloads._worksearch && downloads._worksearch[chatId]) delete downloads._worksearch[chatId];
-    if (downloads._req_draft && downloads._req_draft[chatId]) delete downloads._req_draft[chatId];
-    if (downloads._edit_draft && downloads._edit_draft[chatId]) delete downloads._edit_draft[chatId];
-    if (downloads._folder_draft && downloads._folder_draft[chatId]) delete downloads._folder_draft[chatId];
-    if (downloads._gallery && downloads._gallery[chatId]) delete downloads._gallery[chatId];
-    if (downloads._extract && downloads._extract[chatId]) delete downloads._extract[chatId];
+    clearChatDrafts(downloads, chatId, '_bcast_draft');
     await saveDownloads(env, downloads);
 
     await sendMessage(
@@ -4939,11 +4958,7 @@ async function processUpdate(update, env) {
       return;
     }
     const downloads = await loadDownloads(env);
-    let dirty = false;
-    if (downloads._folder_draft && downloads._folder_draft[chatId]) { delete downloads._folder_draft[chatId]; dirty = true; }
-    if (downloads._edit_draft && downloads._edit_draft[chatId]) { delete downloads._edit_draft[chatId]; dirty = true; }
-    if (downloads._bcast_draft && downloads._bcast_draft[chatId]) { delete downloads._bcast_draft[chatId]; dirty = true; }
-    if (dirty) await saveDownloads(env, downloads);
+    if (clearChatDrafts(downloads, chatId)) await saveDownloads(env, downloads);
 
     const st = await loadState(env);
     if (ensureFoldersState(st)) {
@@ -4962,10 +4977,7 @@ async function processUpdate(update, env) {
       if (extMap[chatId] && extMap[chatId].status_msg_id) {
         await deleteMessage(env, chatId, extMap[chatId].status_msg_id);
       }
-      if (downloads._search && downloads._search[chatId]) delete downloads._search[chatId];
-      if (downloads._worksearch && downloads._worksearch[chatId]) delete downloads._worksearch[chatId];
-      if (downloads._req_draft && downloads._req_draft[chatId]) delete downloads._req_draft[chatId];
-      if (downloads._gallery && downloads._gallery[chatId]) delete downloads._gallery[chatId];
+      clearChatDrafts(downloads, chatId, '_extract');
 
       const sent = await sendMessage(
         env,
@@ -4986,8 +4998,7 @@ async function processUpdate(update, env) {
 
   if (command === '/stitchmenu') {
     const downloads = await loadDownloads(env);
-    if (downloads._extract && downloads._extract[chatId]) {
-      delete downloads._extract[chatId];
+    if (clearChatDrafts(downloads, chatId)) {
       await saveDownloads(env, downloads);
     }
     await sendMessage(
@@ -5007,10 +5018,7 @@ async function processUpdate(update, env) {
       if (galMap[chatId] && galMap[chatId].status_msg_id) {
         await deleteMessage(env, chatId, galMap[chatId].status_msg_id);
       }
-      if (downloads._search && downloads._search[chatId]) delete downloads._search[chatId];
-      if (downloads._worksearch && downloads._worksearch[chatId]) delete downloads._worksearch[chatId];
-      if (downloads._req_draft && downloads._req_draft[chatId]) delete downloads._req_draft[chatId];
-      if (downloads._extract && downloads._extract[chatId]) delete downloads._extract[chatId];
+      clearChatDrafts(downloads, chatId, '_gallery');
 
       const sent = await sendMessage(
         env,
@@ -5031,10 +5039,7 @@ async function processUpdate(update, env) {
 
   if (command === '/stitchzip') {
     const downloads = await loadDownloads(env);
-    let dirty = false;
-    if (downloads._gallery && downloads._gallery[chatId]) { delete downloads._gallery[chatId]; dirty = true; }
-    if (downloads._extract && downloads._extract[chatId]) { delete downloads._extract[chatId]; dirty = true; }
-    if (dirty) await saveDownloads(env, downloads);
+    if (clearChatDrafts(downloads, chatId)) await saveDownloads(env, downloads);
     await sendMessage(
       env,
       chatId,
@@ -5048,10 +5053,7 @@ async function processUpdate(update, env) {
     const ws = (downloads._worksearch && typeof downloads._worksearch === 'object') ? downloads._worksearch : {};
     ws[chatId] = { updated_at: Math.floor(Date.now() / 1000) };
     downloads._worksearch = ws;
-    if (downloads._search && downloads._search[chatId]) delete downloads._search[chatId];
-    if (downloads._req_draft && downloads._req_draft[chatId]) delete downloads._req_draft[chatId];
-    if (downloads._gallery && downloads._gallery[chatId]) delete downloads._gallery[chatId];
-    if (downloads._extract && downloads._extract[chatId]) delete downloads._extract[chatId];
+    clearChatDrafts(downloads, chatId, '_worksearch');
     await saveDownloads(env, downloads);
 
     const state = preloadedState || await loadState(env);
@@ -5324,7 +5326,7 @@ async function processUpdate(update, env) {
         const c = String(m.item.last_chapter || '-');
         const shortT = t.length > 26 ? t.slice(0, 25) + '…' : t;
         const shortC = c.length > 16 ? c.slice(0, 15) + '…' : c;
-        return [{ text: shortT + '  •  ' + shortC, callback_data: 'wk:' + safeKeySlice(m.key) }];
+        return [{ text: shortT + '  •  ' + shortC, callback_data: 'wk:' + cacheKeyHash(m.key) }];
       });
 
       const note = matches.length > 15 ? '\n(۱۵ نتیجه اول نمایش داده شد؛ برای دقیق‌تر شدن، کلمه کامل‌تری بفرست)' : '';
@@ -5399,13 +5401,7 @@ async function processUpdate(update, env) {
     await sendMessage(env, chatId, '🏠 منوی اصلی\n\nچه کاری انجام بدهیم؟', mainMenuKeyboard(isAdmin));
   } else if (command === '/menu') {
     const downloads = await loadDownloads(env);
-    let dirty = false;
-    if (downloads._gallery && downloads._gallery[chatId]) { delete downloads._gallery[chatId]; dirty = true; }
-    if (downloads._extract && downloads._extract[chatId]) { delete downloads._extract[chatId]; dirty = true; }
-    if (downloads._edit_draft && downloads._edit_draft[chatId]) { delete downloads._edit_draft[chatId]; dirty = true; }
-    if (downloads._bcast_draft && downloads._bcast_draft[chatId]) { delete downloads._bcast_draft[chatId]; dirty = true; }
-    if (downloads._folder_draft && downloads._folder_draft[chatId]) { delete downloads._folder_draft[chatId]; dirty = true; }
-    if (dirty) await saveDownloads(env, downloads);
+    if (clearChatDrafts(downloads, chatId)) await saveDownloads(env, downloads);
     await sendMessage(env, chatId, '🏠 منوی اصلی\n\nچه کاری انجام بدهیم؟', mainMenuKeyboard(isAdmin));
   } else if (command === '/admin') {
     if (!isAdmin) { await sendMessage(env, chatId, 'Not allowed.'); return; }
@@ -5471,23 +5467,33 @@ async function processUpdate(update, env) {
     }
     const title = parts[0];
     const url = parts[1];
-    const key = makeKey(title, url);
-    const old = seriesMap[key] || {};
+    if (!/^https?:\/\//i.test(url)) {
+      await sendMessage(env, chatId, '❌ لینک باید با http:// یا https:// شروع شود.');
+      return;
+    }
+    const resolved = resolveSeriesKey(seriesMap, title, url);
+    const key = resolved.key;
+    const old = resolved.existedSameUrl ? (seriesMap[key] || {}) : {};
     seriesMap[key] = {
       title: title,
       kind: 'auto',
       url: url,
-      free_only: true,
-      last_chapter: null,
+      free_only: old.free_only !== undefined ? old.free_only : true,
+      last_chapter: resolved.existedSameUrl ? (old.last_chapter || null) : null,
       fail_count: 0,
       updated_at: Math.floor(Date.now() / 1000),
     };
+    if (resolved.existedSameUrl && old.last_url) seriesMap[key].last_url = old.last_url;
+    if (resolved.existedSameUrl && old.method) seriesMap[key].method = old.method;
     const poster = posterId || old.poster_file_id;
     if (poster) seriesMap[key].poster_file_id = poster;
     if (old.folder_id) seriesMap[key].folder_id = old.folder_id;
     state.series = seriesMap;
     changed = true;
-    await sendMessage(env, chatId, (posterId ? 'Added with poster.' : 'Added.') + '\n\nkey: ' + key + '\ntitle: ' + title);
+    const statusLabel = resolved.existedSameUrl
+      ? (posterId ? 'Updated existing series with poster.' : 'Updated existing series.')
+      : (posterId ? 'Added with poster.' : 'Added.');
+    await sendMessage(env, chatId, statusLabel + '\n\nkey: ' + key + '\ntitle: ' + title);
   } else if (command === '/remove') {
     if (!isAdmin) { await sendMessage(env, chatId, 'Not allowed.'); return; }
     const parts = text.split(/\s+/);
