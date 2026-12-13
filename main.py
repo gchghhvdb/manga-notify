@@ -4,7 +4,7 @@ import json
 import time
 import unicodedata
 from datetime import datetime, timezone
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urljoin, urlparse, unquote
 
 import requests
 import feedparser
@@ -33,6 +33,40 @@ CHAPTER_RE = re.compile(
     r"(?<![a-z])(?:chapter|chap|ch|episode|ep)[\s\-_.:#/]*(\d{1,5}(?:\.\d+)?)(?!\d)",
     re.I,
 )
+_DIGIT_TRANS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
+INTL_CHAPTER_RE = re.compile(
+    r"(?:第\s*(\d{1,5}(?:\.\d+)?)\s*[話章回]"
+    r"|(?<![\d.])(\d{1,5}(?:\.\d+)?)\s*[話章回]"
+    r"|제?\s*(\d{1,5}(?:\.\d+)?)\s*화"
+    r"|الفصل[\s\-_.:#/]*(\d{1,5}(?:\.\d+)?)"
+    r"|(?:چپتر|قسمت|فصل)[\s\-_.:#/]*(\d{1,5}(?:\.\d+)?))",
+    re.I,
+)
+RAW_URL_NUM_RE = re.compile(
+    r"(?:/raw[-_]?|[-_]raw[-_]|/)(\d{1,5}(?:\.\d+)?)(?:[-_]?raw)?/?(?:$|[?#])",
+    re.I,
+)
+BARE_NUM_RE = re.compile(
+    r"^\s*(?:no\.?\s*|#\s*)?(\d{1,5}(?:\.\d+)?)(?:\s*(?:raw|無料|new|話|화))?\s*$",
+    re.I,
+)
+
+
+def _to_ascii_digits(text):
+    return norm(text).translate(_DIGIT_TRANS)
+
+
+def _match_chapter_num(text):
+    s = _to_ascii_digits(text)
+    m = CHAPTER_RE.search(s)
+    if m:
+        return m.group(1)
+    m2 = INTL_CHAPTER_RE.search(s)
+    if m2:
+        for g in m2.groups():
+            if g:
+                return g
+    return None
 
 PAID_RE = re.compile(
     r"(?<![a-z])(?:lock(?:ed|s)?|padlock|coins?|coin[\s_-]*locked|premium|paywall|"
@@ -101,8 +135,16 @@ CHAPTER_LIST_SELECTORS = (
     ".eplister",
     "ul.clstyle",
     "ul.main.version-chap",
+    ".version-chap",
     ".listing-chapters_wrap",
     ".page-content-listing.single-page",
+    ".list-chapters",
+    ".list-chap",
+    "#list-chapter",
+    ".box-list-chapter",
+    "ul.row-content-chapter",
+    ".chapter_list",
+    "#chapter_list",
     "[id*='chapter-list']",
     "[id*='chapterlist']",
     "[class*='chapter-list']",
@@ -245,7 +287,7 @@ def _strip_series_title(text, series_title="", series_url=""):
             variants.extend([slug_from_title, slug_from_title.replace("-", "_")])
     if series_url:
         try:
-            url_slug = urlparse(str(series_url)).path.rstrip("/").split("/")[-1].strip()
+            url_slug = unquote(urlparse(str(series_url)).path).rstrip("/").split("/")[-1].strip()
         except Exception:
             url_slug = ""
         if len(url_slug) >= 4:
@@ -376,14 +418,25 @@ def _is_in_excluded_section(el, root):
 
 
 def _find_chapter_list_container(soup):
+    best = None
+    best_score = -1
     for sel in CHAPTER_LIST_SELECTORS:
         try:
-            found = soup.select_one(sel)
+            matches = soup.select(sel)
         except Exception:
-            found = None
-        if found and (found.find("a") or CHAPTER_RE.search(norm(found.get_text(" ", strip=True)))):
-            return found
-    return None
+            matches = []
+        for found in matches:
+            a_count = len(found.find_all("a"))
+            has_text_ch = bool(_match_chapter_num(found.get_text(" ", strip=True)[:800]))
+            if a_count == 0 and not has_text_ch:
+                continue
+            score = a_count * 10 + (1 if has_text_ch else 0)
+            if score > best_score:
+                best = found
+                best_score = score
+        if best is not None and best_score >= 20:
+            return best
+    return best
 
 
 def has_hard_paid_marker(href, row_html):
@@ -395,11 +448,11 @@ def has_hard_paid_marker(href, row_html):
 
 
 def extract_chapter_number(label):
-    m = CHAPTER_RE.search(norm(label))
-    if not m:
+    num = _match_chapter_num(label)
+    if not num:
         return None
     try:
-        return float(m.group(1))
+        return float(num)
     except Exception:
         return None
 
@@ -766,30 +819,54 @@ def _collect_chapters_from_root(root, base_url, slug, has_slug, series_title, is
             continue
 
         href = (a.get("href") or "").strip()
-        low = href.lower()
+        decoded_href = unquote(href)
+        low = decoded_href.lower()
         is_dead_href = (not low) or low == "#" or low.startswith("javascript:")
-        slug_match = bool(has_slug and slug in low)
+        full_url = urljoin(base_url, href) if not is_dead_href else base_url
+        if not is_dead_href:
+            p_full = urlparse(full_url)
+            p_base = urlparse(base_url)
+            if (
+                p_full.netloc.lower() == p_base.netloc.lower()
+                and unquote(p_full.path).rstrip("/") == unquote(p_base.path).rstrip("/")
+            ):
+                continue
+
+        slug_match = bool(has_slug and (slug in low or slug in href.lower()))
+        row_el = _climb_chapter_row(a, root)
+        a_text = norm(a.get_text(" ", strip=True))
+        row_text = norm(row_el.get_text(" ", strip=True))
+
         if (
             not is_dedicated_list
             and not is_dead_href
             and has_slug
             and not slug_match
             and "chapter" not in low
-            and not CHAPTER_RE.search(low)
+            and not _match_chapter_num(low)
+            and not INTL_CHAPTER_RE.search(_to_ascii_digits(a_text))
         ):
             continue
 
-        row_el = _climb_chapter_row(a, root)
-        a_text = norm(a.get_text(" ", strip=True))
-        row_text = norm(row_el.get_text(" ", strip=True))
         data_num = (row_el.get("data-num") or a.get("data-num") or "").strip()
         if data_num and re.fullmatch(r"[0-9]{1,5}(?:\.[0-9]+)?", data_num):
             num = data_num
         else:
-            m = CHAPTER_RE.search(a_text) or CHAPTER_RE.search(row_text) or CHAPTER_RE.search(href)
-            if not m:
+            num = (
+                _match_chapter_num(a_text)
+                or _match_chapter_num(row_text)
+                or _match_chapter_num(decoded_href)
+            )
+            if not num and (is_dedicated_list or slug_match):
+                bm = BARE_NUM_RE.match(_to_ascii_digits(a_text))
+                if bm:
+                    num = bm.group(1)
+                elif not is_dead_href:
+                    rm = RAW_URL_NUM_RE.search(decoded_href)
+                    if rm:
+                        num = rm.group(1)
+            if not num:
                 continue
-            num = m.group(1)
 
         if is_dead_href and not (a_text or row_text):
             continue
@@ -798,7 +875,6 @@ def _collect_chapters_from_root(root, base_url, slug, has_slug, series_title, is
         row_html = str(row_el)
         hard_paid = has_hard_paid_marker(href, row_html)
         is_paid = hard_paid or looks_paid(row_html, series_title=series_title, series_url=base_url)
-        full_url = urljoin(base_url, href) if not is_dead_href else base_url
 
         if is_paid and (slug_match or is_dead_href or is_dedicated_list):
             prev_hp = paid_signals.get(num_val, False)
@@ -822,10 +898,9 @@ def _collect_chapters_from_root(root, base_url, slug, has_slug, series_title, is
         el_text = norm(el.get_text(" ", strip=True))
         if not el_text or len(el_text) > 220:
             continue
-        m = CHAPTER_RE.search(el_text)
-        if not m:
+        num = _match_chapter_num(el_text)
+        if not num:
             continue
-        num = m.group(1)
         num_val = float(num)
         el_html = str(el)
         if has_hard_paid_marker("", el_html) and (is_dedicated_list or looks_paid(el_html, series_title=series_title, series_url=base_url)):
@@ -848,7 +923,7 @@ def parse_chapters(html, base_url, free_only=True, series_title="", allow_status
             return res
 
     soup = BeautifulSoup(norm(html), "html.parser")
-    slug = urlparse(base_url).path.rstrip("/").split("/")[-1].lower()
+    slug = unquote(urlparse(base_url).path).rstrip("/").split("/")[-1].lower()
     has_slug = bool(slug and len(slug) >= 4)
 
     container = _find_chapter_list_container(soup)
