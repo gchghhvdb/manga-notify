@@ -254,6 +254,73 @@ def save_downloads(data):
     r.raise_for_status()
 
 
+MIN_COMPLETE_RATIO = 0.70
+
+
+def is_download_complete(got_count, expected_count=0):
+    """Returns True only if enough chapter pages were actually downloaded (blocks partial/broken caches)."""
+    if got_count < 2:
+        return False
+    if expected_count and expected_count >= 5:
+        min_needed = max(2, math.ceil(expected_count * MIN_COMPLETE_RATIO))
+        return got_count >= min_needed
+    return True
+
+
+def merge_save_download_entry(key, value):
+    """Reloads latest downloads.json from Gist and merges a single entry so concurrent edits aren't lost."""
+    if not key or key == "__nocache__":
+        return {}
+    fresh = load_downloads()
+    fresh[key] = value
+    save_downloads(fresh)
+    return fresh
+
+
+def merge_delete_download_key(key, only_if_pending=False):
+    """Reloads latest downloads.json from Gist and safely removes a key without overwriting concurrent state."""
+    if not key or key == "__nocache__":
+        return
+    try:
+        fresh = load_downloads()
+        if key not in fresh:
+            return
+        if only_if_pending:
+            val = fresh.get(key)
+            if not (isinstance(val, dict) and val.get("status") == "pending"):
+                return
+        del fresh[key]
+        save_downloads(fresh)
+    except Exception as e:
+        print(f"[gist-merge] cleanup warning for {key}: {e}")
+
+
+def merge_pop_job(section, job_id):
+    """Reloads latest downloads.json, pops a queued job (extract/gallery), and saves back cleanly."""
+    fresh = load_downloads()
+    jobs = fresh.get(section)
+    if not isinstance(jobs, dict) or job_id not in jobs:
+        return None
+    job = jobs.pop(job_id, None)
+    fresh[section] = jobs
+    try:
+        save_downloads(fresh)
+    except Exception as e:
+        print(f"[gist-merge] job pop warning ({section}): {e}")
+    return job
+
+
+def delete_status_messages_on_error(chat_id, msg_ids_str, is_stitch=False):
+    """Deletes waiting/status messages on failure while preserving the original ZIP message in stitch flows."""
+    if not msg_ids_str:
+        return
+    ids = [raw.strip() for raw in msg_ids_str.split(",") if raw.strip().isdigit()]
+    if not ids:
+        return
+    to_delete = ids[1:] if (is_stitch and len(ids) >= 2) else ids
+    delete_messages(chat_id, ",".join(to_delete))
+
+
 def send_message(chat_id, text, parse_mode=None):
     payload = {"chat_id": str(chat_id), "text": text, "disable_web_page_preview": True}
     if parse_mode:
@@ -1561,14 +1628,15 @@ def deliver_and_cache(
                 file_ids.append(fid)
 
         if not skip_cache:
-            downloads[item_cache_key] = {
+            entry = {
                 "status": "done",
                 "file_ids": file_ids,
                 "pages": len(stitched_imgs),
                 "title": f"{title} - {chap} (چسبیده {final_w}px)",
                 "updated_at": int(time.time()),
             }
-            save_downloads(downloads)
+            downloads[item_cache_key] = entry
+            merge_save_download_entry(item_cache_key, entry)
         return
 
     file_ids = []
@@ -1582,7 +1650,7 @@ def deliver_and_cache(
             file_ids.append(fid)
 
     if not skip_cache:
-        downloads[item_cache_key] = {
+        entry = {
             "status": "done",
             "url": ch_url,
             "file_ids": file_ids,
@@ -1590,7 +1658,8 @@ def deliver_and_cache(
             "title": f"{title} - {chap}",
             "updated_at": int(time.time()),
         }
-        save_downloads(downloads)
+        downloads[item_cache_key] = entry
+        merge_save_download_entry(item_cache_key, entry)
 
 
 def send_cached_entry(entry, is_stitch):
@@ -1613,6 +1682,8 @@ def send_cached_entry(entry, is_stitch):
 def run_batch(use_browser, is_stitch, target_width, target_height):
     m = re.match(r"^\s*(\d+)\s*-\s*(\d+)\s*$", CHAPTER_RANGE)
     if not m:
+        merge_delete_download_key(CACHE_KEY, only_if_pending=True)
+        delete_status_messages_on_error(CHAT_ID, CLEANUP_MSG_IDS, is_stitch=False)
         send_message(CHAT_ID, "❌ فرمت بازه چپترها نامعتبر است.")
         sys.exit(1)
 
@@ -1642,6 +1713,7 @@ def run_batch(use_browser, is_stitch, target_width, target_height):
                 continue
 
             images = None
+            expected_count = 0
             if is_stitch:
                 raw_cached = downloads.get(raw_key)
                 if isinstance(raw_cached, dict) and raw_cached.get("status") == "done" and raw_cached.get("file_ids"):
@@ -1651,10 +1723,13 @@ def run_batch(use_browser, is_stitch, target_width, target_height):
                 html = fetch_html_fast(ch_url)
                 if html:
                     img_urls = extract_json_pages(html) or extract_dom_images(html, ch_url)
-                    if len(img_urls) >= 2:
+                    expected_count = len(img_urls)
+                    if expected_count >= 2:
                         images = download_all_images(img_urls, ch_url)
 
-            if not images or len(images) < 2:
+            if not images or not is_download_complete(len(images), expected_count):
+                if images and expected_count:
+                    print(f"[batch] ch {ch_num} incomplete ({len(images)}/{expected_count}); escalating to browser.")
                 need_browser_chs.append(ch_num)
                 continue
 
@@ -1668,9 +1743,7 @@ def run_batch(use_browser, is_stitch, target_width, target_height):
             set_github_output("need_browser", "true")
             return
 
-        if CACHE_KEY and CACHE_KEY in downloads:
-            del downloads[CACHE_KEY]
-            save_downloads(downloads)
+        merge_delete_download_key(CACHE_KEY)
         delete_messages(CHAT_ID, CLEANUP_MSG_IDS)
         return
 
@@ -1693,10 +1766,12 @@ def run_batch(use_browser, is_stitch, target_width, target_height):
             for ch_num, ch_url, item_key in todo:
                 try:
                     _, img_urls, cookies, browser_images = fetch_browser_on_page(page, ch_url)
-                    images = browser_images if len(browser_images) >= 2 else (
-                        download_all_images(img_urls, ch_url, cookies=cookies) if len(img_urls) >= 2 else []
+                    expected_count = len(img_urls) if len(img_urls) >= 2 else len(browser_images)
+                    images = browser_images if is_download_complete(len(browser_images), expected_count) else (
+                        download_all_images(img_urls, ch_url, cookies=cookies) if len(img_urls) >= 2 else browser_images
                     )
-                    if len(images) < 2:
+                    if not is_download_complete(len(images), expected_count):
+                        print(f"[batch-browser] ch {ch_num} incomplete ({len(images)}/{expected_count}); marking failed.")
                         failed_chs.append(ch_num)
                         continue
                     deliver_and_cache(
@@ -1708,9 +1783,7 @@ def run_batch(use_browser, is_stitch, target_width, target_height):
                     failed_chs.append(ch_num)
             page.close()
 
-    if CACHE_KEY and CACHE_KEY in downloads:
-        del downloads[CACHE_KEY]
-        save_downloads(downloads)
+    merge_delete_download_key(CACHE_KEY)
     delete_messages(CHAT_ID, CLEANUP_MSG_IDS)
 
     if failed_chs:
@@ -2632,8 +2705,8 @@ def smart_try_fast(url):
     report["dl_method"] = dl_method
     report["elapsed"] = round(time.time() - t0, 1)
 
-    if len(images) < 2:
-        print(f"[smart-fast] fast image download got {len(images)}/{len(selected_urls)}; escalating to browser.")
+    if not is_download_complete(len(images), len(selected_urls)):
+        print(f"[smart-fast] fast image download incomplete ({len(images)}/{len(selected_urls)}); escalating to browser.")
         return None, ai_title, ai_chap, report, True
 
     return images, ai_title, ai_chap, report, False
@@ -3412,18 +3485,38 @@ def smart_run_browser(url):
                     methods_used.add("Fetch مرورگر")
                     continue
 
-                # Tier 4: Direct element screenshot if loaded in DOM
-                dom_idx = item.get("dom_idx", -1)
-                if dom_idx >= 0 and item.get("loaded"):
+                # Tier 4: Direct element screenshot matched safely by exact image URL (immune to SPA DOM shifts)
+                if u.startswith("http"):
                     try:
-                        loc = page.locator("img").nth(dom_idx)
-                        loc.evaluate("el => el.scrollIntoView({ behavior: 'instant', block: 'center' })")
-                        page.wait_for_timeout(150)
-                        raw = loc.screenshot(type="jpeg", quality=92)
-                        if _is_valid_image_bytes(raw):
-                            images_by_idx[idx] = (f"{idx:03d}.jpg", raw)
-                            methods_used.add("اسکرین‌شات DOM")
-                            continue
+                        tagged = page.evaluate(
+                            """(targetUrl) => {
+                                document.querySelectorAll('[data-smart-shot]').forEach(el => el.removeAttribute('data-smart-shot'));
+                                const lazyAttrs = ['data-src', 'data-lazy-src', 'data-original', 'data-src-url', 'data-url'];
+                                for (const img of document.querySelectorAll('img')) {
+                                    const candidates = [img.currentSrc, img.src];
+                                    for (const a of lazyAttrs) candidates.push(img.getAttribute(a) || '');
+                                    if (candidates.includes(targetUrl) && img.complete && img.naturalWidth >= 200) {
+                                        img.setAttribute('data-smart-shot', '1');
+                                        img.scrollIntoView({ behavior: 'instant', block: 'center' });
+                                        return true;
+                                    }
+                                }
+                                return false;
+                            }""",
+                            u,
+                        )
+                        if tagged:
+                            page.wait_for_timeout(150)
+                            loc = page.locator('[data-smart-shot="1"]').first
+                            raw = loc.screenshot(type="jpeg", quality=92)
+                            try:
+                                page.evaluate("() => document.querySelectorAll('[data-smart-shot]').forEach(el => el.removeAttribute('data-smart-shot'))")
+                            except Exception:
+                                pass
+                            if _is_valid_image_bytes(raw):
+                                images_by_idx[idx] = (f"{idx:03d}.jpg", raw)
+                                methods_used.add("اسکرین‌شات DOM")
+                                continue
                     except Exception:
                         pass
 
@@ -3433,17 +3526,18 @@ def smart_run_browser(url):
             if missing_urls:
                 cookies = {c["name"]: c["value"] for c in page.context.cookies()}
                 still_missing = []
-                url_list = [u for _, u in missing_urls if u.startswith("http")]
+                http_missing = [(orig_idx, u) for orig_idx, u in missing_urls if u.startswith("http")]
+                url_list = [u for _, u in http_missing]
                 if url_list:
                     ext_imgs, ext_m = smart_download_images_fast(url_list, cur_url, cookies=cookies)
                     if ext_imgs:
                         # Map back by order if full match, else individual fallback
-                        if len(ext_imgs) == len(url_list):
-                            for (orig_idx, _), (_, data) in zip(missing_urls, ext_imgs):
+                        if len(ext_imgs) == len(http_missing):
+                            for (orig_idx, _), (_, data) in zip(http_missing, ext_imgs):
                                 ext = _detect_image_ext(data)
                                 images_by_idx[orig_idx] = (f"{orig_idx:03d}{ext}", data)
                             methods_used.add(ext_m or "curl_cffi+Cookies")
-                            missing_urls = []
+                            missing_urls = [(orig_idx, u) for orig_idx, u in missing_urls if not u.startswith("http")]
                         else:
                             # Individual retry with cookies
                             sess = creq.Session(impersonate="chrome124")
@@ -3853,7 +3947,10 @@ def run_smart_download(use_browser):
             return
     else:
         images, ai_title, ai_chap, report = smart_run_browser(CHAPTER_URL)
-        if not images or len(images) < 2:
+        expected_sel = int(report.get("selected_count") or 0)
+        if not images or not is_download_complete(len(images), expected_sel):
+            if images and expected_sel and not report.get("note_fa"):
+                report["note_fa"] = f"دانلود تصاویر ناقص بود (فقط {len(images)} از {expected_sel} صفحه دریافت شد)."
             delete_messages(CHAT_ID, CLEANUP_MSG_IDS)
             send_smart_report(CHAPTER_URL, False, len(images or []), report)
             return
@@ -3901,22 +3998,13 @@ def main():
 
     if CHAPTER_URL.startswith("tgextract:"):
         job_id = CHAPTER_URL[len("tgextract:"):].strip()
-        dl_data = load_downloads()
-        jobs = dl_data.get("_extract_jobs") or {}
-        job = jobs.get(job_id)
+        job = merge_pop_job("_extract_jobs", job_id)
         if not isinstance(job, dict) or not job.get("files"):
             delete_messages(CHAT_ID, CLEANUP_MSG_IDS)
             send_message(CHAT_ID, "❌ لیست فایل‌ها پیدا نشد یا منقضی شده است. لطفاً دوباره امتحان کن.")
             sys.exit(1)
 
         items = list(job["files"])[:10]
-        del jobs[job_id]
-        dl_data["_extract_jobs"] = jobs
-        try:
-            save_downloads(dl_data)
-        except Exception as e:
-            print(f"[extract] cleanup warning: {e}")
-
         failed = []
         delivered = 0
 
@@ -3972,22 +4060,13 @@ def main():
 
     if is_single_jpg and CHAPTER_URL.startswith("tggallery:"):
         job_id = CHAPTER_URL[len("tggallery:"):].strip()
-        dl_data = load_downloads()
-        jobs = dl_data.get("_gallery_jobs") or {}
-        job = jobs.get(job_id)
+        job = merge_pop_job("_gallery_jobs", job_id)
         if not isinstance(job, dict) or not job.get("file_ids"):
             delete_messages(CHAT_ID, CLEANUP_MSG_IDS)
             send_message(CHAT_ID, "❌ لیست تصاویر پیدا نشد یا منقضی شده است. لطفاً دوباره امتحان کن.")
             sys.exit(1)
 
         file_ids = list(job["file_ids"])[:10]
-        del jobs[job_id]
-        dl_data["_gallery_jobs"] = jobs
-        try:
-            save_downloads(dl_data)
-        except Exception as e:
-            print(f"[gallery] cleanup warning: {e}")
-
         images = fetch_single_images_from_telegram(file_ids)
         if not images or len(images) < 2:
             delete_messages(CHAT_ID, CLEANUP_MSG_IDS)
@@ -4045,9 +4124,9 @@ def main():
 
     if not images:
         if not CHAPTER_URL.startswith("http"):
-            if not skip_cache and cache_key in downloads and downloads[cache_key].get("status") == "pending":
-                del downloads[cache_key]
-                save_downloads(downloads)
+            if not skip_cache:
+                merge_delete_download_key(cache_key, only_if_pending=True)
+            delete_status_messages_on_error(CHAT_ID, CLEANUP_MSG_IDS, is_stitch=is_stitch)
             send_message(CHAT_ID, "❌ فایل اصلی بالای ۲۰ مگابایت است و لینک چپتر در کش ثبت نشده. لطفاً یک‌بار دیگر «دانلود چپتر» را بزن.")
             sys.exit(1)
 
@@ -4072,27 +4151,35 @@ def main():
                 print("Fast method did not find enough images; triggering browser fallback.")
                 set_github_output("need_browser", "true")
                 return
-            if not skip_cache and cache_key in downloads and downloads[cache_key].get("status") == "pending":
-                del downloads[cache_key]
-                save_downloads(downloads)
+            if not skip_cache:
+                merge_delete_download_key(cache_key, only_if_pending=True)
+            delete_status_messages_on_error(CHAT_ID, CLEANUP_MSG_IDS, is_stitch=is_stitch)
             send_message(CHAT_ID, "❌ نتوانستم صفحات این چپتر را استخراج کنم.")
             sys.exit(1)
 
-        if len(browser_images) >= 2:
+        expected_count = len(img_urls) if len(img_urls) >= 2 else len(browser_images)
+        if is_download_complete(len(browser_images), expected_count):
             images = browser_images
-        else:
+        elif len(img_urls) >= 2:
             print(f"Found {len(img_urls)} chapter pages.")
             images = download_all_images(img_urls, CHAPTER_URL, cookies=cookies)
+            if len(browser_images) > len(images):
+                images = browser_images
+        else:
+            images = browser_images
 
-        if len(images) < 2:
+        if not is_download_complete(len(images), expected_count):
             if not use_browser:
-                print("Fast image download failed; triggering browser fallback.")
+                print(f"Fast image download incomplete ({len(images)}/{expected_count}); triggering browser fallback.")
                 set_github_output("need_browser", "true")
                 return
-            if not skip_cache and cache_key in downloads and downloads[cache_key].get("status") == "pending":
-                del downloads[cache_key]
-                save_downloads(downloads)
-            send_message(CHAT_ID, "❌ دانلود تصاویر چپتر ناموفق بود.")
+            if not skip_cache:
+                merge_delete_download_key(cache_key, only_if_pending=True)
+            delete_status_messages_on_error(CHAT_ID, CLEANUP_MSG_IDS, is_stitch=is_stitch)
+            if len(images) >= 2 and expected_count > len(images):
+                send_message(CHAT_ID, f"❌ دانلود تصاویر چپتر ناقص بود (فقط {len(images)} از {expected_count} صفحه دریافت شد).")
+            else:
+                send_message(CHAT_ID, "❌ دانلود تصاویر چپتر ناموفق بود.")
             sys.exit(1)
 
     guessed_series, guessed_chap = guess_title_from_url(CHAPTER_URL) if CHAPTER_URL.startswith("http") else ("Manga", "")
@@ -4107,4 +4194,21 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except SystemExit:
+        raise
+    except Exception as exc:
+        print(f"[fatal] unhandled error: {exc}")
+        try:
+            ck = CACHE_KEY or (normalize_cache_key(CHAPTER_URL) if CHAPTER_URL.startswith("http") else "")
+            if ck and ck != "__nocache__":
+                merge_delete_download_key(ck, only_if_pending=True)
+        except Exception:
+            pass
+        try:
+            delete_status_messages_on_error(CHAT_ID, CLEANUP_MSG_IDS, is_stitch=bool(STITCH_WIDTH))
+            send_message(CHAT_ID, f"❌ خطای غیرمنتظره هنگام پردازش: {str(exc)[:140]}")
+        except Exception:
+            pass
+        raise
