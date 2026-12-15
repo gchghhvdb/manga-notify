@@ -33,6 +33,16 @@ _MAX_CHAPTER_PAGES = 15
 _API_MIN_INTERVAL_SEC = 0.5
 _LAST_API_CALL_MONO = 0.0
 
+_API_HEADERS_BASE = {
+    "Accept": "application/json, text/plain, */*",
+    "Accept-Language": "en-US,en;q=0.9",
+    "Cache-Control": "no-cache",
+    "Pragma": "no-cache",
+    "Sec-Fetch-Dest": "empty",
+    "Sec-Fetch-Mode": "cors",
+    "Sec-Fetch-Site": "same-site",
+}
+
 
 def _api_and_site_bases(url):
     parsed = urlparse(str(url or "").strip())
@@ -105,7 +115,7 @@ def _parse_timestamp(val):
             return None
     if s.endswith("Z"):
         s = s[:-1] + "+00:00"
-    s = re.sub(r"(\.\d{6})\d+", r" ", s)
+    s = re.sub(r"(\.\d{6})\d+", r"\1", s)
     try:
         dt = datetime.fromisoformat(s)
         if dt.tzinfo is None:
@@ -173,13 +183,28 @@ def _throttle_api():
     _LAST_API_CALL_MONO = time.monotonic()
 
 
+def _parse_json_obj(resp):
+    try:
+        payload = resp.json()
+        if isinstance(payload, dict):
+            return payload
+    except Exception:
+        pass
+    txt = getattr(resp, "text", None)
+    if isinstance(txt, str) and txt.strip().startswith("{"):
+        try:
+            payload = json.loads(txt)
+            if isinstance(payload, dict):
+                return payload
+        except Exception:
+            pass
+    return None
+
+
 def _api_get_json(api_url, site_base, requests_mod=None, timeout=30):
-    headers = {
-        "Accept": "application/json, text/plain, */*",
-        "Accept-Language": "en-US,en;q=0.9",
-        "Origin": site_base,
-        "Referer": f"{site_base}/",
-    }
+    headers = dict(_API_HEADERS_BASE)
+    headers["Origin"] = site_base
+    headers["Referer"] = f"{site_base}/"
 
     try:
         from curl_cffi import requests as creq
@@ -187,26 +212,28 @@ def _api_get_json(api_url, site_base, requests_mod=None, timeout=30):
         creq = None
 
     if creq is not None:
-        for fp in ("chrome124", "chrome131"):
+        session_cls = getattr(creq, "Session", None)
+        for fp in ("chrome131", "chrome124", "safari17_0"):
             _throttle_api()
             try:
-                r = creq.get(api_url, headers=headers, impersonate=fp, timeout=timeout)
+                if callable(session_cls):
+                    with session_cls(impersonate=fp) as s:
+                        r = s.get(api_url, headers=headers, timeout=timeout)
+                else:
+                    r = creq.get(api_url, headers=headers, impersonate=fp, timeout=timeout)
             except Exception:
                 continue
-            if r.status_code == 429:
-                time.sleep(max(_API_MIN_INTERVAL_SEC, 1.5))
+            status = getattr(r, "status_code", 0)
+            if status in (403, 429, 503):
+                if status == 429:
+                    time.sleep(max(_API_MIN_INTERVAL_SEC, 1.5))
                 continue
-            if r.status_code in (403, 503):
-                continue
-            if r.status_code != 200:
+            if status != 200:
                 return None
-            try:
-                payload = r.json()
-                if isinstance(payload, dict):
-                    return payload
-            except Exception:
-                return None
-        return None
+            payload = _parse_json_obj(r)
+            if payload is not None:
+                return payload
+            return None
 
     if requests_mod is None:
         return None
@@ -214,13 +241,13 @@ def _api_get_json(api_url, site_base, requests_mod=None, timeout=30):
         _throttle_api()
         try:
             r = requests_mod.get(api_url, headers=headers, timeout=timeout)
-            if r.status_code == 429 and attempt == 0:
+            status = getattr(r, "status_code", 0)
+            if status == 429 and attempt == 0:
                 time.sleep(max(_API_MIN_INTERVAL_SEC, 1.5))
                 continue
-            if r.status_code != 200:
+            if status != 200:
                 return None
-            payload = r.json()
-            return payload if isinstance(payload, dict) else None
+            return _parse_json_obj(r)
         except Exception:
             return None
     return None
