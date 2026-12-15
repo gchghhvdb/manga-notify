@@ -50,6 +50,17 @@ def get_adapter(url):
     return generic
 
 
+def fetch_latest_for_url(series, requests_mod=None, timeout=30):
+    url = series.get("url") if isinstance(series, dict) else ""
+    adapter = get_adapter(url)
+    if adapter in (generic, rss_feeds, naver):
+        return None
+    fn = getattr(adapter, "fetch_latest", None)
+    if callable(fn):
+        return fn(series, requests_mod=requests_mod, timeout=timeout)
+    return None
+
+
 def parse_chapters_for_url(html, base_url, free_only=True, series_title="", allow_status=False):
     adapter = get_adapter(base_url)
     fn = getattr(adapter, "parse_chapters", None)
@@ -93,6 +104,7 @@ __all__ = [
     "rss_feeds",
     "naver",
     "get_adapter",
+    "fetch_latest_for_url",
     "parse_chapters_for_url",
     "extract_images_for_url",
     "build_chapter_url_for_url",
