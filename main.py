@@ -18,6 +18,7 @@ if _REPO_DIR not in sys.path:
 from sites.common import extract_json_chapter_locks as _site_extract_json_locks
 from sites import (
     build_chapter_url_for_url,
+    fetch_latest_for_url,
     get_adapter,
     naver as naver_site,
     parse_chapters_for_url,
@@ -917,7 +918,7 @@ def _count_reader_images(soup):
     return count
 
 
-def verify_chapter_free(url, series_title="", series_url=""):
+def verify_chapter_free(url, series_title="", series_url="", chapter_id=None, api_verified=False):
     """Live pre-broadcast check for a newly detected chapter URL.
     Returns 'free', 'locked', or 'unknown' (never blocks on Cloudflare or transient errors).
     """
@@ -925,6 +926,17 @@ def verify_chapter_free(url, series_title="", series_url=""):
         return "unknown"
     parsed = urlparse(url)
     if "naver.com" in parsed.netloc.lower():
+        return "free"
+    adapter = get_adapter(url)
+    adapter_verify = getattr(adapter, "verify_chapter_free", None)
+    if callable(adapter_verify):
+        try:
+            verdict = adapter_verify(url, chapter_id=chapter_id, requests_mod=requests, timeout=25)
+            if verdict in ("free", "locked"):
+                return verdict
+        except Exception:
+            pass
+    if api_verified:
         return "free"
     if PAYWALL_URL_RE.search(parsed.path or ""):
         return "locked"
@@ -1055,6 +1067,10 @@ def m_html(series):
 def m_naver(series):
     return naver_site.fetch_latest(series, requests_mod=requests, timeout=30)
 
+
+def m_site_api(series):
+    return fetch_latest_for_url(series, requests_mod=requests, timeout=30)
+
 def m_madara(series):
     from curl_cffi import requests as creq
     base = series["url"].rstrip("/")
@@ -1127,6 +1143,7 @@ def m_browser(series, page):
 CHEAP_METHODS = [
     ("rss", m_rss),
     ("naver", m_naver),
+    ("api", m_site_api),
     ("html", m_html),
     ("madara", m_madara),
     ("rss_guess", m_rss_guess),
@@ -1143,6 +1160,10 @@ def try_cheap(series):
         order = [(known, METHOD_MAP[known])] + [x for x in order if x[0] != known]
     elif "rss" not in series["url"].lower() and "feed" not in series["url"].lower():
         order = [x for x in order if x[0] != "rss"] + [("rss", m_rss)]
+
+    adapter = get_adapter(series.get("url", ""))
+    if adapter not in (naver_site, rss_site) and callable(getattr(adapter, "fetch_latest", None)):
+        order = [("api", m_site_api)] + [x for x in order if x[0] != "api"]
 
     errors = []
     for name, func in order:
@@ -1179,7 +1200,11 @@ def apply_result(state, key, series, result, method, report, series_updates, dea
     if series.get("last_chapter") is None:
         if series.get("free_only", True) and result.get("url") and result["url"] != series.get("url"):
             seed_verdict = verify_chapter_free(
-                result["url"], series_title=title, series_url=series.get("url", "")
+                result["url"],
+                series_title=title,
+                series_url=series.get("url", ""),
+                chapter_id=result.get("_chapter_id"),
+                api_verified=bool(result.get("_api_verified")),
             )
             if seed_verdict == "locked":
                 series["last_locked_chapter"] = result["chapter"]
@@ -1215,7 +1240,11 @@ def apply_result(state, key, series, result, method, report, series_updates, dea
     if result["chapter"] != series["last_chapter"]:
         if series.get("free_only", True) and result.get("url") and result["url"] != series.get("url"):
             verdict = verify_chapter_free(
-                result["url"], series_title=title, series_url=series.get("url", "")
+                result["url"],
+                series_title=title,
+                series_url=series.get("url", ""),
+                chapter_id=result.get("_chapter_id"),
+                api_verified=bool(result.get("_api_verified")),
             )
             if verdict == "locked":
                 prev_locked = series.get("last_locked_chapter")
