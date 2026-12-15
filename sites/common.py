@@ -173,7 +173,7 @@ DEFAULT_LIST_SELECTORS = (
 JSON_OBJ_RE = re.compile(r"\{[^{}]{10,1600}\}")
 JSON_CHAPTER_DOMAIN_RE = re.compile(
     r'"(?:chapter|chapter_number|chapterNumber|chap_num|chapNum|chapter_no|episode_number|'
-    r'is_locked|isLocked|is_paid|isPaid|is_premium|isPremium|is_free|isFree|coin_locked|coinLocked|'
+    r'is_locked|isLocked|is_time_locked|isTimeLocked|isLockedByCoins|isPermanentlyLocked|is_paid|isPaid|is_premium|isPremium|is_free|isFree|coin_locked|coinLocked|'
     r'coin_price|coinPrice|unlock_at|unlockAt|free_at|freeAt|public_at|publicAt|'
     r'free_release_at|freeReleaseAt|early_access_until|earlyAccessUntil|published_at|'
     r'series_id|seriesId|comic_id|comicId|manga_id|mangaId)"\s*:',
@@ -187,7 +187,7 @@ JSON_TITLE_NUM_RE = re.compile(
     re.I,
 )
 JSON_LOCK_BOOL_RE = re.compile(
-    r'"(?:is_locked|locked|isLocked|is_paid|paid|isPaid|is_premium|premium|isPremium|'
+    r'"(?:is_locked|locked|isLocked|is_time_locked|isTimeLocked|isLockedByCoins|isPermanentlyLocked|is_paid|paid|isPaid|is_premium|premium|isPremium|'
     r'coin_locked|coinLocked|early_access|earlyAccess|vip_only|vipOnly|requires_coins|need_coin)"'
     r'\s*:\s*(?:true|1|"true"|"1")(?=\s*[,}])',
     re.I,
