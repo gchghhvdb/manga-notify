@@ -3,8 +3,14 @@
 Uses Mihon HeanCms JSON API (/series/{slug}, /chapter/query, /chapter/{series}/{slug})
 for accurate free/paid filtering, and falls back to SSR/Browser parsing with bare-coin
 price detection and sibling "Free"-badge contrast if the API is unavailable or blocked.
+
+Optional proxy support:
+Set environment variable `LUACOMIC_PROXY` (e.g. `http://user:pass@host:port` or
+`socks5h://user:pass@host:port`) to route ONLY LuaComic API calls through a proxy.
 """
 from datetime import datetime, timezone
+import json
+import os
 import re
 import time
 from urllib.parse import quote, unquote, urlparse
@@ -42,6 +48,15 @@ _API_HEADERS_BASE = {
     "Sec-Fetch-Mode": "cors",
     "Sec-Fetch-Site": "same-site",
 }
+
+
+def _get_proxy_dict():
+    raw = (os.environ.get("LUACOMIC_PROXY") or "").strip()
+    if not raw:
+        return None
+    if "://" not in raw:
+        raw = f"http://{raw}"
+    return {"http": raw, "https": raw}
 
 
 def _api_and_site_bases(url):
@@ -115,7 +130,7 @@ def _parse_timestamp(val):
             return None
     if s.endswith("Z"):
         s = s[:-1] + "+00:00"
-    s = re.sub(r"(\.\d{6})\d+", r"\1", s)
+    s = re.sub(r"(\.\d{6})\d+", r" ", s)
     try:
         dt = datetime.fromisoformat(s)
         if dt.tzinfo is None:
@@ -205,6 +220,7 @@ def _api_get_json(api_url, site_base, requests_mod=None, timeout=30):
     headers = dict(_API_HEADERS_BASE)
     headers["Origin"] = site_base
     headers["Referer"] = f"{site_base}/"
+    proxies = _get_proxy_dict()
 
     try:
         from curl_cffi import requests as creq
@@ -215,12 +231,15 @@ def _api_get_json(api_url, site_base, requests_mod=None, timeout=30):
         session_cls = getattr(creq, "Session", None)
         for fp in ("chrome131", "chrome124", "safari17_0"):
             _throttle_api()
+            req_kwargs = {"headers": headers, "timeout": timeout}
+            if proxies:
+                req_kwargs["proxies"] = proxies
             try:
                 if callable(session_cls):
                     with session_cls(impersonate=fp) as s:
-                        r = s.get(api_url, headers=headers, timeout=timeout)
+                        r = s.get(api_url, **req_kwargs)
                 else:
-                    r = creq.get(api_url, headers=headers, impersonate=fp, timeout=timeout)
+                    r = creq.get(api_url, impersonate=fp, **req_kwargs)
             except Exception:
                 continue
             status = getattr(r, "status_code", 0)
@@ -239,8 +258,11 @@ def _api_get_json(api_url, site_base, requests_mod=None, timeout=30):
         return None
     for attempt in range(2):
         _throttle_api()
+        req_kwargs = {"headers": headers, "timeout": timeout}
+        if proxies:
+            req_kwargs["proxies"] = proxies
         try:
-            r = requests_mod.get(api_url, headers=headers, timeout=timeout)
+            r = requests_mod.get(api_url, **req_kwargs)
             status = getattr(r, "status_code", 0)
             if status == 429 and attempt == 0:
                 time.sleep(max(_API_MIN_INTERVAL_SEC, 1.5))
