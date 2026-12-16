@@ -1347,13 +1347,40 @@ def fetch_browser_on_page(page, url):
         for _ in range(90):
             info = page.evaluate(
                 """() => {
+                    const vh = window.innerHeight || 768;
+                    const docEl = document.scrollingElement || document.documentElement || document.body;
+                    let bestEl = null;
+                    let bestOverflow = Math.max(0, (docEl ? docEl.scrollHeight : 0) - vh);
+
+                    const candidates = document.querySelectorAll('main, section, div');
+                    for (const el of candidates) {
+                        const sh = el.scrollHeight || 0;
+                        const ch = el.clientHeight || 0;
+                        if (sh <= ch + 300 || ch < 300) continue;
+                        const st = getComputedStyle(el);
+                        if (st.overflowY !== 'auto' && st.overflowY !== 'scroll') continue;
+                        const rect = el.getBoundingClientRect();
+                        if (rect.width < 320 || rect.height < 300) continue;
+                        if ((sh - ch) > bestOverflow + 200) {
+                            bestOverflow = sh - ch;
+                            bestEl = el;
+                        }
+                    }
+
+                    if (bestEl) {
+                        bestEl.scrollTop += Math.max(1200, Math.floor(vh * 1.2));
+                        const sy = Math.round(bestEl.scrollTop);
+                        const sh = Math.round(bestEl.scrollHeight);
+                        const ch = Math.round(bestEl.clientHeight);
+                        return { sh, atBottom: (sy + ch) >= (sh - 200), mode: 'container' };
+                    }
                     window.scrollBy(0, 2600);
                     const sh = Math.max(
                         document.body ? document.body.scrollHeight : 0,
                         document.documentElement ? document.documentElement.scrollHeight : 0
                     );
                     const atBottom = (window.scrollY + window.innerHeight) >= (sh - 200);
-                    return { sh, atBottom };
+                    return { sh, atBottom, mode: 'window' };
                 }"""
             )
             page.wait_for_timeout(350)
