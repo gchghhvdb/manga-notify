@@ -13,7 +13,7 @@ import json
 import os
 import re
 import time
-from urllib.parse import quote, unquote, urlparse
+from urllib.parse import quote, unquote, urljoin, urlparse
 
 from .common import (
     BARE_NUM_RE,
@@ -424,3 +424,52 @@ def extract_images(html, base_url):
 
 def build_chapter_url(base_url, ch_num):
     return build_slug_chapter_url(base_url, ch_num, sep="-")
+def fetch_images(chapter_url, requests_mod=None, timeout=30):
+    """Fetch chapter page URLs via Lua Comic / HeanCMS API (/chapter/{series}/{chapter}).
+
+    Automatically routes through `LUACOMIC_PROXY` when configured.
+    Returns `{"_locked": True}` if paywalled, or a list of absolute image URLs.
+    """
+    api_base, site_base = _api_and_site_bases(chapter_url)
+    series_slug, ch_slug = _extract_chapter_path_parts(chapter_url)
+    if not api_base or not site_base or not series_slug or not ch_slug:
+        return []
+
+    ep = f"{api_base}/chapter/{quote(series_slug, safe='')}/{quote(ch_slug, safe='')}"
+    data = _api_get_json(ep, site_base, requests_mod=requests_mod, timeout=timeout)
+    if not isinstance(data, dict):
+        return []
+
+    paywall = _is_truthy_flag(data.get("paywall"))
+    chapter_obj = data.get("chapter") if isinstance(data.get("chapter"), dict) else {}
+    chapter_data = chapter_obj.get("chapter_data") if isinstance(chapter_obj.get("chapter_data"), dict) else {}
+    raw_images = chapter_data.get("images") if isinstance(chapter_data, dict) else None
+
+    if paywall and not (isinstance(raw_images, list) and len(raw_images) > 0):
+        print(f"[luacomic-api] chapter {series_slug}/{ch_slug} is locked (paywall=True).")
+        return {"_locked": True}
+
+    if not isinstance(raw_images, list) or not raw_images:
+        return []
+
+    urls = []
+    seen = set()
+    for item in raw_images:
+        if isinstance(item, dict):
+            raw_u = str(item.get("url") or item.get("src") or item.get("image") or "").strip()
+        else:
+            raw_u = str(item or "").strip()
+        if not raw_u:
+            continue
+        if raw_u.startswith("//"):
+            full_u = f"https:{raw_u}"
+        elif raw_u.startswith("http://") or raw_u.startswith("https://"):
+            full_u = raw_u
+        else:
+            full_u = urljoin(f"{api_base}/", raw_u.lstrip("/"))
+        if full_u.startswith("http") and full_u not in seen:
+            seen.add(full_u)
+            urls.append(full_u)
+
+    print(f"[luacomic-api] {series_slug}/{ch_slug}: fetched {len(urls)} page URLs via HeanCMS API.")
+    return urls
