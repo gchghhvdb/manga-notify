@@ -4141,14 +4141,30 @@ def smart_run_browser(url):
                     or (
                         not c.get("in_link")
                         and not is_bad_image_url(c.get("url") or "")
+                        and not any(tok in (c.get("container") or "").lower() for tok in ("comment", "disqus", "footer", "header", "nav", "sidebar", "aside"))
                         and (c.get("w", 0) >= 400 or c.get("source") in ("ts_reader", "json_pages", "script_array", "script_json", "script_cluster", "api_json"))
                     )
                 ]
                 if len(wide_dom) >= 2:
+                    # Prefer grouping by DOM reader container (handles multi-CDN sites like Comix where pages span multiple hosts)
+                    ctx_groups = {}
+                    for c in wide_dom:
+                        if c.get("kind") == "img":
+                            ctx = (c.get("container") or "").strip()
+                            if ctx and ctx not in ("network_sniffer", "api_json", "script_cluster", "script_sibling", "script_json", "script_array", "ts_reader"):
+                                ctx_groups.setdefault(ctx, []).append(c)
+                    best_ctx_group = max(ctx_groups.values(), key=len) if ctx_groups else []
+
                     img_urls_only = [c["url"] for c in wide_dom if c.get("kind") == "img"]
-                    if len(img_urls_only) >= 2:
-                        best_set = set(pick_best_cluster(img_urls_only))
+                    best_url_cluster = pick_best_cluster(img_urls_only) if len(img_urls_only) >= 2 else []
+
+                    if len(best_ctx_group) >= max(2, len(best_url_cluster)):
+                        selected = best_ctx_group
+                        print(f"[smart-fallback] selected {len(selected)} pages by DOM container.")
+                    elif len(best_url_cluster) >= 2:
+                        best_set = set(best_url_cluster)
                         selected = [c for c in wide_dom if c.get("kind") == "canvas" or c["url"] in best_set]
+                        print(f"[smart-fallback] selected {len(selected)} pages by URL cluster.")
                     else:
                         selected = wide_dom
                 else:
