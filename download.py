@@ -2507,9 +2507,8 @@ def run_batch(use_browser, is_stitch, target_width, target_height):
 # ============================================================================
 
 PREFERRED_GEMINI_MODELS = (
-    "gemini-2.5-flash",
-    "gemini-flash-latest",
     "gemini-3-flash-preview",
+    "gemini-flash-latest",
     "gemini-2.5-flash-lite",
     "gemini-flash-lite-latest",
 )
@@ -3797,7 +3796,7 @@ def _smart_collect_rendered_candidates(page, captured):
                 });
             });
 
-            out.sort((a, b) => (a.y || 0) - (b.y || 0));
+            out.sort((a, b) => (a.dom_idx ?? 0) - (b.dom_idx ?? 0));
             return out;
         }"""
     )
@@ -3955,7 +3954,7 @@ def smart_run_browser(url):
             cur_url = page.url or url
             page_title = page.title() or ""
             rendered_cands = list(cand_map.values())
-            rendered_cands.sort(key=lambda c: (c.get("y") or 0, c.get("dom_idx", 0)))
+            rendered_cands.sort(key=lambda c: (c.get("dom_idx", 10**9) if c.get("dom_idx", -1) >= 0 else 10**9, c.get("y") or 0))
 
             # AI-assisted interaction if page looks blocked by an age gate / overlay / mode button
             if len(rendered_cands) < 2 and cf_passed and GEMINI_API_KEY:
@@ -3974,7 +3973,7 @@ def smart_run_browser(url):
                         cur_url = page.url or cur_url
                         page_title = page.title() or page_title
                         rendered_cands = list(cand_map.values())
-                        rendered_cands.sort(key=lambda c: (c.get("y") or 0, c.get("dom_idx", 0)))
+                        rendered_cands.sort(key=lambda c: (c.get("dom_idx", 10**9) if c.get("dom_idx", -1) >= 0 else 10**9, c.get("y") or 0))
                         report["note_fa"] = f"تعامل هوشمند انجام شد ({reason[:60]})"
                     except Exception as ce:
                         print(f"[smart-ai] click failed: {ce}")
