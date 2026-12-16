@@ -265,7 +265,7 @@ def _http_get(url, headers, requests_mod=None, timeout=25):
         creq = None
 
     if creq is not None:
-        for fp in ("chrome131", "chrome124"):
+        for fp in ("chrome131", "chrome124", "safari17_0"):
             _throttle_api()
             try:
                 r = creq.get(url, headers=headers, impersonate=fp, timeout=timeout)
@@ -335,12 +335,15 @@ def _get_site_key(origin, requests_mod=None, timeout=25, force_refresh=False):
     }
     home_resp = _http_get(f"{origin}/", doc_headers, requests_mod=requests_mod, timeout=timeout)
     if home_resp is None or getattr(home_resp, "status_code", 0) != 200:
+        print(f"[comix-api] home failed: status={getattr(home_resp, 'status_code', None)}")
         return None
     if _WAF_CHALLENGE_PATH in str(getattr(home_resp, "url", "") or ""):
+        print("[comix-api] home hit /@waf/challenge")
         return None
 
     m_main = _MAIN_SCRIPT_RE.search(getattr(home_resp, "text", "") or "")
     if not m_main:
+        print("[comix-api] main-*.js not found in home HTML")
         return None
     main_url = urljoin(f"{origin}/", m_main.group(1))
 
@@ -364,6 +367,9 @@ def _get_site_key(origin, requests_mod=None, timeout=25, force_refresh=False):
     key = _eval_secure_js_with_node(getattr(sec_resp, "text", "") or "")
     if key is not None:
         _SITE_KEY_CACHE[host] = (key, time.monotonic())
+        print(f"[comix-api] extracted site key kid={key.kid} for {host}")
+    else:
+        print("[comix-api] failed to evaluate secure-*.js with Node.js")
     return key
 
 
@@ -768,4 +774,5 @@ def fetch_images(chapter_url, requests_mod=None, timeout=30):
             seen.add(full_u)
             urls.append(full_u)
 
+    print(f"[comix-api] chapter {chapter_id}: fetched {len(urls)} page URLs")
     return urls
