@@ -675,3 +675,97 @@ def extract_images(html, base_url):
 def build_chapter_url(base_url, ch_num):
     # Each Comix chapter upload carries a unique numeric upload_id (e.g. 12007497-chapter-22).
     return None
+def _extract_chapter_id(chapter_url):
+    path = unquote(html_lib.unescape(urlparse(str(chapter_url or "")).path or ""))
+    pm = _CHAPTER_PATH_RE.search(path)
+    if pm:
+        return pm.group(2)
+    segs = [s for s in path.split("/") if s]
+    if segs:
+        last = segs[-1]
+        if "-chapter-" in last.lower():
+            cid = last.lower().split("-chapter-", 1)[0]
+            if cid.isdigit():
+                return cid
+        if last.isdigit():
+            return last
+    return ""
+
+
+def fetch_images(chapter_url, requests_mod=None, timeout=30):
+    """Fetch chapter page URLs via signed & decrypted Comix /api/v1/chapters/<id> (Mihon Comix.kt getPageList)."""
+    ch_url = str(chapter_url or "").strip()
+    parsed = urlparse(ch_url)
+    chapter_id = _extract_chapter_id(ch_url)
+    if not chapter_id or not parsed.scheme or not parsed.netloc:
+        return []
+
+    origin = f"{parsed.scheme}://{parsed.netloc}"
+    api_url = f"{origin}/api/v1/chapters/{quote(chapter_id, safe='')}?v=0&w=0"
+    api_headers = {
+        "Accept": "application/json",
+        "Accept-Language": "en-US,en;q=0.9",
+        "X-Requested-With": "XMLHttpRequest",
+        "X-Rt": "0",
+        "Referer": ch_url,
+    }
+
+    payload = None
+    for attempt in range(2):
+        key = _get_site_key(origin, requests_mod=requests_mod, timeout=timeout, force_refresh=(attempt > 0))
+        if key is None:
+            return []
+        signed_url = f"{api_url}&_={quote(key.sign(api_url), safe='~-_')}"
+        resp = _http_get(signed_url, api_headers, requests_mod=requests_mod, timeout=timeout)
+        if resp is None:
+            return []
+        status = getattr(resp, "status_code", 0)
+        if status == 200:
+            try:
+                enc_hdr = ""
+                hdrs = getattr(resp, "headers", None) or {}
+                for k, v in hdrs.items():
+                    if str(k).lower() == "x-enc":
+                        enc_hdr = str(v).strip()
+                        break
+                if enc_hdr == _ENCRYPTED_BODY_VERSION:
+                    raw_bytes = getattr(resp, "content", b"")
+                    payload = json.loads(key.decrypt(raw_bytes))
+                else:
+                    payload = resp.json()
+                break
+            except Exception:
+                return []
+
+        try:
+            err_body = resp.json()
+            code_val = str((err_body or {}).get("code") or "")
+            if code_val in ("key_retired", "invalid_token") and attempt == 0:
+                _SITE_KEY_CACHE.pop(parsed.netloc.lower(), None)
+                continue
+        except Exception:
+            pass
+        return []
+
+    if not isinstance(payload, dict):
+        return []
+    result = payload.get("result")
+    pages = result.get("pages") if isinstance(result, dict) else None
+    items = pages.get("items") if isinstance(pages, dict) else None
+    if not isinstance(items, list) or not items:
+        return []
+
+    urls = []
+    seen = set()
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        raw_u = str(item.get("url") or "").strip()
+        if not raw_u:
+            continue
+        full_u = urljoin(f"{origin}/", raw_u)
+        if full_u.startswith("http") and full_u not in seen:
+            seen.add(full_u)
+            urls.append(full_u)
+
+    return urls
