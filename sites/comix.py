@@ -118,13 +118,26 @@ _LAST_API_CALL_MONO = 0.0
 
 _NODE_KEY_RUNNER = (
     "import fs from 'node:fs';\n"
+    "const origin = process.argv[1] || 'https://comix.li';\n"
+    "const u = new URL(origin);\n"
+    "const noop = () => {};\n"
+    "const mkStorage = () => { const m = new Map(); return { getItem: k => m.get(k) ?? null, setItem: (k,v) => m.set(k, String(v)), removeItem: k => m.delete(k), clear: () => m.clear() }; };\n"
     "globalThis.window = globalThis;\n"
     "globalThis.self = globalThis;\n"
-    "globalThis.document = { createElement: () => ({}), currentScript: null };\n"
-    "globalThis.navigator = { userAgent: 'Mozilla/5.0' };\n"
-    "const modCode = fs.readFileSync(0, 'utf8');\n"
-    "const dataUrl = 'data:text/javascript;base64,' + Buffer.from(modCode, 'utf8').toString('base64');\n"
-    "import(dataUrl).then(() => {\n"
+    "globalThis.top = globalThis;\n"
+    "globalThis.parent = globalThis;\n"
+    "globalThis.location = { href: u.href, origin: u.origin, protocol: u.protocol, host: u.host, hostname: u.hostname, pathname: '/', search: '', hash: '' };\n"
+    "globalThis.document = { createElement: () => ({ style: {}, setAttribute: noop, appendChild: noop }), querySelector: () => null, querySelectorAll: () => [], getElementsByTagName: () => [], head: { appendChild: noop }, body: { appendChild: noop }, cookie: '', domain: u.hostname, referrer: u.href, currentScript: null, addEventListener: noop, removeEventListener: noop };\n"
+    "if (!globalThis.navigator) globalThis.navigator = { userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36', language: 'en-US', languages: ['en-US', 'en'], platform: 'Win32' };\n"
+    "globalThis.localStorage = mkStorage();\n"
+    "globalThis.sessionStorage = mkStorage();\n"
+    "globalThis.screen = { width: 1920, height: 1080, availWidth: 1920, availHeight: 1040, colorDepth: 24 };\n"
+    "globalThis.history = { pushState: noop, replaceState: noop };\n"
+    "globalThis.addEventListener = noop;\n"
+    "globalThis.removeEventListener = noop;\n"
+    "globalThis.matchMedia = () => ({ matches: false, addListener: noop, removeListener: noop });\n"
+    "globalThis.requestAnimationFrame = fn => setTimeout(fn, 16);\n"
+    "function findKey() {\n"
     "  for (const name of Object.getOwnPropertyNames(globalThis)) {\n"
     "    let holder;\n"
     "    try { holder = globalThis[name]; } catch (e) { continue; }\n"
@@ -136,14 +149,23 @@ _NODE_KEY_RUNNER = (
     "      try { value = holder[key]; } catch (e) { continue; }\n"
     "      if (!value || typeof value !== 'object' || typeof value.kid !== 'string' || typeof value.material !== 'function') continue;\n"
     "      const material = value.material();\n"
-    "      if (material && material.length === 1088) {\n"
-    "        process.stdout.write(value.kid + ',' + Array.from(material).join(','));\n"
-    "        process.exit(0);\n"
-    "      }\n"
+    "      if (material && material.length === 1088) return value.kid + ',' + Array.from(material).join(',');\n"
     "    }\n"
     "  }\n"
-    "  process.exit(2);\n"
-    "}).catch(() => process.exit(3));\n"
+    "  return null;\n"
+    "}\n"
+    "const modCode = fs.readFileSync(0, 'utf8');\n"
+    "const dataUrl = 'data:text/javascript;base64,' + Buffer.from(modCode, 'utf8').toString('base64');\n"
+    "import(dataUrl).then(() => {\n"
+    "  const start = Date.now();\n"
+    "  const tick = () => {\n"
+    "    const res = findKey();\n"
+    "    if (res) { process.stdout.write(res); process.exit(0); }\n"
+    "    if (Date.now() - start > 5000) { console.error('key_not_found_after_poll'); process.exit(2); }\n"
+    "    setTimeout(tick, 100);\n"
+    "  };\n"
+    "  tick();\n"
+    "}).catch(err => { console.error(String(err && err.stack || err)); process.exit(3); });\n"
 )
 
 
@@ -286,24 +308,28 @@ def _http_get(url, headers, requests_mod=None, timeout=25):
         return None
 
 
-def _eval_secure_js_with_node(js_source):
+def _eval_secure_js_with_node(js_source, origin="https://comix.li"):
     """Evaluate Comix secure-*.js ES module using Node.js to extract (kid, 1088-byte material)."""
     node_bin = shutil.which("node")
     if not node_bin or not js_source:
+        print(f"[comix-api] node_bin={node_bin}")
         return None
 
     try:
         proc = subprocess.run(
-            [node_bin, "--input-type=module", "-e", _NODE_KEY_RUNNER],
+            [node_bin, "--input-type=module", "-e", _NODE_KEY_RUNNER, origin],
             input=js_source.encode("utf-8"),
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             timeout=15,
             check=False,
         )
-    except Exception:
+    except Exception as e:
+        print(f"[comix-api] node run error: {e}")
         return None
     if proc.returncode != 0:
+        err_msg = proc.stderr.decode("utf-8", errors="ignore").strip().replace("\n", " | ")
+        print(f"[comix-api] node rc={proc.returncode} err={err_msg[:260]}")
         return None
     out = proc.stdout.decode("utf-8", errors="ignore").strip()
     if not out or "," not in out:
@@ -364,7 +390,7 @@ def _get_site_key(origin, requests_mod=None, timeout=25, force_refresh=False):
     if sec_resp is None or getattr(sec_resp, "status_code", 0) != 200:
         return None
 
-    key = _eval_secure_js_with_node(getattr(sec_resp, "text", "") or "")
+    key = _eval_secure_js_with_node(getattr(sec_resp, "text", "") or "", origin=origin)
     if key is not None:
         _SITE_KEY_CACHE[host] = (key, time.monotonic())
         print(f"[comix-api] extracted site key kid={key.kid} for {host}")
