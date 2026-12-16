@@ -166,7 +166,7 @@ _NODE_KEY_RUNNER = (
     "try {\n"
     "  const sb = makeSandbox();\n"
     "  const ctx = vm.createContext(sb);\n"
-    "  const cleanCode = modCode.replace(/^\s*export\s+(?:default\s+|\{[^}]*\}\s*;?)/gm, '');\n"
+    "  const cleanCode = modCode.replace(/^\\s*export\\s+(?:default\\s+|\\{[^}]*\\}\\s*;?)/gm, '');\n"
     "  vm.runInContext(cleanCode, ctx, { filename: 'secure.js', timeout: 5000 });\n"
     "  const start = Date.now();\n"
     "  const tick = () => {\n"
@@ -916,10 +916,11 @@ def _parse_site_key_csv(csv_str):
 
 
 def fetch_images_with_browser(chapter_url, page, clear_cf_fn=None, timeout=30):
-    """Mihon-exact Comix flow inside Camoufox:
-    1. Load Comix homepage in real browser (clears WAF/CF if present) and poll globalThis for the 1088-byte key.
-    2. Sign /api/v1/chapters/<id>?v=0&w=0 and fetch via browser context (carrying cookies/WAF pass).
-    3. Decrypt x-enc: 3 response and return exact page URLs with #alt=host1,host2 metadata.
+    """Mihon-exact Comix flow inside Camoufox (SiteKeys.kt + SecureKey.kt + Comix.kt):
+    1. Load Comix homepage in real browser (clears WAF/CF if present) and extract main-*.js -> secure-*.js.
+    2. Execute secure-*.js directly as <script type="module"> on an origin-scoped page (exact SecureKey.kt loadData)
+       and poll globalThis for the 1088-byte key material.
+    3. Sign /api/v1/chapters/<id>?v=0&w=0, fetch via browser context, decrypt x-enc: 3, and return page URLs + #alt= hosts.
     """
     ch_url = str(chapter_url or "").strip()
     parsed = urlparse(ch_url)
@@ -939,19 +940,76 @@ def fetch_images_with_browser(chapter_url, page, clear_cf_fn=None, timeout=30):
             pass
 
     key = None
-    for _ in range(25):
-        try:
-            raw_csv = page.evaluate(_FIND_KEY_JS)
-        except Exception:
-            raw_csv = None
-        key = _parse_site_key_csv(raw_csv)
-        if key is not None:
-            print(f"[comix-mihon] extracted site key in Camoufox: kid={key.kid}")
-            break
-        page.wait_for_timeout(400)
+    try:
+        key = _parse_site_key_csv(page.evaluate(_FIND_KEY_JS))
+    except Exception:
+        key = None
 
     if key is None:
-        print("[comix-mihon] key not found in Camoufox globalThis.")
+        home_html = ""
+        try:
+            home_html = page.content() or ""
+        except Exception:
+            pass
+        m_main = _MAIN_SCRIPT_RE.search(home_html)
+        if not m_main:
+            print("[comix-mihon] main-*.js not found in homepage HTML.")
+            return [], {}
+        main_url = urljoin(f"{origin}/", m_main.group(1))
+        js_headers = {"Accept": "*/*", "Referer": f"{origin}/"}
+
+        try:
+            main_resp = page.context.request.get(main_url, headers=js_headers, timeout=25000)
+            main_text = main_resp.text() if main_resp.status == 200 else ""
+        except Exception as e:
+            print(f"[comix-mihon] main-*.js fetch error: {e}")
+            main_text = ""
+
+        m_sec = _SECURE_IMPORT_RE.search(main_text)
+        if not m_sec:
+            print("[comix-mihon] secure-*.js import not found in main-*.js.")
+            return [], {}
+        sec_url = urljoin(main_url, m_sec.group(1))
+
+        try:
+            sec_resp = page.context.request.get(sec_url, headers=js_headers, timeout=25000)
+            sec_source = sec_resp.text() if sec_resp.status == 200 else ""
+        except Exception as e:
+            print(f"[comix-mihon] secure-*.js fetch error: {e}")
+            sec_source = ""
+
+        if not sec_source:
+            print("[comix-mihon] empty secure-*.js source.")
+            return [], {}
+
+        # Exact SecureKey.kt behavior: serve <script type="module">sec_source</script> at origin
+        key_page_url = f"{origin}/__comix_secure_key__"
+        html_doc = f"<!doctype html><html><head><meta charset='utf-8'></head><body><script type='module'>{sec_source}</script></body></html>"
+
+        def _serve_key_page(route):
+            route.fulfill(status=200, content_type="text/html; charset=utf-8", body=html_doc)
+
+        page.route(key_page_url, _serve_key_page)
+        try:
+            page.goto(key_page_url, wait_until="domcontentloaded", timeout=20000)
+            for _ in range(30):
+                try:
+                    raw_csv = page.evaluate(_FIND_KEY_JS)
+                except Exception:
+                    raw_csv = None
+                key = _parse_site_key_csv(raw_csv)
+                if key is not None:
+                    print(f"[comix-mihon] extracted site key in Camoufox: kid={key.kid}")
+                    break
+                page.wait_for_timeout(300)
+        finally:
+            try:
+                page.unroute(key_page_url, _serve_key_page)
+            except Exception:
+                pass
+
+    if key is None:
+        print("[comix-mihon] key not found after executing secure-*.js in Camoufox.")
         return [], {}
 
     api_url = f"{origin}/api/v1/chapters/{quote(chapter_id, safe='')}?v=0&w=0"
