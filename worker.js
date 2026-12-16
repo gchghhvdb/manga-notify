@@ -189,6 +189,7 @@ const BUTTON_MAP = {
   '📥 دانلود با لینک': '/testdlhelp',
   '🗑 مدیریت کش': '/cache',
   '👥 مدیریت اعضا': '/members',
+  '👑 مدیر': '/managers',
   '🔔 تنظیم اعلان‌ها': '/notify',
   '✏️ ویرایش کار': '/editwork',
   '📢 پیام همگانی': '/broadcast',
@@ -274,8 +275,11 @@ function adminMenuKeyboard(isOwner) {
       { text: '👥 مدیریت اعضا', style: 'primary' },
     ],
     folderNewsRow,
-    [{ text: '🏠 منوی اصلی' }],
   ];
+  if (showNews) {
+    rows.push([{ text: '👑 مدیر', style: 'primary' }]);
+  }
+  rows.push([{ text: '🏠 منوی اصلی' }]);
   return { keyboard: rows, resize_keyboard: true, is_persistent: false };
 }
 
@@ -5288,6 +5292,20 @@ async function processUpdate(update, env) {
       await saveState(env, st);
     }
     const view = buildMembersPage(st, 'auto', 1, env.ADMIN_CHAT_ID, isOwner);
+    await sendMessage(env, chatId, view.text, view.markup, 'HTML');
+    return;
+  }
+
+  if (command === '/managers') {
+    if (!isOwner) {
+      await sendMessage(env, chatId, 'فقط ادمین اصلی به این بخش دسترسی دارد.');
+      return;
+    }
+    const st = await loadState(env);
+    if (ensureAccessState(st, env.ADMIN_CHAT_ID)) {
+      await saveState(env, st);
+    }
+    const view = buildMembersPage(st, 'managers', 1, env.ADMIN_CHAT_ID, isOwner);
     await sendMessage(env, chatId, view.text, view.markup, 'HTML');
     return;
   }
