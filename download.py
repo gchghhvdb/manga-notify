@@ -236,6 +236,14 @@ def is_browser_required_url(url):
         return False
 
 
+def is_comix_ai_url(url):
+    try:
+        host = urlparse(str(url or "")).netloc.lower()
+        return any(tok in host for tok in ("comix.li", "comix.ws", "comix.st", "comix.to"))
+    except Exception:
+        return False
+
+
 def set_github_output(name, value):
     out_path = os.environ.get("GITHUB_OUTPUT")
     if out_path:
@@ -4768,8 +4776,11 @@ def main():
                 send_message(CHAT_ID, "❌ فایل اصلی بالای ۲۰ مگابایت است و لینک چپتر در کش ثبت نشده. لطفاً یک‌بار دیگر «دانلود چپتر» را بزن.")
             sys.exit(1)
 
-        if not use_browser and is_browser_required_url(CHAPTER_URL):
-            print("Site requires browser rendering; triggering browser fallback.")
+        if not use_browser and (is_browser_required_url(CHAPTER_URL) or is_comix_ai_url(CHAPTER_URL)):
+            if is_comix_ai_url(CHAPTER_URL):
+                print("[comix-ai] routing Comix download to AI browser engine for all users.")
+            else:
+                print("Site requires browser rendering; triggering browser fallback.")
             set_github_output("need_browser", "true")
             return
 
@@ -4779,7 +4790,14 @@ def main():
         browser_images = []
         expected_count = 0
 
-        if use_browser:
+        if use_browser and is_comix_ai_url(CHAPTER_URL):
+            print("[comix-ai] running AI browser downloader (available for all users)...")
+            smart_images, _, _, smart_report = smart_run_browser(CHAPTER_URL)
+            if GEMINI_API_KEY and len(smart_images) >= 2:
+                smart_images, _ = ai_vision_inspect_images(CHAPTER_URL, smart_images)
+            browser_images = merge_indexed_images(smart_images)
+            expected_count = int(smart_report.get("selected_count") or len(browser_images))
+        elif use_browser:
             html, img_urls, cookies, browser_images = fetch_browser_data(CHAPTER_URL)
         else:
             api_urls, api_locked = fetch_api_images(CHAPTER_URL)
