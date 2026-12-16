@@ -1646,6 +1646,129 @@ def download_hivetoon_images(img_urls, referer, cookies=None):
         session.close()
 
 
+def _comix_candidate_urls(raw_url):
+    """Expands a Comix page URL with `#alt=host1,host2` into [primary, alt1?r=1, alt2?r=2, ...]."""
+    s = str(raw_url or "").strip()
+    if "#alt=" not in s:
+        return [s.split("#", 1)[0]] if s else []
+    base_url, frag = s.split("#alt=", 1)
+    alts = [h.strip() for h in frag.split(",") if h.strip()]
+    out = [base_url]
+    parsed = urlparse(base_url)
+    for i, alt_host in enumerate(alts, start=1):
+        sep = "&" if parsed.query else "?"
+        alt_url = parsed._replace(netloc=alt_host).geturl() + f"{sep}r={i}"
+        out.append(alt_url)
+    return out
+
+
+def download_comix_images(img_urls, cookies=None):
+    """Mihon-exact Comix image downloader: no Referer header, altHosts (?r=1..N) fallback, optional proxy & wsrv rescue."""
+    if not img_urls:
+        return []
+    no_ref_headers = {
+        "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+    }
+    proxy_raw = os.environ.get("LUACOMIC_PROXY", "").strip()
+    proxies = {"http": proxy_raw, "https": proxy_raw} if proxy_raw.startswith(("http://", "https://", "socks")) and "?url=" not in proxy_raw else None
+
+    session = creq.Session(impersonate="chrome131")
+    if cookies:
+        session.cookies.update(cookies)
+
+    downloaded = []
+    try:
+        for idx, raw_url in enumerate(img_urls, start=1):
+            candidates = _comix_candidate_urls(raw_url)
+            content = None
+            ext = ".jpg"
+
+            for cand_u in candidates:
+                try:
+                    r = session.get(cand_u, headers=no_ref_headers, timeout=25)
+                    if r.status_code == 200 and _is_valid_image_bytes(r.content):
+                        ctype = (r.headers.get("content-type") or "").split(";")[0].strip().lower()
+                        content = r.content
+                        ext = _detect_image_ext(content, ctype, cand_u)
+                        break
+                except Exception:
+                    pass
+
+            if not content and proxy_raw:
+                primary_u = candidates[0] if candidates else raw_url.split("#", 1)[0]
+                try:
+                    if proxies:
+                        r = session.get(primary_u, headers=no_ref_headers, proxies=proxies, timeout=30)
+                    else:
+                        sep = "&" if "?" in proxy_raw else "?"
+                        r = session.get(f"{proxy_raw}{sep}url={quote(primary_u, safe='')}", headers=no_ref_headers, timeout=30)
+                    if r.status_code == 200 and _is_valid_image_bytes(r.content):
+                        ctype = (r.headers.get("content-type") or "").split(";")[0].strip().lower()
+                        content = r.content
+                        ext = _detect_image_ext(content, ctype, primary_u)
+                except Exception:
+                    pass
+
+            if not content and candidates:
+                primary_u = candidates[0]
+                try:
+                    r = session.get(f"https://wsrv.nl/?url={quote(primary_u, safe='')}&q=95", headers=no_ref_headers, timeout=25)
+                    if r.status_code == 200 and _is_valid_image_bytes(r.content):
+                        ctype = (r.headers.get("content-type") or "").split(";")[0].strip().lower()
+                        content = r.content
+                        ext = _detect_image_ext(content, ctype, primary_u)
+                except Exception:
+                    pass
+
+            if content:
+                downloaded.append((f"{idx:03d}{ext}", content))
+            elif idx <= 3:
+                print(f"[comix-dl] page {idx} failed across {len(candidates)} host(s).")
+        return downloaded
+    finally:
+        session.close()
+
+
+def fetch_comix_via_camoufox_api(url):
+    """Extracts Comix site key in Camoufox, fetches exact API page list, and downloads images without Referer."""
+    from camoufox.sync_api import Camoufox
+
+    comix_mod = getattr(_sites_pkg, "comix", None)
+    fn = getattr(comix_mod, "fetch_images_with_browser", None) if comix_mod else None
+    if not callable(fn):
+        return [], 0
+
+    use_headed = bool(os.environ.get("DISPLAY"))
+    camo_kwargs = {"headless": (False if use_headed else True), "geoip": True}
+    if use_headed:
+        camo_kwargs["humanize"] = True
+    try:
+        ctx_mgr = Camoufox(**camo_kwargs)
+    except TypeError:
+        camo_kwargs.pop("humanize", None)
+        ctx_mgr = Camoufox(**camo_kwargs)
+
+    img_urls = []
+    cookies = {}
+    with ctx_mgr as browser:
+        page = browser.new_page()
+        try:
+            img_urls, cookies = fn(url, page, clear_cf_fn=smart_clear_cloudflare, timeout=30)
+        finally:
+            try:
+                page.close()
+            except Exception:
+                pass
+
+    if len(img_urls) < 2:
+        return [], 0
+
+    images = download_comix_images(img_urls, cookies=cookies)
+    print(f"[comix-mihon] downloaded {len(images)}/{len(img_urls)} pages via Mihon API + no-Referer/altHosts.")
+    return images, len(img_urls)
+
+
 def _build_image_header_variants(referer):
     parsed_ref = urlparse(referer or "")
     base_accept = {
@@ -4791,12 +4914,21 @@ def main():
         expected_count = 0
 
         if use_browser and is_comix_ai_url(CHAPTER_URL):
-            print("[comix-ai] running AI browser downloader (available for all users)...")
-            smart_images, _, _, smart_report = smart_run_browser(CHAPTER_URL)
-            if GEMINI_API_KEY and len(smart_images) >= 2:
-                smart_images, _ = ai_vision_inspect_images(CHAPTER_URL, smart_images)
-            browser_images = merge_indexed_images(smart_images)
-            expected_count = int(smart_report.get("selected_count") or len(browser_images))
+            print("[comix-mihon] trying Mihon-style Camoufox key + API + no-Referer/altHosts...")
+            try:
+                mihon_images, mihon_expected = fetch_comix_via_camoufox_api(CHAPTER_URL)
+                if mihon_images and is_download_complete(len(mihon_images), mihon_expected):
+                    browser_images = merge_indexed_images(mihon_images)
+                    expected_count = mihon_expected
+            except Exception as e:
+                print(f"[comix-mihon] API flow failed ({e}); falling back to AI browser...")
+            if len(browser_images) < 2:
+                print("[comix-ai] falling back to AI browser downloader (available for all users)...")
+                smart_images, _, _, smart_report = smart_run_browser(CHAPTER_URL)
+                if GEMINI_API_KEY and len(smart_images) >= 2:
+                    smart_images, _ = ai_vision_inspect_images(CHAPTER_URL, smart_images)
+                browser_images = merge_indexed_images(smart_images)
+                expected_count = int(smart_report.get("selected_count") or len(browser_images))
         elif use_browser:
             html, img_urls, cookies, browser_images = fetch_browser_data(CHAPTER_URL)
         else:
