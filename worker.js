@@ -275,11 +275,8 @@ function adminMenuKeyboard(isOwner) {
       { text: '👥 مدیریت اعضا', style: 'primary' },
     ],
     folderNewsRow,
+    [{ text: '🏠 منوی اصلی' }],
   ];
-  if (showNews) {
-    rows.push([{ text: '👑 مدیر', style: 'primary' }]);
-  }
-  rows.push([{ text: '🏠 منوی اصلی' }]);
   return { keyboard: rows, resize_keyboard: true, is_persistent: false };
 }
 
