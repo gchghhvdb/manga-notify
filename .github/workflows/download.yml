@@ -79,6 +79,7 @@ jobs:
           GIST_ID: ${{ secrets.GIST_ID }}
           GIST_TOKEN: ${{ secrets.GIST_TOKEN }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          LUACOMIC_PROXY: ${{ secrets.LUACOMIC_PROXY }}
           CHAPTER_URL: ${{ inputs.chapter_url }}
           CHAT_ID: ${{ inputs.chat_id }}
           SERIES_TITLE: ${{ inputs.series_title }}
@@ -140,6 +141,7 @@ jobs:
           GIST_ID: ${{ secrets.GIST_ID }}
           GIST_TOKEN: ${{ secrets.GIST_TOKEN }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          LUACOMIC_PROXY: ${{ secrets.LUACOMIC_PROXY }}
           CHAPTER_URL: ${{ inputs.chapter_url }}
           CHAT_ID: ${{ inputs.chat_id }}
           SERIES_TITLE: ${{ inputs.series_title }}
