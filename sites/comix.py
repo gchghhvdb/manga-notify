@@ -815,3 +815,175 @@ def fetch_images(chapter_url, requests_mod=None, timeout=30):
 
     print(f"[comix-api] chapter {chapter_id}: fetched {len(urls)} page URLs")
     return urls
+_ALT_HOSTS_FRAGMENT = "alt="
+
+_FIND_KEY_JS = """() => {
+    for (const name of Object.getOwnPropertyNames(globalThis)) {
+        let holder;
+        try { holder = globalThis[name]; } catch (e) { continue; }
+        if (!holder || typeof holder !== 'object') continue;
+        const proto = Object.getPrototypeOf(holder);
+        if (proto !== null && proto !== Object.prototype) continue;
+        for (const key of Object.getOwnPropertyNames(holder)) {
+            let value;
+            try { value = holder[key]; } catch (e) { continue; }
+            if (!value || typeof value !== 'object' || typeof value.kid !== 'string' || typeof value.material !== 'function') continue;
+            const material = value.material();
+            if (material && material.length === 1088) return value.kid + ',' + Array.from(material).join(',');
+        }
+    }
+    return null;
+}"""
+
+
+def _build_alt_hosts(pages_obj, host, index):
+    """Exact Python port of Mihon Comix Dto.kt ChapterPages.altHosts()."""
+    if not host or "." not in host or not isinstance(pages_obj, dict):
+        return []
+    label, domain = host.split(".", 1)
+    alt = pages_obj.get("alt") if isinstance(pages_obj.get("alt"), list) else []
+    alt2 = pages_obj.get("alt2")
+    alt_node = pages_obj.get("alt_node")
+
+    domains = []
+    for d in (
+        domain,
+        (alt[index % len(alt)] if alt else None),
+        (str(alt2).strip() if alt2 is not None and not isinstance(alt2, (dict, list, bool)) else None),
+    ):
+        if d and str(d).strip() and str(d).strip() not in domains:
+            domains.append(str(d).strip())
+
+    labels = []
+    for l in (
+        label,
+        (str(alt_node).strip() if alt_node is not None and not isinstance(alt_node, (dict, list, bool)) else None),
+    ):
+        if l and str(l).strip() and str(l).strip() not in labels:
+            labels.append(str(l).strip())
+
+    out = []
+    for l in labels:
+        for d in domains:
+            cand = f"{l}.{d}"
+            if cand != host and cand not in out:
+                out.append(cand)
+    return out
+
+
+def _extract_pages_with_alt_hosts(payload, origin):
+    """Parses Comix /api/v1/chapters/<id> JSON into page URLs with Mihon #alt=host1,host2 fragments."""
+    if not isinstance(payload, dict):
+        return []
+    result = payload.get("result")
+    pages = result.get("pages") if isinstance(result, dict) else None
+    items = pages.get("items") if isinstance(pages, dict) else None
+    if not isinstance(items, list) or not items:
+        return []
+
+    urls = []
+    seen = set()
+    for idx, item in enumerate(items):
+        if not isinstance(item, dict):
+            continue
+        raw_u = str(item.get("url") or "").strip()
+        if not raw_u:
+            continue
+        full_u = urljoin(f"{origin}/", raw_u)
+        if not full_u.startswith("http") or full_u in seen:
+            continue
+        seen.add(full_u)
+        host = (urlparse(full_u).netloc or "").lower()
+        alt_hosts = _build_alt_hosts(pages, host, idx)
+        if alt_hosts:
+            full_u = f"{full_u.split('#', 1)[0]}#{_ALT_HOSTS_FRAGMENT}{','.join(alt_hosts)}"
+        urls.append(full_u)
+    return urls
+
+
+def _parse_site_key_csv(csv_str):
+    if not csv_str or "," not in str(csv_str):
+        return None
+    parts = str(csv_str).strip().split(",")
+    if len(parts) != 1 + 1088:
+        return None
+    try:
+        kid = parts[0]
+        material = bytes(int(x) & 0xFF for x in parts[1:])
+        return _SiteKey(kid, material)
+    except Exception:
+        return None
+
+
+def fetch_images_with_browser(chapter_url, page, clear_cf_fn=None, timeout=30):
+    """Mihon-exact Comix flow inside Camoufox:
+    1. Load Comix homepage in real browser (clears WAF/CF if present) and poll globalThis for the 1088-byte key.
+    2. Sign /api/v1/chapters/<id>?v=0&w=0 and fetch via browser context (carrying cookies/WAF pass).
+    3. Decrypt x-enc: 3 response and return exact page URLs with #alt=host1,host2 metadata.
+    """
+    ch_url = str(chapter_url or "").strip()
+    parsed = urlparse(ch_url)
+    chapter_id = _extract_chapter_id(ch_url)
+    if not chapter_id or not parsed.scheme or not parsed.netloc:
+        return [], {}
+
+    origin = f"{parsed.scheme}://{parsed.netloc}"
+    try:
+        page.goto(f"{origin}/", wait_until="domcontentloaded", timeout=45000)
+    except Exception as e:
+        print(f"[comix-mihon] home goto warn: {str(e)[:80]}")
+    if callable(clear_cf_fn):
+        try:
+            clear_cf_fn(page, label="comix-key", max_attempts=6)
+        except Exception:
+            pass
+
+    key = None
+    for _ in range(25):
+        try:
+            raw_csv = page.evaluate(_FIND_KEY_JS)
+        except Exception:
+            raw_csv = None
+        key = _parse_site_key_csv(raw_csv)
+        if key is not None:
+            print(f"[comix-mihon] extracted site key in Camoufox: kid={key.kid}")
+            break
+        page.wait_for_timeout(400)
+
+    if key is None:
+        print("[comix-mihon] key not found in Camoufox globalThis.")
+        return [], {}
+
+    api_url = f"{origin}/api/v1/chapters/{quote(chapter_id, safe='')}?v=0&w=0"
+    signed_url = f"{api_url}&_={quote(key.sign(api_url), safe='~-_')}"
+    api_headers = {
+        "Accept": "application/json",
+        "Accept-Language": "en-US,en;q=0.9",
+        "X-Requested-With": "XMLHttpRequest",
+        "X-Rt": "0",
+        "Referer": ch_url,
+    }
+
+    payload = None
+    try:
+        resp = page.context.request.get(signed_url, headers=api_headers, timeout=int(timeout * 1000))
+        if resp.status == 200:
+            enc_hdr = ""
+            for k, v in (resp.headers or {}).items():
+                if str(k).lower() == "x-enc":
+                    enc_hdr = str(v).strip()
+                    break
+            raw_bytes = resp.body()
+            if enc_hdr == _ENCRYPTED_BODY_VERSION:
+                payload = json.loads(key.decrypt(raw_bytes))
+            else:
+                payload = json.loads(raw_bytes.decode("utf-8"))
+        else:
+            print(f"[comix-mihon] API status={resp.status}")
+    except Exception as e:
+        print(f"[comix-mihon] API fetch error: {e}")
+
+    urls = _extract_pages_with_alt_hosts(payload, origin) if payload else []
+    cookies = {c["name"]: c["value"] for c in page.context.cookies()}
+    print(f"[comix-mihon] chapter {chapter_id}: fetched {len(urls)} exact page URLs from API.")
+    return urls, cookies
