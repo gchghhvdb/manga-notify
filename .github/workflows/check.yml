@@ -58,3 +58,4 @@ jobs:
           ADMIN_CHAT_ID: ${{ secrets.ADMIN_CHAT_ID }}
           GIST_ID: ${{ secrets.GIST_ID }}
           GIST_TOKEN: ${{ secrets.GIST_TOKEN }}
+          LUACOMIC_PROXY: ${{ secrets.LUACOMIC_PROXY }}
