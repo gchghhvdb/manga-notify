@@ -2944,8 +2944,8 @@ def ai_select_chapter_images(page_url, page_title, candidates):
     if not GEMINI_API_KEY:
         return [], {}, "کلید Gemini تنظیم نشده"
 
-    # Cap payload at 180 items to keep prompt fast & clean
-    capped = candidates[:180]
+    # Cap payload at 350 items to support long webtoons (188+ pages)
+    capped = candidates[:350]
     compact = []
     for idx, c in enumerate(capped):
         item = {
@@ -3574,9 +3574,9 @@ def _smart_scroll_page(page, captured=None, cand_map=None):
     container_mode = "window"
     steps_done = 0
 
-    for step in range(140):
-        if (time.time() - t_start) > 22:
-            print("[smart-scroll] reached 22s scroll budget, finishing.")
+    for step in range(400):
+        if (time.time() - t_start) > 90:
+            print("[smart-scroll] reached 90s scroll budget, finishing.")
             break
         steps_done = step + 1
 
@@ -3603,7 +3603,12 @@ def _smart_scroll_page(page, captured=None, cand_map=None):
                     }
                 }
 
-                const stepPx = Math.max(480, Math.floor(vh * 0.85));
+                const totalH = bestEl
+                    ? (bestEl.scrollHeight || 0)
+                    : Math.max(document.body ? document.body.scrollHeight : 0, document.documentElement ? document.documentElement.scrollHeight : 0);
+                const stepPx = totalH > 80000
+                    ? Math.max(2200, Math.floor(vh * 2.8))
+                    : (totalH > 30000 ? Math.max(1200, Math.floor(vh * 1.6)) : Math.max(480, Math.floor(vh * 0.85)));
                 if (bestEl) {
                     bestEl.scrollTop += stepPx;
                     const sy = Math.round(bestEl.scrollTop);
@@ -3622,7 +3627,7 @@ def _smart_scroll_page(page, captured=None, cand_map=None):
             }"""
         )
 
-        page.wait_for_timeout(280)
+        page.wait_for_timeout(160 if (info.get("sh") or 0) > 50000 else 280)
 
         sy = info.get("sy") or 0
         sh = info.get("sh") or 0
