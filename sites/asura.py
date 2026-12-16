@@ -426,3 +426,174 @@ def extract_images(html, base_url):
 
 def build_chapter_url(base_url, ch_num):
     return build_slug_chapter_url(base_url, ch_num, sep="/")
+def _candidate_chapter_urls(chapter_url):
+    raw = str(chapter_url or "").strip()
+    if not raw:
+        return []
+    out = [raw]
+    parsed = urlparse(raw)
+    segs = [unquote(s).strip() for s in (parsed.path or "").split("/") if s.strip()]
+    # Retry without trailing 8-char random suffix on the series slug (Mihon AsuraScans.kt).
+    if len(segs) >= 4 and segs[0].lower() in ("comics", "series", "manga") and segs[2].lower() == "chapter":
+        slug = segs[1]
+        ch_part = segs[3]
+        base_slug = _URL_RANDOM_PART_RE.sub("", slug)
+        if base_slug and base_slug != slug:
+            stripped = f"{parsed.scheme}://{parsed.netloc}/{segs[0]}/{base_slug}/chapter/{ch_part}"
+            if stripped not in out:
+                out.append(stripped)
+        migrated = f"https://asurascans.com/comics/{base_slug or slug}/chapter/{ch_part}"
+        if migrated not in out:
+            out.append(migrated)
+    return out
+
+
+def _extract_astro_page_entries(html, base_url):
+    """Extracts page URLs (with optional tile-scramble fragment) from Asura Astro props."""
+    if not html or "props=" not in html:
+        return [], False
+    soup = BeautifulSoup(norm(html), "html.parser")
+    is_locked = False
+    for raw_dict in _iter_astro_props(soup):
+        if "pages" not in raw_dict:
+            continue
+        unwrapped = _unwrap_astro(raw_dict)
+        if not isinstance(unwrapped, dict):
+            continue
+        if _is_chapter_locked(unwrapped):
+            is_locked = True
+        pages = unwrapped.get("pages")
+        if not isinstance(pages, list) or not pages:
+            continue
+        urls = []
+        for item in pages:
+            if not isinstance(item, dict):
+                continue
+            u = item.get("url")
+            if not isinstance(u, str) or not u.strip():
+                continue
+            full = urljoin(base_url, u.strip())
+            if not full.startswith("http") or is_bad_image_url(full):
+                continue
+            tiles = item.get("tiles")
+            if isinstance(tiles, list) and tiles:
+                tile_cols = int(item.get("tileCols") or item.get("tile_cols") or 4)
+                tile_rows = int(item.get("tileRows") or item.get("tile_rows") or 5)
+                frag = json.dumps(
+                    {"tiles": tiles, "tileCols": tile_cols, "tileRows": tile_rows},
+                    separators=(",", ":"),
+                )
+                full = f"{full.split('#', 1)[0]}#{frag}"
+            urls.append(full)
+        urls = dedupe_keep_order(urls)
+        if len(urls) >= 2:
+            return urls, False
+    return [], is_locked
+
+
+def unscramble_image_bytes(raw_bytes, tile_data):
+    """Exact Pillow port of Mihon AsuraScans.kt scrambledImageInterceptor."""
+    if not raw_bytes or not isinstance(tile_data, dict):
+        return raw_bytes
+    tiles = tile_data.get("tiles")
+    if not isinstance(tiles, list) or not tiles:
+        return raw_bytes
+    tile_cols = int(tile_data.get("tileCols") or 4)
+    tile_rows = int(tile_data.get("tileRows") or 5)
+    if tile_cols <= 0 or tile_rows <= 0:
+        return raw_bytes
+
+    import io
+    from PIL import Image
+
+    with Image.open(io.BytesIO(raw_bytes)) as source:
+        src_rgb = source.convert("RGB")
+        tile_w = src_rgb.width // tile_cols
+        tile_h = src_rgb.height // tile_rows
+        if tile_w <= 0 or tile_h <= 0:
+            return raw_bytes
+        output = Image.new("RGB", (tile_w * tile_cols, tile_h * tile_rows))
+        for w_idx, j_idx in enumerate(tiles):
+            src_col = w_idx % tile_cols
+            src_row = w_idx // tile_cols
+            dst_col = int(j_idx) % tile_cols
+            dst_row = int(j_idx) // tile_cols
+            crop = src_rgb.crop((
+                src_col * tile_w,
+                src_row * tile_h,
+                (src_col + 1) * tile_w,
+                (src_row + 1) * tile_h,
+            ))
+            output.paste(crop, (dst_col * tile_w, dst_row * tile_h))
+        buf = io.BytesIO()
+        output.save(buf, format="WEBP", quality=95)
+        return buf.getvalue()
+
+
+def fetch_images(chapter_url, requests_mod=None, timeout=30):
+    """Fetch chapter page URLs via Mihon AsuraScans.kt getPageList (Astro props + 404 slug retry)."""
+    candidates = _candidate_chapter_urls(chapter_url)
+    if not candidates:
+        return []
+
+    try:
+        from curl_cffi import requests as creq
+    except Exception:
+        creq = None
+
+    for cand_url in candidates:
+        parsed = urlparse(cand_url)
+        origin = f"{parsed.scheme}://{parsed.netloc}/" if parsed.scheme and parsed.netloc else ""
+        hit_cf = False
+        got_html = None
+        final_url = cand_url
+
+        if creq is not None:
+            for idx, fp in enumerate(("chrome124", "chrome131", "safari17_0")):
+                headers = dict(_REQ_HEADERS)
+                if idx > 0 and origin:
+                    headers["Referer"] = origin
+                try:
+                    r = creq.get(cand_url, headers=headers, impersonate=fp, timeout=timeout, allow_redirects=True)
+                except Exception:
+                    continue
+                if r.status_code in (404, 410):
+                    break
+                if r.status_code in (403, 429, 503):
+                    hit_cf = True
+                    continue
+                if r.status_code != 200 or not r.text:
+                    break
+                raw_final = getattr(r, "url", None)
+                final_url = raw_final if isinstance(raw_final, str) and raw_final.startswith("http") else cand_url
+                if "/challenge" in (urlparse(final_url).path or "").lower() or _is_cf_challenge(r.text):
+                    hit_cf = True
+                    continue
+                got_html = r.text
+                break
+        elif requests_mod is not None:
+            try:
+                r = requests_mod.get(cand_url, headers=_REQ_HEADERS, timeout=timeout, allow_redirects=True)
+                if r.status_code == 200 and r.text and not _is_cf_challenge(r.text):
+                    raw_final = getattr(r, "url", None)
+                    final_url = raw_final if isinstance(raw_final, str) and raw_final.startswith("http") else cand_url
+                    got_html = r.text
+                elif r.status_code in (403, 429, 503):
+                    hit_cf = True
+            except Exception:
+                pass
+
+        if got_html:
+            astro_urls, is_locked = _extract_astro_page_entries(got_html, final_url)
+            if len(astro_urls) >= 2:
+                return astro_urls
+            if is_locked:
+                return {"_locked": True}
+            fallback_urls = extract_images(got_html, final_url)
+            if len(fallback_urls) >= 2:
+                return fallback_urls
+
+        if hit_cf:
+            return []
+
+    return []
