@@ -112,6 +112,7 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
           SMART_MODE: ${{ inputs.smart_mode }}
+          CHAPTER_URL: ${{ inputs.chapter_url }}
           CACHE_HIT: ${{ steps.camo_cache.outputs.cache-hit }}
         run: |
           if [ "$CACHE_HIT" != "true" ]; then
@@ -122,14 +123,14 @@ jobs:
               sleep $((i * 5))
             done
           fi
-          if [ "$SMART_MODE" = "true" ]; then
+          if [ "$SMART_MODE" = "true" ] || echo "$CHAPTER_URL" | grep -qiE "comix\.(li|ws|st|to)"; then
             command -v xvfb-run >/dev/null 2>&1 || (sudo apt-get update && sudo apt-get install -y xvfb)
           fi
 
       - name: Download chapter (browser fallback)
         if: steps.fast.outputs.need_browser == 'true'
         run: |
-          if [ "$SMART_MODE" = "true" ] && command -v xvfb-run >/dev/null 2>&1; then
+          if { [ "$SMART_MODE" = "true" ] || echo "$CHAPTER_URL" | grep -qiE "comix\.(li|ws|st|to)"; } && command -v xvfb-run >/dev/null 2>&1; then
             xvfb-run --auto-servernum --server-args="-screen 0 1366x768x24" python download.py --browser
           else
             python download.py --browser
