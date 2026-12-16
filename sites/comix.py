@@ -1,17 +1,25 @@
-"""Site adapter for Comix (comix.li / comix.to).
+"""Site adapter for Comix (comix.li / comix.ws / comix.st / comix.to).
 
-URL layout:
-  Series:  https://comix.li/title/<hash_id>-<slug>
-  Chapter: https://comix.li/title/<hash_id>-<slug>/<upload_id>-chapter-<num>
-
-Because multiple scanlation groups upload rows with the same chapter number and rows include
-numeric upvote counts (e.g. thumbs-up 77 / 161), bare-coin heuristics are intentionally disabled
-here, chapter URL synthesis returns None (unique upload_id per release), and ties on the highest
-chapter number are broken by newest release (smallest relative age, then highest upload_id).
+Implements Mihon Comix.kt / SiteKey.kt / SiteKeys.kt API flow:
+  1. Extracts `main-*.js` -> `secure-*.js` from the site homepage and evaluates it via
+     Node.js (available on GitHub Actions) to obtain `(kid, 1088-byte material)`.
+  2. Signs `/api/v1/manga/<hash_id>/chapters?page=1&limit=100&order[number]=desc&v=0&w=0`
+     using the exact custom SHA-256 HMAC-like compression from `SiteKey.kt`.
+  3. Decrypts `x-enc: 3` responses (2-byte big-endian offset + 1024-byte rotating XOR mask
+     + raw deflate) and selects the best upload for the highest chapter number.
+  4. Falls back cleanly to the existing DOM / embedded JSON / Camoufox browser parser
+     if Node.js is unavailable, key extraction fails, or `/@waf/challenge` is triggered.
 """
+import base64
 import html as html_lib
+import json
 import re
-from urllib.parse import unquote, urljoin, urlparse
+import shutil
+import struct
+import subprocess
+import time
+import zlib
+from urllib.parse import parse_qsl, quote, unquote, urljoin, urlparse
 
 from bs4 import BeautifulSoup
 
@@ -40,7 +48,7 @@ from .common import (
 )
 
 NAME = "comix"
-DOMAINS = ("comix.li", "comix.to")
+DOMAINS = ("comix.li", "comix.ws", "comix.st", "comix.to")
 READER_SELECTORS = (
     ".chapter-images",
     ".read-images",
@@ -52,10 +60,19 @@ READER_SELECTORS = (
     ".reading-content",
     "main",
 )
-# Slightly longer passive wait for JS SPA hydration, scoped strictly to Comix.
+# Slightly longer passive wait for JS SPA hydration / WAF check, scoped strictly to Comix.
 BROWSER_WAITS_MS = (6000, 6000, 7000, 8000, 8000, 10000)
 BROWSER_CHALLENGE_RELOAD_STEP = 4
 BROWSER_EMPTY_RELOAD_STEP = 3
+
+_OFFICIAL_GROUP_ID = 10702
+_ENCRYPTED_BODY_VERSION = "3"
+_MASK_SIZE = 1024
+_SIGNED_PREFIX = b"z|"
+_WAF_CHALLENGE_PATH = "/@waf/challenge"
+
+_MAIN_SCRIPT_RE = re.compile(r"""<script[^>]+src=["']([^"']*/dist/main-[^"']+)["']""", re.I)
+_SECURE_IMPORT_RE = re.compile(r"""\./(secure-[\w-]+\.js)""")
 
 _TITLE_SEGMENT_RE = re.compile(r"/title/(([a-z0-9]{3,12})(?:-[^/?#]*)?)", re.I)
 _CHAPTER_PATH_RE = re.compile(
@@ -81,6 +98,377 @@ _COMIX_JSON_OBJ_HINT_RE = re.compile(r'"chapter_id"\s*:', re.I)
 _COMIX_JSON_ID_RE = re.compile(r'"chapter_id"\s*:\s*"?(\d+)"?', re.I)
 _COMIX_JSON_NUM_RE = re.compile(r'"number"\s*:\s*"?(\d{1,5}(?:\.\d{1,3})?)"?(?=[,\s}])', re.I)
 _COMIX_JSON_TS_RE = re.compile(r'"(?:updated_at|created_at|published_at)"\s*:\s*(?:"([^"\\]{8,40})"|(\d{10,13}))', re.I)
+
+_SHA256_K = (
+    0x428A2F98, 0x71374491, 0xB5C0FBCF, 0xE9B5DBA5, 0x3956C25B, 0x59F111F1, 0x923F82A4, 0xAB1C5ED5,
+    0xD807AA98, 0x12835B01, 0x243185BE, 0x550C7DC3, 0x72BE5D74, 0x80DEB1FE, 0x9BDC06A7, 0xC19BF174,
+    0xE49B69C1, 0xEFBE4786, 0x0FC19DC6, 0x240CA1CC, 0x2DE92C6F, 0x4A7484AA, 0x5CB0A9DC, 0x76F988DA,
+    0x983E5152, 0xA831C66D, 0xB00327C8, 0xBF597FC7, 0xC6E00BF3, 0xD5A79147, 0x06CA6351, 0x14292967,
+    0x27B70A85, 0x2E1B2138, 0x4D2C6DFC, 0x53380D13, 0x650A7354, 0x766A0ABB, 0x81C2C92E, 0x92722C85,
+    0xA2BFE8A1, 0xA81A664B, 0xC24B8B70, 0xC76C51A3, 0xD192E819, 0xD6990624, 0xF40E3585, 0x106AA070,
+    0x19A4C116, 0x1E376C08, 0x2748774C, 0x34B0BCB5, 0x391C0CB3, 0x4ED8AA4A, 0x5B9CCA4F, 0x682E6FF3,
+    0x748F82EE, 0x78A5636F, 0x84C87814, 0x8CC70208, 0x90BEFFFA, 0xA4506CEB, 0xBEF9A3F7, 0xC67178F2,
+)
+
+# Per-host cache: {host: (_SiteKey, fetched_mono)}
+_SITE_KEY_CACHE = {}
+_KEY_CACHE_TTL_SEC = 1800.0
+_API_MIN_INTERVAL_SEC = 0.6
+_LAST_API_CALL_MONO = 0.0
+
+_NODE_KEY_RUNNER = (
+    "import fs from 'node:fs';\n"
+    "globalThis.window = globalThis;\n"
+    "globalThis.self = globalThis;\n"
+    "globalThis.document = { createElement: () => ({}), currentScript: null };\n"
+    "globalThis.navigator = { userAgent: 'Mozilla/5.0' };\n"
+    "const modCode = fs.readFileSync(0, 'utf8');\n"
+    "const dataUrl = 'data:text/javascript;base64,' + Buffer.from(modCode, 'utf8').toString('base64');\n"
+    "import(dataUrl).then(() => {\n"
+    "  for (const name of Object.getOwnPropertyNames(globalThis)) {\n"
+    "    let holder;\n"
+    "    try { holder = globalThis[name]; } catch (e) { continue; }\n"
+    "    if (!holder || typeof holder !== 'object') continue;\n"
+    "    const proto = Object.getPrototypeOf(holder);\n"
+    "    if (proto !== null && proto !== Object.prototype) continue;\n"
+    "    for (const key of Object.getOwnPropertyNames(holder)) {\n"
+    "      let value;\n"
+    "      try { value = holder[key]; } catch (e) { continue; }\n"
+    "      if (!value || typeof value !== 'object' || typeof value.kid !== 'string' || typeof value.material !== 'function') continue;\n"
+    "      const material = value.material();\n"
+    "      if (material && material.length === 1088) {\n"
+    "        process.stdout.write(value.kid + ',' + Array.from(material).join(','));\n"
+    "        process.exit(0);\n"
+    "      }\n"
+    "    }\n"
+    "  }\n"
+    "  process.exit(2);\n"
+    "}).catch(() => process.exit(3));\n"
+)
+
+
+def _rotr32(x, n):
+    x &= 0xFFFFFFFF
+    return ((x >> n) | ((x << (32 - n)) & 0xFFFFFFFF)) & 0xFFFFFFFF
+
+
+class _SiteKey:
+    """Exact Python port of Mihon Comix SiteKey.kt (custom SHA-256 signing + XOR/inflate decryption)."""
+
+    def __init__(self, kid, material):
+        if len(material) < 64 + _MASK_SIZE:
+            raise ValueError("Comix key material too short")
+        self.kid = str(kid)
+        self.inner = list(struct.unpack(">8I", material[0:32]))
+        self.outer = list(struct.unpack(">8I", material[32:64]))
+        self.mask = bytes(material[64:64 + _MASK_SIZE])
+
+    @staticmethod
+    def _compress(iv, message):
+        msg_len = len(message)
+        blocks = (msg_len + 8) // 64 + 1
+        padded = bytearray(blocks * 64)
+        padded[:msg_len] = message
+        padded[msg_len] = 0x80
+        bit_len = (msg_len + 64) * 8
+        padded[-8:] = struct.pack(">Q", bit_len)
+
+        h = list(iv)
+        k = _SHA256_K
+        for blk in range(blocks):
+            offset = blk * 64
+            w = list(struct.unpack(">16I", padded[offset:offset + 64])) + [0] * 48
+            for i in range(16, 64):
+                s0 = _rotr32(w[i - 15], 7) ^ _rotr32(w[i - 15], 18) ^ (w[i - 15] >> 3)
+                s1 = _rotr32(w[i - 2], 17) ^ _rotr32(w[i - 2], 19) ^ (w[i - 2] >> 10)
+                w[i] = (w[i - 16] + s0 + w[i - 7] + s1) & 0xFFFFFFFF
+
+            a, b, c, d, e, f, g, hh = h
+            for i in range(64):
+                s1 = _rotr32(e, 6) ^ _rotr32(e, 11) ^ _rotr32(e, 25)
+                ch = (e & f) ^ ((~e & 0xFFFFFFFF) & g)
+                t1 = (hh + s1 + ch + k[i] + w[i]) & 0xFFFFFFFF
+                s0 = _rotr32(a, 2) ^ _rotr32(a, 13) ^ _rotr32(a, 22)
+                maj = (a & b) ^ (a & c) ^ (b & c)
+                t2 = (s0 + maj) & 0xFFFFFFFF
+                hh, g, f = g, f, e
+                e = (d + t1) & 0xFFFFFFFF
+                d, c, b = c, b, a
+                a = (t1 + t2) & 0xFFFFFFFF
+
+            h[0] = (h[0] + a) & 0xFFFFFFFF
+            h[1] = (h[1] + b) & 0xFFFFFFFF
+            h[2] = (h[2] + c) & 0xFFFFFFFF
+            h[3] = (h[3] + d) & 0xFFFFFFFF
+            h[4] = (h[4] + e) & 0xFFFFFFFF
+            h[5] = (h[5] + f) & 0xFFFFFFFF
+            h[6] = (h[6] + g) & 0xFFFFFFFF
+            h[7] = (h[7] + hh) & 0xFFFFFFFF
+
+        return struct.pack(">8I", *h)
+
+    @staticmethod
+    def canonical(url):
+        parsed = urlparse(url)
+        path = parsed.path or ""
+        if path.startswith("/api/v1"):
+            path = path[len("/api/v1"):]
+        indexes = {}
+        params = []
+        for name, value in parse_qsl(parsed.query, keep_blank_values=True):
+            if name == "_":
+                continue
+            base = name.split("[", 1)[0]
+            if name.endswith("[]"):
+                idx = indexes.get(base, 0)
+                indexes[base] = idx + 1
+                params.append((base, "", idx, f"{base}[{idx}]={value}"))
+            else:
+                nested = name[len(base):]
+                params.append((base, nested, 0, f"{name}={value}"))
+        params.sort(key=lambda p: (p[0], p[1], p[2]))
+        if not params:
+            return path
+        return path + "?" + "&".join(p[3] for p in params)
+
+    def sign(self, url):
+        inner_digest = self._compress(self.inner, _SIGNED_PREFIX + self.canonical(url).encode("utf-8"))
+        digest = self._compress(self.outer, inner_digest)
+        sig = base64.urlsafe_b64encode(digest[:12]).decode("ascii").rstrip("=")
+        return f"{self.kid}~{sig}"
+
+    def decrypt(self, data):
+        if not data or len(data) < 2:
+            raise ValueError("Encrypted response is too short")
+        start = (data[0] << 8) | data[1]
+        rotation = start % _MASK_SIZE
+        mask = self.mask
+        deflated = bytes(data[i + 2] ^ mask[(rotation + i) % _MASK_SIZE] for i in range(len(data) - 2))
+        return zlib.decompress(deflated, -zlib.MAX_WBITS).decode("utf-8")
+
+
+def _throttle_api():
+    global _LAST_API_CALL_MONO
+    if _API_MIN_INTERVAL_SEC <= 0:
+        return
+    now = time.monotonic()
+    elapsed = now - _LAST_API_CALL_MONO
+    if _LAST_API_CALL_MONO > 0 and elapsed < _API_MIN_INTERVAL_SEC:
+        time.sleep(_API_MIN_INTERVAL_SEC - elapsed)
+    _LAST_API_CALL_MONO = time.monotonic()
+
+
+def _http_get(url, headers, requests_mod=None, timeout=25):
+    try:
+        from curl_cffi import requests as creq
+    except Exception:
+        creq = None
+
+    if creq is not None:
+        for fp in ("chrome131", "chrome124"):
+            _throttle_api()
+            try:
+                r = creq.get(url, headers=headers, impersonate=fp, timeout=timeout)
+            except Exception:
+                continue
+            status = getattr(r, "status_code", 0)
+            if status in (403, 503):
+                continue
+            return r
+        return None
+
+    if requests_mod is None:
+        return None
+    _throttle_api()
+    try:
+        return requests_mod.get(url, headers=headers, timeout=timeout)
+    except Exception:
+        return None
+
+
+def _eval_secure_js_with_node(js_source):
+    """Evaluate Comix secure-*.js ES module using Node.js to extract (kid, 1088-byte material)."""
+    node_bin = shutil.which("node")
+    if not node_bin or not js_source:
+        return None
+
+    try:
+        proc = subprocess.run(
+            [node_bin, "--input-type=module", "-e", _NODE_KEY_RUNNER],
+            input=js_source.encode("utf-8"),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=15,
+            check=False,
+        )
+    except Exception:
+        return None
+    if proc.returncode != 0:
+        return None
+    out = proc.stdout.decode("utf-8", errors="ignore").strip()
+    if not out or "," not in out:
+        return None
+    parts = out.split(",")
+    if len(parts) != 1 + 1088:
+        return None
+    try:
+        kid = parts[0]
+        material = bytes(int(x) & 0xFF for x in parts[1:])
+        return _SiteKey(kid, material)
+    except Exception:
+        return None
+
+
+def _get_site_key(origin, requests_mod=None, timeout=25, force_refresh=False):
+    parsed = urlparse(origin)
+    host = (parsed.netloc or "").lower()
+    if not host:
+        return None
+    if not force_refresh and host in _SITE_KEY_CACHE:
+        cached_key, ts = _SITE_KEY_CACHE[host]
+        if (time.monotonic() - ts) < _KEY_CACHE_TTL_SEC:
+            return cached_key
+
+    doc_headers = {
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+    }
+    home_resp = _http_get(f"{origin}/", doc_headers, requests_mod=requests_mod, timeout=timeout)
+    if home_resp is None or getattr(home_resp, "status_code", 0) != 200:
+        return None
+    if _WAF_CHALLENGE_PATH in str(getattr(home_resp, "url", "") or ""):
+        return None
+
+    m_main = _MAIN_SCRIPT_RE.search(getattr(home_resp, "text", "") or "")
+    if not m_main:
+        return None
+    main_url = urljoin(f"{origin}/", m_main.group(1))
+
+    js_headers = {
+        "Accept": "*/*",
+        "Referer": f"{origin}/",
+    }
+    main_resp = _http_get(main_url, js_headers, requests_mod=requests_mod, timeout=timeout)
+    if main_resp is None or getattr(main_resp, "status_code", 0) != 200:
+        return None
+
+    m_sec = _SECURE_IMPORT_RE.search(getattr(main_resp, "text", "") or "")
+    if not m_sec:
+        return None
+    sec_url = urljoin(main_url, m_sec.group(1))
+
+    sec_resp = _http_get(sec_url, js_headers, requests_mod=requests_mod, timeout=timeout)
+    if sec_resp is None or getattr(sec_resp, "status_code", 0) != 200:
+        return None
+
+    key = _eval_secure_js_with_node(getattr(sec_resp, "text", "") or "")
+    if key is not None:
+        _SITE_KEY_CACHE[host] = (key, time.monotonic())
+    return key
+
+
+def fetch_latest(series, requests_mod=None, timeout=30):
+    """Fetch latest chapter via signed & decrypted Comix /api/v1 (Mihon Comix.kt flow)."""
+    series_url = str((series or {}).get("url") or "").strip()
+    full_slug, title_id = extract_title_parts(series_url)
+    parsed = urlparse(series_url)
+    if not title_id or not parsed.scheme or not parsed.netloc:
+        return None
+
+    origin = f"{parsed.scheme}://{parsed.netloc}"
+    api_url = (
+        f"{origin}/api/v1/manga/{quote(title_id, safe='')}/chapters"
+        f"?page=1&limit=100&order[number]=desc&v=0&w=0"
+    )
+    api_headers = {
+        "Accept": "application/json",
+        "Accept-Language": "en-US,en;q=0.9",
+        "X-Requested-With": "XMLHttpRequest",
+        "X-Rt": "0",
+        "Referer": series_url,
+    }
+
+    payload = None
+    for attempt in range(2):
+        key = _get_site_key(origin, requests_mod=requests_mod, timeout=timeout, force_refresh=(attempt > 0))
+        if key is None:
+            return None
+        signed_url = f"{api_url}&_={quote(key.sign(api_url), safe='~-_')}"
+        resp = _http_get(signed_url, api_headers, requests_mod=requests_mod, timeout=timeout)
+        if resp is None:
+            return None
+        status = getattr(resp, "status_code", 0)
+        if status == 200:
+            try:
+                enc_hdr = ""
+                hdrs = getattr(resp, "headers", None) or {}
+                for k, v in hdrs.items():
+                    if str(k).lower() == "x-enc":
+                        enc_hdr = str(v).strip()
+                        break
+                if enc_hdr == _ENCRYPTED_BODY_VERSION:
+                    raw_bytes = getattr(resp, "content", b"")
+                    payload = json.loads(key.decrypt(raw_bytes))
+                else:
+                    payload = resp.json()
+                break
+            except Exception:
+                return None
+
+        # Retry once if server reports retired/invalid key.
+        try:
+            err_body = resp.json()
+            code_val = str((err_body or {}).get("code") or "")
+            if code_val in ("key_retired", "invalid_token") and attempt == 0:
+                _SITE_KEY_CACHE.pop(parsed.netloc.lower(), None)
+                continue
+        except Exception:
+            pass
+        return None
+
+    if not isinstance(payload, dict):
+        return None
+    result = payload.get("result")
+    items = result.get("items") if isinstance(result, dict) else None
+    if not isinstance(items, list) or not items:
+        return None
+
+    best = None
+    for ch in items:
+        if not isinstance(ch, dict):
+            continue
+        raw_num = ch.get("number")
+        if raw_num is None:
+            continue
+        num_str = normalize_chapter_num(str(raw_num))
+        if not num_str:
+            continue
+        try:
+            num_val = float(num_str)
+        except (TypeError, ValueError):
+            continue
+
+        ch_id = int(ch.get("id") or 0)
+        votes = int(ch.get("votes") or 0)
+        is_official = bool(ch.get("isOfficial") or ch.get("is_official"))
+        grp = ch.get("group") if isinstance(ch.get("group"), dict) else {}
+        is_official_group = (grp.get("id") == _OFFICIAL_GROUP_ID)
+
+        raw_ch_url = str(ch.get("url") or "").strip()
+        if raw_ch_url:
+            ch_url = urljoin(f"{origin}/", raw_ch_url.lstrip("/"))
+        elif full_slug and ch_id:
+            ch_url = f"{origin}/title/{full_slug}/{ch_id}-chapter-{num_str}"
+        else:
+            ch_url = series_url
+
+        # Mirrors Mihon Comix.kt deduplicateChapters tie-breaking:
+        # highest chapter number -> official -> official group -> highest votes -> highest chapter id.
+        rank = (num_val, 1 if is_official else 0, 1 if is_official_group else 0, votes, ch_id)
+        if best is None or rank > best[0]:
+            best = (rank, {"chapter": f"Chapter {num_str}", "url": ch_url, "_api_verified": True})
+
+    return best[1] if best is not None else None
 
 
 def extract_title_parts(url):
@@ -212,8 +600,6 @@ def _extract_embedded_candidates(raw_html, base_url, full_slug, title_id, json_l
         return cands
 
     if full_slug and "chapter_id" in blob:
-        import time
-
         now = time.time()
         for m in JSON_OBJ_RE.finditer(blob):
             obj = m.group(0)
@@ -253,6 +639,8 @@ def _extract_embedded_candidates(raw_html, base_url, full_slug, title_id, json_l
 
 
 def parse_chapters(html, base_url, free_only=True, series_title="", allow_status=False):
+    if _WAF_CHALLENGE_PATH in (urlparse(str(base_url or "")).path or "").lower():
+        return None
     full_slug, title_id = extract_title_parts(base_url)
     soup = BeautifulSoup(norm(html), "html.parser")
     json_locked = extract_json_chapter_locks(html)
