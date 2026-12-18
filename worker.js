@@ -1593,13 +1593,127 @@ function buildNotifyPage(state, userId, page) {
   };
 }
 
-function buildEditListPage(seriesMap, page) {
-  const entries = Object.entries(seriesMap || {});
-  if (entries.length === 0) {
+function formatEditWorkBtnLabel(key, item) {
+  const rawTitle = String((item && item.title) || key || 'Work');
+  let hostTag = '';
+  try {
+    const h = new URL((item && item.url) || '').hostname.replace(/^www\./, '');
+    const main = h.split('.')[0] || '';
+    if (main) hostTag = main.slice(0, 12);
+  } catch (e) {}
+  const priceBadge = hasAnyPrice(item) ? ' 💰' : '';
+  const suffix = (hostTag ? ' • ' + hostTag : '') + priceBadge;
+  const maxTitle = Math.max(18, 42 - suffix.length);
+  const shortTitle = rawTitle.length > maxTitle ? rawTitle.slice(0, maxTitle - 1) + '…' : rawTitle;
+  return '✏️ ' + shortTitle + suffix;
+}
+
+function buildEditFilterHub(state) {
+  const seriesMap = (state && state.series) || {};
+  const foldersMap = (state && state.folders && typeof state.folders === 'object' && !Array.isArray(state.folders))
+    ? state.folders
+    : {};
+  const folders = getSortedFolders(state);
+  const counts = countWorksByFolder(seriesMap, foldersMap);
+
+  if (counts.total === 0) {
     return { text: 'هنوز مانگایی در لیست نیست.', markup: null };
   }
 
-  const sorted = entries.sort(function (a, b) {
+  let noPriceCount = 0;
+  Object.values(seriesMap).forEach(function (it) {
+    if (it && typeof it === 'object' && !hasAnyPrice(it)) noPriceCount++;
+  });
+
+  const lines = [
+    '✏️ <b>ویرایش کار — فیلتر سریع</b>',
+    'کل کارها: ' + counts.total + ' مورد • بدون Price: ' + noPriceCount + ' مورد',
+    '',
+    'پوشه یا فیلتر مورد نظرت رو انتخاب کن (یا مستقیم با اسم جستجو کن):',
+  ];
+
+  const keyboard = [
+    [{ text: '🔍 جستجو با اسم', callback_data: 'ed:search' }],
+    [
+      { text: '📚 همه کارها (' + counts.total + ')', callback_data: 'ed:v:all:1' },
+      { text: '⬜ بدون Price (' + noPriceCount + ')', callback_data: 'ed:v:noprice:1' },
+    ],
+  ];
+
+  let row = [];
+  folders.forEach(function (f) {
+    const cnt = counts.byFolder[f.id] || 0;
+    const rawName = String(f.name || '');
+    const shortName = rawName.length > 18 ? rawName.slice(0, 17) + '…' : rawName;
+    row.push({ text: '📁 ' + shortName + ' (' + cnt + ')', callback_data: 'ed:v:' + f.id + ':1' });
+    if (row.length === 2) {
+      keyboard.push(row);
+      row = [];
+    }
+  });
+  if (row.length > 0) keyboard.push(row);
+
+  if (counts.uncategorized > 0) {
+    keyboard.push([
+      { text: '📂 بدون پوشه (' + counts.uncategorized + ')', callback_data: 'ed:v:none:1' },
+    ]);
+  }
+
+  return {
+    text: lines.join('\n'),
+    markup: { inline_keyboard: keyboard },
+  };
+}
+
+function buildEditListPage(seriesMap, page, filterId, foldersMap) {
+  const fMap = (foldersMap && typeof foldersMap === 'object' && !Array.isArray(foldersMap)) ? foldersMap : {};
+  const activeFilter = filterId || 'all';
+  const allEntries = Object.entries(seriesMap || {});
+  if (allEntries.length === 0) {
+    return { text: 'هنوز مانگایی در لیست نیست.', markup: null };
+  }
+
+  let filtered = allEntries;
+  let headerLabel = 'همه کارها';
+  if (activeFilter === 'noprice') {
+    filtered = allEntries.filter(function (pair) {
+      return pair[1] && !hasAnyPrice(pair[1]);
+    });
+    headerLabel = 'بدون Price';
+  } else if (activeFilter === 'none') {
+    filtered = allEntries.filter(function (pair) {
+      const it = pair[1] || {};
+      const fid = it.folder_id ? String(it.folder_id) : '';
+      return !fid || !fMap[fid];
+    });
+    headerLabel = 'بدون پوشه';
+  } else if (activeFilter !== 'all') {
+    const folder = fMap[activeFilter];
+    filtered = allEntries.filter(function (pair) {
+      const it = pair[1] || {};
+      return String(it.folder_id || '') === String(activeFilter);
+    });
+    headerLabel = 'پوشه «' + escapeHtml((folder && folder.name) || 'پوشه') + '»';
+  }
+
+  const keyboard = [
+    [
+      { text: '🔍 جستجو با اسم', callback_data: 'ed:search' },
+      { text: '📁 فیلتر / پوشه‌ها', callback_data: 'ed:hub' },
+    ],
+  ];
+
+  if (filtered.length === 0) {
+    if (activeFilter !== 'all') {
+      keyboard.push([{ text: '📚 نمایش همه کارها', callback_data: 'ed:v:all:1' }]);
+    }
+    return {
+      text: '✏️ <b>ویرایش کار — ' + headerLabel + '</b>\n\nموردی در این بخش پیدا نشد.',
+      markup: { inline_keyboard: keyboard },
+    };
+  }
+
+  const sorted = filtered.sort(function (a, b) {
     const tA = String((a[1] && a[1].title) || a[0]).toLowerCase();
     const tB = String((b[1] && b[1].title) || b[0]).toLowerCase();
     return tA.localeCompare(tB);
@@ -1611,39 +1725,31 @@ function buildEditListPage(seriesMap, page) {
   const slice = sorted.slice(start, start + EDIT_PER_PAGE);
 
   const lines = [
-    '✏️ <b>ویرایش کار (' + sorted.length + ' مورد)</b>',
-    'صفحه ' + curPage + ' از ' + totalPages + ' • کار مورد نظر را برای ویرایش اسم یا لینک انتخاب کن:',
-    '',
+    '✏️ <b>ویرایش کار — ' + headerLabel + ' (' + sorted.length + ' مورد)</b>',
+    'صفحه ' + curPage + ' از ' + totalPages + ' • روی اسم کار بزن تا ویرایشش کنی (💰 = قیمت دارد):',
   ];
 
-  const keyboard = [];
-  let row = [];
-  slice.forEach(function (pair, i) {
+  slice.forEach(function (pair) {
     const key = pair[0];
     const item = pair[1] || {};
-    const num = start + i + 1;
-    const title = escapeHtml(item.title || key);
-    let host = '';
-    try {
-      host = new URL(item.url || '').hostname.replace(/^www\./, '');
-    } catch (e) {}
-    const priceTag = hasAnyPrice(item) ? ' • 💰' : '';
-    lines.push('<b>' + num + '. ' + title + '</b>' + (host ? ' • <i>' + escapeHtml(host) + '</i>' : '') + priceTag);
-
-    row.push({ text: '✏️ #' + num, callback_data: 'ed:pick:' + cacheKeyHash(key) + ':' + curPage });
-    if (row.length === 2) {
-      keyboard.push(row);
-      row = [];
-    }
+    keyboard.push([
+      {
+        text: formatEditWorkBtnLabel(key, item),
+        callback_data: 'ed:pick:' + cacheKeyHash(key) + ':' + curPage + ':' + activeFilter,
+      },
+    ]);
   });
-  if (row.length > 0) keyboard.push(row);
 
   if (totalPages > 1) {
     const navRow = [];
-    if (curPage > 1) navRow.push({ text: '◀️ قبلی', callback_data: 'edp:' + (curPage - 1) });
+    if (curPage > 1) navRow.push({ text: '◀️ قبلی', callback_data: 'ed:v:' + activeFilter + ':' + (curPage - 1) });
     navRow.push({ text: curPage + ' / ' + totalPages, callback_data: 'noop' });
-    if (curPage < totalPages) navRow.push({ text: 'بعدی ▶️', callback_data: 'edp:' + (curPage + 1) });
+    if (curPage < totalPages) navRow.push({ text: 'بعدی ▶️', callback_data: 'ed:v:' + activeFilter + ':' + (curPage + 1) });
     keyboard.push(navRow);
+  }
+
+  if (activeFilter !== 'all') {
+    keyboard.push([{ text: '📚 نمایش همه کارها', callback_data: 'ed:v:all:1' }]);
   }
 
   return {
@@ -1652,8 +1758,9 @@ function buildEditListPage(seriesMap, page) {
   };
 }
 
-function buildEditDetailView(key, item, page, foldersMap) {
+function buildEditDetailView(key, item, page, foldersMap, filterId) {
   const hash = cacheKeyHash(key);
+  const fId = filterId || 'all';
   const title = escapeHtml((item && item.title) || key);
   const url = escapeHtml((item && item.url) || '-');
   const lastCh = escapeHtml((item && item.last_chapter) || '-');
@@ -1679,21 +1786,22 @@ function buildEditDetailView(key, item, page, foldersMap) {
   const markup = {
     inline_keyboard: [
       [
-        { text: '📝 تغییر اسم', callback_data: 'ed:title:' + hash + ':' + page },
-        { text: '🔗 تغییر لینک', callback_data: 'ed:url:' + hash + ':' + page },
+        { text: '📝 تغییر اسم', callback_data: 'ed:title:' + hash + ':' + page + ':' + fId },
+        { text: '🔗 تغییر لینک', callback_data: 'ed:url:' + hash + ':' + page + ':' + fId },
       ],
       [
-        { text: '📁 تغییر پوشه', callback_data: 'ed:fld:' + hash + ':' + page },
-        { text: '💰 تنظیم Price', callback_data: 'ed:pr:' + hash + ':' + page },
+        { text: '📁 تغییر پوشه', callback_data: 'ed:fld:' + hash + ':' + page + ':' + fId },
+        { text: '💰 تنظیم Price', callback_data: 'ed:pr:' + hash + ':' + page + ':' + fId },
       ],
-      [{ text: '🔙 بازگشت به لیست', callback_data: 'edp:' + page }],
+      [{ text: '🔙 بازگشت به لیست', callback_data: 'ed:v:' + fId + ':' + page }],
     ],
   };
   return { text: text, markup: markup };
 }
 
-function buildEditPriceView(key, item, page) {
+function buildEditPriceView(key, item, page, filterId) {
   const hash = cacheKeyHash(key);
+  const fId = filterId || 'all';
   const title = escapeHtml((item && item.title) || key);
   const p = getSeriesPrices(item);
   const text =
@@ -1705,17 +1813,17 @@ function buildEditPriceView(key, item, page) {
     'برای تعیین یا ویرایش قیمت هر بخش روی دکمه‌اش بزن:';
   const rows = [
     [
-      { text: '🧹 Clean', callback_data: 'ed:prset:' + hash + ':clean:' + page },
-      { text: '🔤 Type', callback_data: 'ed:prset:' + hash + ':type:' + page },
+      { text: '🧹 Clean', callback_data: 'ed:prset:' + hash + ':clean:' + page + ':' + fId },
+      { text: '🔤 Type', callback_data: 'ed:prset:' + hash + ':type:' + page + ':' + fId },
     ],
     [
-      { text: '🌐 Translation', callback_data: 'ed:prset:' + hash + ':translation:' + page },
+      { text: '🌐 Translation', callback_data: 'ed:prset:' + hash + ':translation:' + page + ':' + fId },
     ],
   ];
   if (hasAnyPrice(item)) {
-    rows.push([{ text: '🗑 پاک کردن همه قیمت‌ها', callback_data: 'ed:prclr:' + hash + ':' + page }]);
+    rows.push([{ text: '🗑 پاک کردن همه قیمت‌ها', callback_data: 'ed:prclr:' + hash + ':' + page + ':' + fId }]);
   }
-  rows.push([{ text: '🔙 بازگشت به ویرایش کار', callback_data: 'ed:pick:' + hash + ':' + page }]);
+  rows.push([{ text: '🔙 بازگشت به ویرایش کار', callback_data: 'ed:pick:' + hash + ':' + page + ':' + fId }]);
   return { text: text, markup: { inline_keyboard: rows } };
 }
 
@@ -2017,8 +2125,9 @@ function buildFolderItemsPage(state, folderId, page) {
   };
 }
 
-function buildEditFolderPickerView(key, item, page, state) {
+function buildEditFolderPickerView(key, item, page, state, filterId) {
   const hash = cacheKeyHash(key);
+  const fId = filterId || 'all';
   const folders = getSortedFolders(state);
   const curFid = item && item.folder_id ? String(item.folder_id) : '';
   const title = escapeHtml((item && item.title) || key);
@@ -2041,19 +2150,19 @@ function buildEditFolderPickerView(key, item, page, state) {
       keyboard.push([
         {
           text: (isCur ? '✅ ' : '📁 ') + shortName,
-          callback_data: 'ed:setfld:' + hash + ':' + f.id + ':' + page,
+          callback_data: 'ed:setfld:' + hash + ':' + f.id + ':' + page + ':' + fId,
         },
       ]);
     });
     keyboard.push([
       {
         text: (!curFid ? '✅ ' : '⬜ ') + 'بدون پوشه',
-        callback_data: 'ed:setfld:' + hash + ':none:' + page,
+        callback_data: 'ed:setfld:' + hash + ':none:' + page + ':' + fId,
       },
     ]);
   }
 
-  keyboard.push([{ text: '🔙 بازگشت', callback_data: 'ed:pick:' + hash + ':' + page }]);
+  keyboard.push([{ text: '🔙 بازگشت', callback_data: 'ed:pick:' + hash + ':' + page + ':' + fId }]);
   return {
     text: lines.join('\n'),
     markup: { inline_keyboard: keyboard },
@@ -3238,11 +3347,75 @@ async function handleCallback(cb, env) {
     }
     const page = parseInt(data.slice(4), 10) || 1;
     const state = await loadState(env);
-    const view = buildEditListPage(state.series || {}, page);
+    ensureFoldersState(state);
+    const view = buildEditListPage(state.series || {}, page, 'all', state.folders);
     if (messageId) {
       await editMessageText(env, chatId, messageId, view.text, view.markup, 'HTML');
     }
     await answerCallback(env, cb.id);
+    return;
+  }
+
+  if (data === 'ed:hub') {
+    if (!isAdmin) {
+      await answerCallback(env, cb.id, 'Not allowed.', true);
+      return;
+    }
+    const state = await loadState(env);
+    ensureFoldersState(state);
+    const view = buildEditFilterHub(state);
+    if (messageId) {
+      await editMessageText(env, chatId, messageId, view.text, view.markup, 'HTML');
+    }
+    await answerCallback(env, cb.id);
+    return;
+  }
+
+  if (data.startsWith('ed:v:')) {
+    if (!isAdmin) {
+      await answerCallback(env, cb.id, 'Not allowed.', true);
+      return;
+    }
+    const parts = data.split(':');
+    const filterId = parts[2] || 'all';
+    const page = parseInt(parts[3], 10) || 1;
+    const state = await loadState(env);
+    ensureFoldersState(state);
+    const validFilter = (filterId === 'all' || filterId === 'none' || filterId === 'noprice' || Boolean(state.folders[filterId]))
+      ? filterId
+      : 'all';
+    const view = buildEditListPage(state.series || {}, page, validFilter, state.folders);
+    if (messageId) {
+      await editMessageText(env, chatId, messageId, view.text, view.markup, 'HTML');
+    }
+    await answerCallback(env, cb.id);
+    return;
+  }
+
+  if (data === 'ed:search') {
+    if (!isAdmin) {
+      await answerCallback(env, cb.id, 'Not allowed.', true);
+      return;
+    }
+    const downloads = await loadDownloads(env);
+    const now = Math.floor(Date.now() / 1000);
+    const drafts = (downloads._edit_draft && typeof downloads._edit_draft === 'object') ? downloads._edit_draft : {};
+    drafts[chatId] = {
+      field: 'search',
+      updated_at: now,
+    };
+    downloads._edit_draft = drafts;
+    clearChatDrafts(downloads, chatId, '_edit_draft');
+    await saveDownloads(env, downloads);
+
+    await answerCallback(env, cb.id, 'بخشی از اسم کار رو بفرست');
+    await sendMessage(
+      env,
+      chatId,
+      '🔍 <b>جستجوی سریع برای ویرایش</b>\n\nبخشی از اسم کار مورد نظرت رو بنویس و بفرست (مثلاً <code>grand</code> یا <code>chained</code>):\n(لغو: /cancel)',
+      EDIT_CANCEL_MARKUP,
+      'HTML'
+    );
     return;
   }
 
@@ -3270,14 +3443,16 @@ async function handleCallback(cb, env) {
     const action = parts[1];
     const targetHash = parts[2] || '';
     const page = parseInt(parts[3], 10) || 1;
+    const filterId = parts[4] || 'all';
     const state = await loadState(env);
+    ensureFoldersState(state);
     const seriesMap = state.series || {};
     const key = findSeriesKeyByHash(seriesMap, targetHash);
 
     if (!key || !seriesMap[key]) {
       await answerCallback(env, cb.id, 'این کار دیگر وجود ندارد.', true);
       if (messageId) {
-        const view = buildEditListPage(seriesMap, page);
+        const view = buildEditListPage(seriesMap, page, filterId, state.folders);
         await editMessageText(env, chatId, messageId, view.text, view.markup, 'HTML');
       }
       return;
@@ -3285,7 +3460,7 @@ async function handleCallback(cb, env) {
 
     const item = seriesMap[key];
     if (action === 'pick') {
-      const detail = buildEditDetailView(key, item, page, state.folders || {});
+      const detail = buildEditDetailView(key, item, page, state.folders, filterId);
       if (messageId) {
         await editMessageText(env, chatId, messageId, detail.text, detail.markup, 'HTML');
       }
@@ -3300,6 +3475,7 @@ async function handleCallback(cb, env) {
       key: key,
       field: action,
       page: page,
+      filter_id: filterId,
       updated_at: now,
     };
     downloads._edit_draft = drafts;
@@ -3322,6 +3498,7 @@ async function handleCallback(cb, env) {
     const parts = data.split(':');
     const targetHash = parts[2] || '';
     const page = parseInt(parts[3], 10) || 1;
+    const filterId = parts[4] || 'all';
     const state = await loadState(env);
     ensureFoldersState(state);
     const seriesMap = state.series || {};
@@ -3330,7 +3507,7 @@ async function handleCallback(cb, env) {
       await answerCallback(env, cb.id, 'این کار دیگر وجود ندارد.', true);
       return;
     }
-    const view = buildEditFolderPickerView(key, seriesMap[key], page, state);
+    const view = buildEditFolderPickerView(key, seriesMap[key], page, state, filterId);
     if (messageId) {
       await editMessageText(env, chatId, messageId, view.text, view.markup, 'HTML');
     }
@@ -3347,6 +3524,7 @@ async function handleCallback(cb, env) {
     const targetHash = parts[2] || '';
     const targetFid = parts[3] || 'none';
     const page = parseInt(parts[4], 10) || 1;
+    const filterId = parts[5] || 'all';
     const state = await loadState(env);
     ensureFoldersState(state);
     const seriesMap = state.series || {};
@@ -3364,7 +3542,7 @@ async function handleCallback(cb, env) {
       return;
     }
     await saveState(env, state);
-    const detail = buildEditDetailView(key, seriesMap[key], page, state.folders);
+    const detail = buildEditDetailView(key, seriesMap[key], page, state.folders, filterId);
     if (messageId) {
       await editMessageText(env, chatId, messageId, detail.text, detail.markup, 'HTML');
     }
@@ -3380,6 +3558,7 @@ async function handleCallback(cb, env) {
     const parts = data.split(':');
     const targetHash = parts[2] || '';
     const page = parseInt(parts[3], 10) || 1;
+    const filterId = parts[4] || 'all';
     const state = await loadState(env);
     const seriesMap = state.series || {};
     const key = findSeriesKeyByHash(seriesMap, targetHash);
@@ -3387,7 +3566,7 @@ async function handleCallback(cb, env) {
       await answerCallback(env, cb.id, 'این کار دیگر وجود ندارد.', true);
       return;
     }
-    const view = buildEditPriceView(key, seriesMap[key], page);
+    const view = buildEditPriceView(key, seriesMap[key], page, filterId);
     if (messageId) {
       await editMessageText(env, chatId, messageId, view.text, view.markup, 'HTML');
     }
@@ -3404,6 +3583,7 @@ async function handleCallback(cb, env) {
     const targetHash = parts[2] || '';
     const priceKey = parts[3] || '';
     const page = parseInt(parts[4], 10) || 1;
+    const filterId = parts[5] || 'all';
     if (!Object.prototype.hasOwnProperty.call(PRICE_FIELDS, priceKey)) {
       await answerCallback(env, cb.id, 'بخش نامعتبر است.', true);
       return;
@@ -3426,6 +3606,7 @@ async function handleCallback(cb, env) {
       key: key,
       field: 'price_' + priceKey,
       page: page,
+      filter_id: filterId,
       updated_at: now,
     };
     downloads._edit_draft = drafts;
@@ -3451,6 +3632,7 @@ async function handleCallback(cb, env) {
     const parts = data.split(':');
     const targetHash = parts[2] || '';
     const page = parseInt(parts[3], 10) || 1;
+    const filterId = parts[4] || 'all';
     const state = await loadState(env);
     const seriesMap = state.series || {};
     const key = findSeriesKeyByHash(seriesMap, targetHash);
@@ -3460,7 +3642,7 @@ async function handleCallback(cb, env) {
     }
     delete seriesMap[key].prices;
     await saveState(env, state);
-    const view = buildEditPriceView(key, seriesMap[key], page);
+    const view = buildEditPriceView(key, seriesMap[key], page, filterId);
     if (messageId) {
       await editMessageText(env, chatId, messageId, view.text, view.markup, 'HTML');
     }
@@ -5516,7 +5698,8 @@ async function processUpdate(update, env) {
     if (clearChatDrafts(downloads, chatId)) await saveDownloads(env, downloads);
 
     const st = await loadState(env);
-    const view = buildEditListPage(st.series || {}, 1);
+    ensureFoldersState(st);
+    const view = buildEditListPage(st.series || {}, 1, 'all', st.folders);
     await sendMessage(env, chatId, view.text, view.markup, 'HTML');
     return;
   }
@@ -5783,7 +5966,60 @@ async function processUpdate(update, env) {
       const pendingEdit = downloads._edit_draft && downloads._edit_draft[chatId];
       if (pendingEdit && (now - (pendingEdit.updated_at || 0)) < 1800) {
         const st = await loadState(env);
+        ensureFoldersState(st);
         const sMap = st.series || {};
+
+        if (pendingEdit.field === 'search') {
+          const q = text.trim().toLowerCase();
+          if (!q) {
+            await sendMessage(env, chatId, '❌ عبارت جستجو نمی‌تواند خالی باشد. دوباره بفرست یا /cancel بزن.');
+            return;
+          }
+          const matches = [];
+          for (const [k, it] of Object.entries(sMap)) {
+            if (!it || typeof it !== 'object') continue;
+            const titleStr = String(it.title || '').toLowerCase();
+            const urlStr = String(it.url || '').toLowerCase();
+            if (titleStr.includes(q) || k.toLowerCase().includes(q) || urlStr.includes(q)) {
+              matches.push({ key: k, item: it });
+            }
+          }
+          if (matches.length === 0) {
+            await sendMessage(
+              env,
+              chatId,
+              '❌ کاری با عبارت «' + text + '» پیدا نشد.\nعبارت دیگری بفرست یا /cancel بزن:',
+              EDIT_CANCEL_MARKUP
+            );
+            return;
+          }
+
+          delete downloads._edit_draft[chatId];
+          await saveDownloads(env, downloads);
+
+          matches.sort(function (a, b) {
+            return String((a.item && a.item.title) || a.key).toLowerCase()
+              .localeCompare(String((b.item && b.item.title) || b.key).toLowerCase());
+          });
+          const shown = matches.slice(0, 15);
+          const kb = shown.map(function (m) {
+            return [{ text: formatEditWorkBtnLabel(m.key, m.item), callback_data: 'ed:pick:' + cacheKeyHash(m.key) + ':1:all' }];
+          });
+          kb.push([
+            { text: '🔍 جستجوی جدید', callback_data: 'ed:search' },
+            { text: '📚 همه کارها', callback_data: 'ed:v:all:1' },
+          ]);
+          const note = matches.length > 15 ? '\n(۱۵ نتیجه اول نمایش داده شد؛ برای دقیق‌تر شدن کلمه کامل‌تری بفرست)' : '';
+          await sendMessage(
+            env,
+            chatId,
+            '🔍 <b>نتایج ویرایش برای «' + escapeHtml(text) + '» (' + matches.length + ' مورد)</b>' + note + '\n\nروی کار مورد نظرت بزن:',
+            { inline_keyboard: kb },
+            'HTML'
+          );
+          return;
+        }
+
         const item = sMap[pendingEdit.key];
         if (!item) {
           delete downloads._edit_draft[chatId];
@@ -5791,6 +6027,8 @@ async function processUpdate(update, env) {
           await sendMessage(env, chatId, '❌ این کار دیگر در لیست وجود ندارد.');
           return;
         }
+        const editPage = pendingEdit.page || 1;
+        const editFilter = pendingEdit.filter_id || 'all';
 
         if (pendingEdit.field === 'title') {
           const newTitle = text.trim().slice(0, 140);
@@ -5804,13 +6042,13 @@ async function processUpdate(update, env) {
           delete downloads._edit_draft[chatId];
           await saveDownloads(env, downloads);
 
+          const detailView = buildEditDetailView(pendingEdit.key, item, editPage, st.folders, editFilter);
           await sendMessage(
             env,
             chatId,
-            '✅ اسم کار با موفقیت ویرایش شد.\n\n' +
-            'از: ' + oldTitle + '\n' +
-            'به: ' + newTitle + '\n\n' +
-            '(پوستر و آخرین چپتر حفظ شدند.)'
+            '✅ اسم کار از «' + escapeHtml(oldTitle) + '» به «' + escapeHtml(newTitle) + '» تغییر کرد.\n\n' + detailView.text,
+            detailView.markup,
+            'HTML'
           );
           return;
         }
@@ -5821,7 +6059,6 @@ async function processUpdate(update, env) {
             await sendMessage(env, chatId, '❌ لینک باید با http:// یا https:// شروع شود. دوباره بفرست یا /cancel بزن.');
             return;
           }
-          const oldUrl = item.url || '-';
           item.url = newUrl;
           delete item.method;
           delete item.last_url;
@@ -5830,13 +6067,13 @@ async function processUpdate(update, env) {
           delete downloads._edit_draft[chatId];
           await saveDownloads(env, downloads);
 
+          const detailView = buildEditDetailView(pendingEdit.key, item, editPage, st.folders, editFilter);
           await sendMessage(
             env,
             chatId,
-            '✅ لینک کار «' + (item.title || pendingEdit.key) + '» با موفقیت ویرایش شد.\n\n' +
-            'لینک قبلی: ' + oldUrl + '\n' +
-            'لینک جدید: ' + newUrl + '\n\n' +
-            '(پوستر و آخرین چپتر حفظ شدند و روش چک روی حالت خودکار قرار گرفت.)'
+            '✅ لینک کار با موفقیت ویرایش شد.\n\n' + detailView.text,
+            detailView.markup,
+            'HTML'
           );
           return;
         }
@@ -5872,7 +6109,7 @@ async function processUpdate(update, env) {
           delete downloads._edit_draft[chatId];
           await saveDownloads(env, downloads);
 
-          const priceView = buildEditPriceView(pendingEdit.key, item, pendingEdit.page || 1);
+          const priceView = buildEditPriceView(pendingEdit.key, item, editPage, editFilter);
           const banner = isClear
             ? ('🗑 قیمت <b>' + label + '</b> پاک شد.')
             : ('✅ قیمت <b>' + label + '</b> روی <code>' + escapeHtml(rawVal) + '</code> ذخیره شد.');
