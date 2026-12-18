@@ -1458,15 +1458,58 @@ function buildPublicNewsMessage(newsItem) {
   return { text: text, markup: markup };
 }
 
+const PRICE_FIELDS = {
+  clean: 'Clean',
+  type: 'Type',
+  translation: 'Translation',
+};
+
+function getSeriesPrices(item) {
+  const raw = (item && item.prices && typeof item.prices === 'object' && !Array.isArray(item.prices))
+    ? item.prices
+    : {};
+  return {
+    clean: String(raw.clean || '').trim(),
+    type: String(raw.type || '').trim(),
+    translation: String(raw.translation || '').trim(),
+  };
+}
+
+function hasAnyPrice(item) {
+  const p = getSeriesPrices(item);
+  return Boolean(p.clean || p.type || p.translation);
+}
+
+function buildPriceAlertText(key, item) {
+  const rawTitle = String((item && item.title) || key || 'کار');
+  const shortTitle = rawTitle.length > 42 ? rawTitle.slice(0, 41) + '…' : rawTitle;
+  const p = getSeriesPrices(item);
+  const fmt = function (v) {
+    if (!v) return 'تعیین نشده';
+    return v.length > 35 ? v.slice(0, 34) + '…' : v;
+  };
+  return (
+    '💰 Price | ' + shortTitle + '\n\n' +
+    'Clean: ' + fmt(p.clean) + '\n' +
+    'Type: ' + fmt(p.type) + '\n' +
+    'Translation: ' + fmt(p.translation)
+  );
+}
+
 function chapterButtonsForUser(url, state, userId, seriesKey) {
   const base = chapterButtons(url);
   if (seriesKey && state && userId) {
     const prefs = getUserNotifyPrefs(state, userId);
     const isFav = prefs.mode === 'selected' && prefs.series.includes(seriesKey);
+    const hash = cacheKeyHash(seriesKey);
     base.inline_keyboard.push([
       {
         text: isFav ? '⭐ حذف از اعلان انتخابی' : '☆ افزودن به اعلان انتخابی',
-        callback_data: 'ntf:card:' + cacheKeyHash(seriesKey),
+        callback_data: 'ntf:card:' + hash,
+      },
+      {
+        text: '💰 Price',
+        callback_data: 'price:show:' + hash,
       },
     ]);
   }
@@ -1584,7 +1627,8 @@ function buildEditListPage(seriesMap, page) {
     try {
       host = new URL(item.url || '').hostname.replace(/^www\./, '');
     } catch (e) {}
-    lines.push('<b>' + num + '. ' + title + '</b>' + (host ? ' • <i>' + escapeHtml(host) + '</i>' : ''));
+    const priceTag = hasAnyPrice(item) ? ' • 💰' : '';
+    lines.push('<b>' + num + '. ' + title + '</b>' + (host ? ' • <i>' + escapeHtml(host) + '</i>' : '') + priceTag);
 
     row.push({ text: '✏️ #' + num, callback_data: 'ed:pick:' + cacheKeyHash(key) + ':' + curPage });
     if (row.length === 2) {
@@ -1617,11 +1661,18 @@ function buildEditDetailView(key, item, page, foldersMap) {
   const fMap = foldersMap || {};
   const fid = item && item.folder_id ? String(item.folder_id) : '';
   const folderTxt = (fid && fMap[fid] && fMap[fid].name) ? escapeHtml(fMap[fid].name) : 'بدون پوشه';
+  const p = getSeriesPrices(item);
+  const priceBlock =
+    '💰 <b>Price:</b>\n' +
+    '  • Clean: ' + escapeHtml(p.clean || 'تعیین نشده') + '\n' +
+    '  • Type: ' + escapeHtml(p.type || 'تعیین نشده') + '\n' +
+    '  • Translation: ' + escapeHtml(p.translation || 'تعیین نشده');
   const text =
     '✏️ <b>ویرایش کار</b>\n\n' +
     '📚 <b>اسم فعلی:</b> ' + title + '\n' +
     '🔗 <b>لینک فعلی:</b> <code>' + url + '</code>\n' +
     '📁 <b>پوشه:</b> ' + folderTxt + '\n' +
+    priceBlock + '\n' +
     '📖 <b>آخرین چپتر:</b> ' + lastCh + '\n' +
     '🖼 <b>پوستر:</b> ' + posterTxt + '\n\n' +
     'کدام مورد را می‌خواهی ویرایش کنی؟ (پوستر و آخرین چپتر حفظ می‌شوند)';
@@ -1631,11 +1682,41 @@ function buildEditDetailView(key, item, page, foldersMap) {
         { text: '📝 تغییر اسم', callback_data: 'ed:title:' + hash + ':' + page },
         { text: '🔗 تغییر لینک', callback_data: 'ed:url:' + hash + ':' + page },
       ],
-      [{ text: '📁 تغییر پوشه', callback_data: 'ed:fld:' + hash + ':' + page }],
+      [
+        { text: '📁 تغییر پوشه', callback_data: 'ed:fld:' + hash + ':' + page },
+        { text: '💰 تنظیم Price', callback_data: 'ed:pr:' + hash + ':' + page },
+      ],
       [{ text: '🔙 بازگشت به لیست', callback_data: 'edp:' + page }],
     ],
   };
   return { text: text, markup: markup };
+}
+
+function buildEditPriceView(key, item, page) {
+  const hash = cacheKeyHash(key);
+  const title = escapeHtml((item && item.title) || key);
+  const p = getSeriesPrices(item);
+  const text =
+    '💰 <b>تنظیم Price</b>\n\n' +
+    '📚 <b>کار:</b> ' + title + '\n\n' +
+    '• <b>Clean:</b> ' + escapeHtml(p.clean || 'تعیین نشده') + '\n' +
+    '• <b>Type:</b> ' + escapeHtml(p.type || 'تعیین نشده') + '\n' +
+    '• <b>Translation:</b> ' + escapeHtml(p.translation || 'تعیین نشده') + '\n\n' +
+    'برای تعیین یا ویرایش قیمت هر بخش روی دکمه‌اش بزن:';
+  const rows = [
+    [
+      { text: '🧹 Clean', callback_data: 'ed:prset:' + hash + ':clean:' + page },
+      { text: '🔤 Type', callback_data: 'ed:prset:' + hash + ':type:' + page },
+    ],
+    [
+      { text: '🌐 Translation', callback_data: 'ed:prset:' + hash + ':translation:' + page },
+    ],
+  ];
+  if (hasAnyPrice(item)) {
+    rows.push([{ text: '🗑 پاک کردن همه قیمت‌ها', callback_data: 'ed:prclr:' + hash + ':' + page }]);
+  }
+  rows.push([{ text: '🔙 بازگشت به ویرایش کار', callback_data: 'ed:pick:' + hash + ':' + page }]);
+  return { text: text, markup: { inline_keyboard: rows } };
 }
 
 function buildBroadcastPreviewText(draft, recipientCount) {
@@ -3027,6 +3108,19 @@ async function handleCallback(cb, env) {
     if (stateDirty) await saveState(env, accessState);
   }
 
+  if (data.startsWith('price:show:')) {
+    const targetHash = data.slice(11).trim();
+    const state = await loadState(env);
+    const seriesMap = state.series || {};
+    const key = findSeriesKeyByHash(seriesMap, targetHash);
+    if (!key || !seriesMap[key]) {
+      await answerCallback(env, cb.id, 'این کار دیگر در لیست نیست.', true);
+      return;
+    }
+    await answerCallback(env, cb.id, buildPriceAlertText(key, seriesMap[key]), true);
+    return;
+  }
+
   if (data.startsWith('ntf:')) {
     const parts = data.split(':');
     const action = parts[1] || '';
@@ -3275,6 +3369,102 @@ async function handleCallback(cb, env) {
       await editMessageText(env, chatId, messageId, detail.text, detail.markup, 'HTML');
     }
     await answerCallback(env, cb.id, '✅ پوشه کار ذخیره شد');
+    return;
+  }
+
+  if (data.startsWith('ed:pr:')) {
+    if (!isAdmin) {
+      await answerCallback(env, cb.id, 'Not allowed.', true);
+      return;
+    }
+    const parts = data.split(':');
+    const targetHash = parts[2] || '';
+    const page = parseInt(parts[3], 10) || 1;
+    const state = await loadState(env);
+    const seriesMap = state.series || {};
+    const key = findSeriesKeyByHash(seriesMap, targetHash);
+    if (!key || !seriesMap[key]) {
+      await answerCallback(env, cb.id, 'این کار دیگر وجود ندارد.', true);
+      return;
+    }
+    const view = buildEditPriceView(key, seriesMap[key], page);
+    if (messageId) {
+      await editMessageText(env, chatId, messageId, view.text, view.markup, 'HTML');
+    }
+    await answerCallback(env, cb.id);
+    return;
+  }
+
+  if (data.startsWith('ed:prset:')) {
+    if (!isAdmin) {
+      await answerCallback(env, cb.id, 'Not allowed.', true);
+      return;
+    }
+    const parts = data.split(':');
+    const targetHash = parts[2] || '';
+    const priceKey = parts[3] || '';
+    const page = parseInt(parts[4], 10) || 1;
+    if (!Object.prototype.hasOwnProperty.call(PRICE_FIELDS, priceKey)) {
+      await answerCallback(env, cb.id, 'بخش نامعتبر است.', true);
+      return;
+    }
+    const state = await loadState(env);
+    const seriesMap = state.series || {};
+    const key = findSeriesKeyByHash(seriesMap, targetHash);
+    if (!key || !seriesMap[key]) {
+      await answerCallback(env, cb.id, 'این کار دیگر وجود ندارد.', true);
+      return;
+    }
+    const item = seriesMap[key];
+    const p = getSeriesPrices(item);
+    const label = PRICE_FIELDS[priceKey];
+
+    const downloads = await loadDownloads(env);
+    const now = Math.floor(Date.now() / 1000);
+    const drafts = (downloads._edit_draft && typeof downloads._edit_draft === 'object') ? downloads._edit_draft : {};
+    drafts[chatId] = {
+      key: key,
+      field: 'price_' + priceKey,
+      page: page,
+      updated_at: now,
+    };
+    downloads._edit_draft = drafts;
+    clearChatDrafts(downloads, chatId, '_edit_draft');
+    await saveDownloads(env, downloads);
+
+    await answerCallback(env, cb.id, 'قیمت ' + label + ' رو بفرست');
+    const promptMsg =
+      '💰 <b>ویرایش قیمت ' + label + '</b>\n\n' +
+      '📚 <b>کار:</b> ' + escapeHtml(item.title || key) + '\n' +
+      '📌 <b>مقدار فعلی ' + label + ':</b> ' + escapeHtml(p[priceKey] || 'تعیین نشده') + '\n\n' +
+      'قیمت جدید را بفرست (مثلاً: <code>15,000</code> یا <code>۲۰ هزار تومان</code>)\n' +
+      'برای پاک کردن این قیمت، فقط <code>-</code> بفرست (لغو: /cancel):';
+    await sendMessage(env, chatId, promptMsg, EDIT_CANCEL_MARKUP, 'HTML');
+    return;
+  }
+
+  if (data.startsWith('ed:prclr:')) {
+    if (!isAdmin) {
+      await answerCallback(env, cb.id, 'Not allowed.', true);
+      return;
+    }
+    const parts = data.split(':');
+    const targetHash = parts[2] || '';
+    const page = parseInt(parts[3], 10) || 1;
+    const state = await loadState(env);
+    const seriesMap = state.series || {};
+    const key = findSeriesKeyByHash(seriesMap, targetHash);
+    if (!key || !seriesMap[key]) {
+      await answerCallback(env, cb.id, 'این کار دیگر وجود ندارد.', true);
+      return;
+    }
+    delete seriesMap[key].prices;
+    await saveState(env, state);
+    const view = buildEditPriceView(key, seriesMap[key], page);
+    if (messageId) {
+      await editMessageText(env, chatId, messageId, view.text, view.markup, 'HTML');
+    }
+    await answerCallback(env, cb.id, '🗑 همه قیمت‌های این کار پاک شد');
     return;
   }
 
@@ -5650,6 +5840,45 @@ async function processUpdate(update, env) {
           );
           return;
         }
+
+        if (pendingEdit.field && pendingEdit.field.startsWith('price_')) {
+          const priceKey = pendingEdit.field.slice(6);
+          if (!Object.prototype.hasOwnProperty.call(PRICE_FIELDS, priceKey)) {
+            delete downloads._edit_draft[chatId];
+            await saveDownloads(env, downloads);
+            return;
+          }
+          const rawVal = text.trim().replace(/\s+/g, ' ').slice(0, 35);
+          if (!rawVal) {
+            await sendMessage(env, chatId, '❌ مقدار نمی‌تواند خالی باشد. دوباره بفرست یا /cancel بزن.');
+            return;
+          }
+          const label = PRICE_FIELDS[priceKey];
+          const isClear = (rawVal === '-' || rawVal === 'حذف' || rawVal === 'پاک');
+          const pricesObj = (item.prices && typeof item.prices === 'object' && !Array.isArray(item.prices))
+            ? item.prices
+            : {};
+          if (isClear) {
+            delete pricesObj[priceKey];
+          } else {
+            pricesObj[priceKey] = rawVal;
+          }
+          if (pricesObj.clean || pricesObj.type || pricesObj.translation) {
+            item.prices = pricesObj;
+          } else {
+            delete item.prices;
+          }
+          await saveState(env, st);
+          delete downloads._edit_draft[chatId];
+          await saveDownloads(env, downloads);
+
+          const priceView = buildEditPriceView(pendingEdit.key, item, pendingEdit.page || 1);
+          const banner = isClear
+            ? ('🗑 قیمت <b>' + label + '</b> پاک شد.')
+            : ('✅ قیمت <b>' + label + '</b> روی <code>' + escapeHtml(rawVal) + '</code> ذخیره شد.');
+          await sendMessage(env, chatId, banner + '\n\n' + priceView.text, priceView.markup, 'HTML');
+          return;
+        }
       }
     }
 
@@ -5924,6 +6153,7 @@ async function processUpdate(update, env) {
     const poster = posterId || old.poster_file_id;
     if (poster) seriesMap[key].poster_file_id = poster;
     if (old.folder_id) seriesMap[key].folder_id = old.folder_id;
+    if (old.prices && typeof old.prices === 'object' && !Array.isArray(old.prices)) seriesMap[key].prices = old.prices;
     state.series = seriesMap;
     await saveState(env, state);
     const statusLabel = resolved.existedSameUrl
