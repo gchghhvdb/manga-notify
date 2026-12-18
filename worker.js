@@ -1593,19 +1593,8 @@ function buildNotifyPage(state, userId, page) {
   };
 }
 
-function formatEditWorkBtnLabel(key, item) {
-  const rawTitle = String((item && item.title) || key || 'Work');
-  let hostTag = '';
-  try {
-    const h = new URL((item && item.url) || '').hostname.replace(/^www\./, '');
-    const main = h.split('.')[0] || '';
-    if (main) hostTag = main.slice(0, 12);
-  } catch (e) {}
-  const priceBadge = hasAnyPrice(item) ? ' 💰' : '';
-  const suffix = (hostTag ? ' • ' + hostTag : '') + priceBadge;
-  const maxTitle = Math.max(18, 42 - suffix.length);
-  const shortTitle = rawTitle.length > maxTitle ? rawTitle.slice(0, maxTitle - 1) + '…' : rawTitle;
-  return '✏️ ' + shortTitle + suffix;
+function makeEditStartPayload(key) {
+  return 'e_' + cacheKeyHash(key);
 }
 
 function buildEditFilterHub(state) {
@@ -1665,7 +1654,7 @@ function buildEditFilterHub(state) {
   };
 }
 
-function buildEditListPage(seriesMap, page, filterId, foldersMap) {
+function buildEditListPage(seriesMap, page, filterId, foldersMap, botUsername) {
   const fMap = (foldersMap && typeof foldersMap === 'object' && !Array.isArray(foldersMap)) ? foldersMap : {};
   const activeFilter = filterId || 'all';
   const allEntries = Object.entries(seriesMap || {});
@@ -1727,18 +1716,29 @@ function buildEditListPage(seriesMap, page, filterId, foldersMap) {
   const lines = [
     '✏️ <b>ویرایش کار — ' + headerLabel + ' (' + sorted.length + ' مورد)</b>',
     'صفحه ' + curPage + ' از ' + totalPages + ' • روی اسم کار بزن تا ویرایشش کنی (💰 = قیمت دارد):',
+    '',
   ];
 
-  slice.forEach(function (pair) {
+  let fallbackRow = [];
+  slice.forEach(function (pair, i) {
     const key = pair[0];
     const item = pair[1] || {};
-    keyboard.push([
-      {
-        text: formatEditWorkBtnLabel(key, item),
-        callback_data: 'ed:pick:' + cacheKeyHash(key) + ':' + curPage + ':' + activeFilter,
-      },
-    ]);
+    const num = start + i + 1;
+    const title = escapeHtml(item.title || key);
+    const priceTag = hasAnyPrice(item) ? ' 💰' : '';
+    if (botUsername) {
+      const deepLink = 'https://t.me/' + botUsername + '?start=' + makeEditStartPayload(key);
+      lines.push('<b>' + num + '. <a href="' + deepLink + '">' + title + '</a></b>' + priceTag);
+    } else {
+      lines.push('<b>' + num + '. ' + title + '</b>' + priceTag);
+      fallbackRow.push({ text: '✏️ #' + num, callback_data: 'ed:pick:' + cacheKeyHash(key) + ':' + curPage + ':' + activeFilter });
+      if (fallbackRow.length === 2) {
+        keyboard.push(fallbackRow);
+        fallbackRow = [];
+      }
+    }
   });
+  if (fallbackRow.length > 0) keyboard.push(fallbackRow);
 
   if (totalPages > 1) {
     const navRow = [];
@@ -3346,9 +3346,9 @@ async function handleCallback(cb, env) {
       return;
     }
     const page = parseInt(data.slice(4), 10) || 1;
-    const state = await loadState(env);
+    const [state, botUsername] = await Promise.all([loadState(env), getBotUsername(env)]);
     ensureFoldersState(state);
-    const view = buildEditListPage(state.series || {}, page, 'all', state.folders);
+    const view = buildEditListPage(state.series || {}, page, 'all', state.folders, botUsername);
     if (messageId) {
       await editMessageText(env, chatId, messageId, view.text, view.markup, 'HTML');
     }
@@ -3379,12 +3379,12 @@ async function handleCallback(cb, env) {
     const parts = data.split(':');
     const filterId = parts[2] || 'all';
     const page = parseInt(parts[3], 10) || 1;
-    const state = await loadState(env);
+    const [state, botUsername] = await Promise.all([loadState(env), getBotUsername(env)]);
     ensureFoldersState(state);
     const validFilter = (filterId === 'all' || filterId === 'none' || filterId === 'noprice' || Boolean(state.folders[filterId]))
       ? filterId
       : 'all';
-    const view = buildEditListPage(state.series || {}, page, validFilter, state.folders);
+    const view = buildEditListPage(state.series || {}, page, validFilter, state.folders, botUsername);
     if (messageId) {
       await editMessageText(env, chatId, messageId, view.text, view.markup, 'HTML');
     }
@@ -3452,7 +3452,8 @@ async function handleCallback(cb, env) {
     if (!key || !seriesMap[key]) {
       await answerCallback(env, cb.id, 'این کار دیگر وجود ندارد.', true);
       if (messageId) {
-        const view = buildEditListPage(seriesMap, page, filterId, state.folders);
+        const botUsername = await getBotUsername(env);
+        const view = buildEditListPage(seriesMap, page, filterId, state.folders, botUsername);
         await editMessageText(env, chatId, messageId, view.text, view.markup, 'HTML');
       }
       return;
@@ -5697,9 +5698,9 @@ async function processUpdate(update, env) {
     const downloads = await loadDownloads(env);
     if (clearChatDrafts(downloads, chatId)) await saveDownloads(env, downloads);
 
-    const st = await loadState(env);
+    const [st, botUsername] = await Promise.all([loadState(env), getBotUsername(env)]);
     ensureFoldersState(st);
-    const view = buildEditListPage(st.series || {}, 1, 'all', st.folders);
+    const view = buildEditListPage(st.series || {}, 1, 'all', st.folders, botUsername);
     await sendMessage(env, chatId, view.text, view.markup, 'HTML');
     return;
   }
@@ -6001,19 +6002,41 @@ async function processUpdate(update, env) {
             return String((a.item && a.item.title) || a.key).toLowerCase()
               .localeCompare(String((b.item && b.item.title) || b.key).toLowerCase());
           });
+          const botUsername = await getBotUsername(env);
           const shown = matches.slice(0, 15);
-          const kb = shown.map(function (m) {
-            return [{ text: formatEditWorkBtnLabel(m.key, m.item), callback_data: 'ed:pick:' + cacheKeyHash(m.key) + ':1:all' }];
+          const note = matches.length > 15 ? '\n(۱۵ نتیجه اول نمایش داده شد؛ برای دقیق‌تر شدن کلمه کامل‌تری بفرست)' : '';
+          const resLines = [
+            '🔍 <b>نتایج ویرایش برای «' + escapeHtml(text) + '» (' + matches.length + ' مورد)</b>' + note,
+            'روی اسم کار بزن تا ویرایشش کنی (💰 = قیمت دارد):',
+            '',
+          ];
+          const kb = [];
+          let fbRow = [];
+          shown.forEach(function (m, idx) {
+            const num = idx + 1;
+            const t = escapeHtml((m.item && m.item.title) || m.key);
+            const pTag = hasAnyPrice(m.item) ? ' 💰' : '';
+            if (botUsername) {
+              const deepLink = 'https://t.me/' + botUsername + '?start=' + makeEditStartPayload(m.key);
+              resLines.push('<b>' + num + '. <a href="' + deepLink + '">' + t + '</a></b>' + pTag);
+            } else {
+              resLines.push('<b>' + num + '. ' + t + '</b>' + pTag);
+              fbRow.push({ text: '✏️ #' + num, callback_data: 'ed:pick:' + cacheKeyHash(m.key) + ':1:all' });
+              if (fbRow.length === 2) {
+                kb.push(fbRow);
+                fbRow = [];
+              }
+            }
           });
+          if (fbRow.length > 0) kb.push(fbRow);
           kb.push([
             { text: '🔍 جستجوی جدید', callback_data: 'ed:search' },
             { text: '📚 همه کارها', callback_data: 'ed:v:all:1' },
           ]);
-          const note = matches.length > 15 ? '\n(۱۵ نتیجه اول نمایش داده شد؛ برای دقیق‌تر شدن کلمه کامل‌تری بفرست)' : '';
           await sendMessage(
             env,
             chatId,
-            '🔍 <b>نتایج ویرایش برای «' + escapeHtml(text) + '» (' + matches.length + ' مورد)</b>' + note + '\n\nروی کار مورد نظرت بزن:',
+            resLines.join('\n'),
             { inline_keyboard: kb },
             'HTML'
           );
@@ -6293,6 +6316,24 @@ async function processUpdate(update, env) {
       const foundEntry = findSeriesEntryByStartPayload(seriesMap, startParam);
       if (foundEntry) {
         await sendSeriesCard(env, chatId, foundEntry.item, state, foundEntry.key);
+      } else {
+        await sendMessage(env, chatId, '❌ این کار پیدا نشد.');
+      }
+      return;
+    }
+
+    if (startParam && startParam.startsWith('e_')) {
+      await deleteMessage(env, chatId, message.message_id);
+      if (!isAdmin) {
+        await sendMessage(env, chatId, 'Not allowed.');
+        return;
+      }
+      const targetHash = startParam.slice(2).trim();
+      const foundKey = findSeriesKeyByHash(seriesMap, targetHash);
+      if (foundKey && seriesMap[foundKey]) {
+        ensureFoldersState(state);
+        const detail = buildEditDetailView(foundKey, seriesMap[foundKey], 1, state.folders, 'all');
+        await sendMessage(env, chatId, detail.text, detail.markup, 'HTML');
       } else {
         await sendMessage(env, chatId, '❌ این کار پیدا نشد.');
       }
