@@ -1504,7 +1504,7 @@ function chapterButtonsForUser(url, state, userId, seriesKey) {
     const hash = cacheKeyHash(seriesKey);
     base.inline_keyboard.push([
       {
-        text: isFav ? '⭐ حذف از اعلان انتخابی' : '☆ افزودن به اعلان انتخابی',
+        text: isFav ? '⭐ اعلان انتخابی' : '☆ اعلان انتخابی',
         callback_data: 'ntf:card:' + hash,
       },
       {
