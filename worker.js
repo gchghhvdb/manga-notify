@@ -2475,12 +2475,17 @@ async function fetchGistFileText(env, filename) {
   const file = data.files[filename];
   if (!file) return null;
   if (file.truncated && file.raw_url) {
-    const rawResp = await fetch(file.raw_url, {
+    let rawResp = await fetch(file.raw_url, {
       headers: {
         'Authorization': 'token ' + env.GIST_TOKEN,
         'User-Agent': 'manga-bot',
       },
     });
+    if (!rawResp.ok) {
+      rawResp = await fetch(file.raw_url, {
+        headers: { 'User-Agent': 'manga-bot' },
+      });
+    }
     if (!rawResp.ok) {
       throw new Error('Gist raw load failed (' + filename + '): HTTP ' + rawResp.status);
     }
@@ -2523,12 +2528,28 @@ async function saveState(env, state) {
 
 async function loadDownloads(env) {
   const raw = await fetchGistFileText(env, DOWNLOADS_FILE);
-  if (raw === null) return {};
-  const parsed = JSON.parse(raw);
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    throw new Error('Invalid downloads.json payload');
+  if (raw === null || !String(raw).trim()) return {};
+  try {
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return {};
+    }
+    return parsed;
+  } catch (e) {
+    console.error('Corrupted downloads.json, falling back to {}:', e);
+    return {};
   }
-  return parsed;
+}
+
+async function safeClearChatDrafts(env, chatId) {
+  try {
+    const downloads = await loadDownloads(env);
+    if (clearChatDrafts(downloads, chatId)) {
+      await saveDownloads(env, downloads);
+    }
+  } catch (e) {
+    console.error('safeClearChatDrafts error:', e);
+  }
 }
 
 async function saveDownloads(env, downloads) {
@@ -5674,8 +5695,7 @@ async function processUpdate(update, env) {
   const command = text.split(/[\s@]/)[0].toLowerCase();
 
   if (command === '/cancel') {
-    const downloads = await loadDownloads(env);
-    if (clearChatDrafts(downloads, chatId)) await saveDownloads(env, downloads);
+    await safeClearChatDrafts(env, chatId);
     await sendMessage(env, chatId, '✅ عملیات لغو شد.');
     return;
   }
@@ -5745,8 +5765,7 @@ async function processUpdate(update, env) {
       await sendMessage(env, chatId, 'Not allowed.');
       return;
     }
-    const downloads = await loadDownloads(env);
-    if (clearChatDrafts(downloads, chatId)) await saveDownloads(env, downloads);
+    await safeClearChatDrafts(env, chatId);
 
     const [st, botUsername] = await Promise.all([loadState(env), getBotUsername(env)]);
     ensureFoldersState(st);
@@ -5812,8 +5831,7 @@ async function processUpdate(update, env) {
       await sendMessage(env, chatId, 'Not allowed.');
       return;
     }
-    const downloads = await loadDownloads(env);
-    if (clearChatDrafts(downloads, chatId)) await saveDownloads(env, downloads);
+    await safeClearChatDrafts(env, chatId);
 
     const st = await loadState(env);
     if (ensureFoldersState(st)) {
@@ -5852,10 +5870,7 @@ async function processUpdate(update, env) {
   }
 
   if (command === '/stitchmenu') {
-    const downloads = await loadDownloads(env);
-    if (clearChatDrafts(downloads, chatId)) {
-      await saveDownloads(env, downloads);
-    }
+    await safeClearChatDrafts(env, chatId);
     await sendMessage(
       env,
       chatId,
@@ -5893,8 +5908,7 @@ async function processUpdate(update, env) {
   }
 
   if (command === '/stitchzip') {
-    const downloads = await loadDownloads(env);
-    if (clearChatDrafts(downloads, chatId)) await saveDownloads(env, downloads);
+    await safeClearChatDrafts(env, chatId);
     await sendMessage(
       env,
       chatId,
@@ -6421,8 +6435,7 @@ async function processUpdate(update, env) {
 
     await sendMessage(env, chatId, '🏠 منوی اصلی\n\nچه کاری انجام بدهیم؟', mainMenuKeyboard(isAdmin));
   } else if (command === '/menu') {
-    const downloads = await loadDownloads(env);
-    if (clearChatDrafts(downloads, chatId)) await saveDownloads(env, downloads);
+    await safeClearChatDrafts(env, chatId);
     await sendMessage(env, chatId, '🏠 منوی اصلی\n\nچه کاری انجام بدهیم؟', mainMenuKeyboard(isAdmin));
   } else if (command === '/admin') {
     if (!isAdmin) { await sendMessage(env, chatId, 'Not allowed.'); return; }
@@ -6557,11 +6570,24 @@ export default {
       return new Response('Forbidden', { status: 403 });
     }
 
+    let body = null;
     try {
-      const body = await request.json();
+      body = await request.json();
       await processUpdate(body, env);
     } catch (e) {
       console.error(e);
+      try {
+        const msg = body && (body.message || (body.callback_query && body.callback_query.message));
+        const from = body && ((body.message && body.message.from) || (body.callback_query && body.callback_query.from));
+        const cid = msg && msg.chat && msg.chat.id ? String(msg.chat.id) : '';
+        const fid = from && from.id ? String(from.id) : cid;
+        if (cid && isAdminUser(env, fid, cid)) {
+          const errText = (e && e.message) ? String(e.message) : String(e || 'Unknown error');
+          await sendMessage(env, cid, '⚠️ خطای ربات: ' + errText.slice(0, 300));
+        }
+      } catch (innerErr) {
+        console.error('Error reporting failed:', innerErr);
+      }
     }
     return new Response('OK', { status: 200 });
   },
