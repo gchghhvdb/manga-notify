@@ -9,7 +9,7 @@ from .common import looks_paid, norm
 
 NAME = "rss_feeds"
 DOMAINS = ("shonenjumpplus.", "comic-days.", "webtoons.")
-_GIGAVIEWER_HOSTS = ("shonenjumpplus.", "comic-days.")
+_GIGAVIEWER_HOSTS = ("shonenjumpplus.",)
 _GIGAVIEWER_PAID_RE = re.compile(
     r"先読み|有料|コイン|ポイント(?:で読む|消費|必要)|購入(?:して読む|が必要)|レンタル|鍵で読む"
 )
@@ -28,6 +28,8 @@ def matches_url(url):
 
 def _is_entry_paid(url, combined, series_title=""):
     host = (urlparse(str(url or "")).netloc or "").lower()
+    if "comic-days." in host:
+        return False
     if any(h in host for h in _GIGAVIEWER_HOSTS) and _GIGAVIEWER_PAID_RE.search(combined):
         return True
     if "webtoons." in host and _WEBTOONS_PAID_RE.search(combined):
