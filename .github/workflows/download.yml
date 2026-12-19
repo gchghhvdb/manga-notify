@@ -104,8 +104,10 @@ jobs:
         id: camo_cache
         uses: actions/cache@v4
         with:
-          path: ~/.cache/camoufox
-          key: camoufox-${{ runner.os }}-${{ steps.camo_lib.outputs.ver }}
+          path: |
+            ~/.cache/camoufox
+            ~/.cache/camoucat
+          key: camoucat-${{ runner.os }}-${{ steps.camo_lib.outputs.ver }}-v2
 
       - name: Install stealth browser (fallback only)
         if: steps.fast.outputs.need_browser == 'true'
@@ -118,19 +120,21 @@ jobs:
           if [ "$CACHE_HIT" != "true" ]; then
             for i in 1 2 3; do
               python -m camoufox fetch && break
-              if [ "$i" -eq 3 ]; then rm -rf ~/.cache/camoufox; exit 1; fi
+              if [ "$i" -eq 3 ]; then rm -rf ~/.cache/camoufox ~/.cache/camoucat; exit 1; fi
               echo "camoufox fetch failed (attempt $i), retrying..."
               sleep $((i * 5))
             done
           fi
-          if [ "$SMART_MODE" = "true" ] || echo "$CHAPTER_URL" | grep -qiE "comix\.(li|ws|st|to)"; then
-            command -v xvfb-run >/dev/null 2>&1 || (sudo apt-get update && sudo apt-get install -y xvfb)
+          if [ "$SMART_MODE" = "true" ] || echo "$CHAPTER_URL" | grep -qiE "comix\.(li|ws|st|to)|hivetoon|hivecomic"; then
+            if ! command -v xvfb-run >/dev/null 2>&1 || ! command -v ffmpeg >/dev/null 2>&1; then
+              sudo apt-get update && sudo apt-get install -y xvfb ffmpeg
+            fi
           fi
 
       - name: Download chapter (browser fallback)
         if: steps.fast.outputs.need_browser == 'true'
         run: |
-          if { [ "$SMART_MODE" = "true" ] || echo "$CHAPTER_URL" | grep -qiE "comix\.(li|ws|st|to)"; } && command -v xvfb-run >/dev/null 2>&1; then
+          if { [ "$SMART_MODE" = "true" ] || echo "$CHAPTER_URL" | grep -qiE "comix\.(li|ws|st|to)|hivetoon|hivecomic"; } && command -v xvfb-run >/dev/null 2>&1; then
             xvfb-run --auto-servernum --server-args="-screen 0 1366x768x24" python download.py --browser
           else
             python download.py --browser
