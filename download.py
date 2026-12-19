@@ -1159,24 +1159,166 @@ def extract_mangafire_on_page(page, url, captured):
     return html, [], cookies, images
 
 
+def _create_camoufox_context():
+    """Creates a stealth Camoufox/Camoucat context matched to Linux Xvfb without OS/canvas fingerprint leaks."""
+    from camoufox.sync_api import Camoufox
+
+    use_headed = bool(os.environ.get("DISPLAY"))
+    base_kwargs = {"headless": (False if use_headed else True), "geoip": True}
+    optional_keys = []
+    if sys.platform.startswith("linux"):
+        optional_keys.append(("os", "linux"))
+    if use_headed:
+        optional_keys.append(("humanize", True))
+    optional_keys.append(("i_know_what_im_doing", True))
+
+    kwargs = dict(base_kwargs)
+    for k, v in optional_keys:
+        kwargs[k] = v
+
+    while True:
+        try:
+            return Camoufox(**kwargs)
+        except TypeError as e:
+            err_msg = str(e)
+            dropped = False
+            for k, _ in list(optional_keys):
+                if k in kwargs and (k in err_msg or "unexpected keyword" in err_msg):
+                    kwargs.pop(k, None)
+                    dropped = True
+                    if k in err_msg:
+                        break
+            if not dropped:
+                for k, _ in reversed(optional_keys):
+                    if k in kwargs:
+                        kwargs.pop(k, None)
+                        dropped = True
+                        break
+            if not dropped:
+                return Camoufox(**base_kwargs)
+
+
+def _has_host_cf_clearance(page, target_url=None):
+    """Checks specifically if cf_clearance exists for the current/target host (not another domain)."""
+    check_url = target_url or getattr(page, "url", "") or ""
+    target_host = urlparse(check_url).netloc.lower().split(":", 1)[0]
+    try:
+        cookies = page.context.cookies([check_url]) if check_url.startswith("http") else page.context.cookies()
+    except Exception:
+        try:
+            cookies = page.context.cookies()
+        except Exception:
+            return False
+    for c in cookies:
+        if c.get("name") != "cf_clearance":
+            continue
+        dom = (c.get("domain") or "").lstrip(".").lower()
+        if not target_host or not dom or target_host == dom or target_host.endswith("." + dom):
+            return True
+    return False
+
+
+def _click_turnstile_widget(page, attempt=1, label="cf"):
+    """Finds and clicks the Cloudflare Turnstile checkbox across cross-origin frames and closed Shadow DOM wrappers."""
+    x_offsets = (28.0, 32.0, 26.0, 35.0, 30.0)
+    x_off = x_offsets[(attempt - 1) % len(x_offsets)]
+    y_jitter = (-2.0, 0.0, 2.0, -1.0, 1.0)[(attempt - 1) % 5]
+
+    frame_urls = []
+    for frame in page.frames:
+        f_url = (frame.url or "").lower()
+        if f_url and f_url != "about:blank":
+            frame_urls.append(f_url[:90])
+        if any(tok in f_url for tok in ("challenges.cloudflare.com", "turnstile", "/cdn-cgi/challenge-platform/")):
+            try:
+                el = frame.frame_element()
+                box = el.bounding_box()
+                if box and box["width"] > 10 and box["height"] > 10:
+                    cx = box["x"] + min(x_off, box["width"] * 0.25)
+                    cy = box["y"] + (box["height"] / 2.0) + y_jitter
+                    page.mouse.move(max(1.0, cx - 35), max(1.0, cy - 14), steps=10)
+                    page.mouse.move(cx, cy, steps=14)
+                    page.wait_for_timeout(240)
+                    page.mouse.down()
+                    page.wait_for_timeout(85)
+                    page.mouse.up()
+                    print(f"[{label}] clicked turnstile frame at ({int(cx)}, {int(cy)}) box=({int(box['width'])}x{int(box['height'])})")
+                    return True
+            except Exception as e:
+                print(f"[{label}] frame click err: {str(e)[:60]}")
+
+    try:
+        box = page.evaluate(
+            """() => {
+                const sels = [
+                    'iframe[src*="challenges.cloudflare.com"]',
+                    'iframe[src*="turnstile"]',
+                    'iframe[src*="challenge-platform"]',
+                    '.cf-turnstile',
+                    '#turnstile-wrapper',
+                    'input[name="cf-turnstile-response"]',
+                    '#challenge-stage',
+                ];
+                let fallback = null;
+                for (const s of sels) {
+                    const els = document.querySelectorAll(s);
+                    for (const el of els) {
+                        let target = el;
+                        if (el.tagName === 'INPUT' && el.parentElement) {
+                            target = el.parentElement;
+                            if (target.getBoundingClientRect().width < 20 && target.parentElement) {
+                                target = target.parentElement;
+                            }
+                        }
+                        const r = target.getBoundingClientRect();
+                        if (r.width > 10 && r.height > 10) {
+                            const rectObj = { x: r.x, y: r.y, width: r.width, height: r.height };
+                            if (r.width >= 200 && r.width <= 450 && r.height >= 45 && r.height <= 120) {
+                                return rectObj;
+                            }
+                            if (!fallback) fallback = rectObj;
+                        }
+                    }
+                }
+                return fallback;
+            }"""
+        )
+        if box:
+            cx = box["x"] + min(x_off, box["width"] * 0.22)
+            cy = box["y"] + (box["height"] / 2.0) + y_jitter
+            page.mouse.move(max(1.0, cx - 30), max(1.0, cy - 10), steps=10)
+            page.mouse.move(cx, cy, steps=14)
+            page.wait_for_timeout(240)
+            page.mouse.down()
+            page.wait_for_timeout(85)
+            page.mouse.up()
+            print(f"[{label}] clicked turnstile box at ({int(cx)}, {int(cy)}) box=({int(box['width'])}x{int(box['height'])})")
+            return True
+    except Exception as e:
+        print(f"[{label}] box click err: {str(e)[:60]}")
+
+    if attempt <= 2 and frame_urls:
+        print(f"[{label}] no clickable turnstile found; frames={frame_urls[:4]}")
+    return False
+
+
 def fetch_hivetoon_in_browser(page, target_urls, captured):
     browser_images = []
     for idx, img_url in enumerate(target_urls, start=1):
         if img_url in captured:
             ctype, body = captured[img_url]
-            ext = MIME_EXT.get(ctype) or Path(urlparse(img_url).path).suffix.lower() or ".jpg"
-            if ext not in (".jpg", ".jpeg", ".png", ".webp", ".avif"):
-                ext = ".jpg"
+            ext = _detect_image_ext(body, ctype, img_url)
             browser_images.append((f"{idx:03d}{ext}", body))
     if len(browser_images) >= 2:
         print(f"[browser][hivetoon] captured {len(browser_images)}/{len(target_urls)} directly.")
         return browser_images
 
-    print("[browser][hivetoon] opening storage host directly for Turnstile clearance...")
+    storage_host = urlparse(target_urls[0]).netloc.lower()
+    print(f"[browser][hivetoon] opening {storage_host} directly for Turnstile clearance...")
     safe_goto(page, target_urls[0], timeout=45000)
 
     cleared = False
-    for attempt in range(1, 8):
+    for attempt in range(1, 9):
         page.wait_for_timeout(4500)
         try:
             state = page.evaluate(
@@ -1193,8 +1335,7 @@ def fetch_hivetoon_in_browser(page, target_urls, captured):
         except Exception:
             state = {"title": "", "ctype": "", "imgLoaded": False}
 
-        cookie_names = [c["name"] for c in page.context.cookies()]
-        has_cf = "cf_clearance" in cookie_names
+        has_cf = _has_host_cf_clearance(page, target_urls[0])
         title_low = (state.get("title") or "").lower()
         ctype_low = (state.get("ctype") or "").lower()
         is_challenge = (
@@ -1202,80 +1343,37 @@ def fetch_hivetoon_in_browser(page, target_urls, captured):
             or "attention required" in title_low
             or "security" in title_low
         )
+        got_first = target_urls[0] in captured
 
         print(
-            f"[browser][hivetoon] attempt {attempt}/7: "
+            f"[browser][hivetoon] attempt {attempt}/8: "
             f"title={state.get('title', '')[:45]} ctype={ctype_low} "
-            f"imgLoaded={state.get('imgLoaded')} cf_clearance={has_cf}"
+            f"imgLoaded={state.get('imgLoaded')} cf_clearance({storage_host})={has_cf}"
         )
 
-        if ctype_low.startswith("image/") or state.get("imgLoaded") or (has_cf and not is_challenge):
+        if got_first or ctype_low.startswith("image/") or state.get("imgLoaded") or (has_cf and not is_challenge):
             cleared = True
             break
 
-        clicked = False
-        for frame in page.frames:
-            f_url = (frame.url or "").lower()
-            if "challenges.cloudflare.com" in f_url or "turnstile" in f_url:
-                try:
-                    el = frame.frame_element()
-                    box = el.bounding_box()
-                    if box and box["width"] > 10 and box["height"] > 10:
-                        cx = box["x"] + min(30.0, box["width"] * 0.2)
-                        cy = box["y"] + box["height"] / 2.0
-                        page.mouse.move(cx - 25, cy - 10, steps=8)
-                        page.mouse.move(cx, cy, steps=12)
-                        page.wait_for_timeout(300)
-                        page.mouse.click(cx, cy)
-                        clicked = True
-                        print(f"[browser][hivetoon] clicked turnstile frame at ({int(cx)}, {int(cy)})")
-                        break
-                except Exception as e:
-                    print(f"[browser][hivetoon] frame click err: {str(e)[:60]}")
+        # Let attempt 1 finish auto-JS verification before clicking
+        if attempt == 1:
+            page.wait_for_timeout(3000)
+            if target_urls[0] in captured or _has_host_cf_clearance(page, target_urls[0]):
+                cleared = True
+                break
 
-        if not clicked:
-            try:
-                box = page.evaluate(
-                    """() => {
-                        const sels = [
-                            'iframe[src*="challenges.cloudflare.com"]',
-                            'iframe[src*="turnstile"]',
-                            '.cf-turnstile',
-                            '#turnstile-wrapper',
-                            'input[name="cf-turnstile-response"]',
-                        ];
-                        for (const s of sels) {
-                            const el = document.querySelector(s);
-                            if (el) {
-                                const target = el.tagName === 'INPUT' && el.parentElement ? el.parentElement : el;
-                                const r = target.getBoundingClientRect();
-                                if (r.width > 10 && r.height > 10) {
-                                    return { x: r.x, y: r.y, width: r.width, height: r.height };
-                                }
-                            }
-                        }
-                        return null;
-                    }"""
-                )
-                if box:
-                    cx = box["x"] + min(30.0, box["width"] * 0.2)
-                    cy = box["y"] + box["height"] / 2.0
-                    page.mouse.move(cx - 20, cy - 8, steps=8)
-                    page.mouse.move(cx, cy, steps=12)
-                    page.wait_for_timeout(300)
-                    page.mouse.click(cx, cy)
-                    print(f"[browser][hivetoon] clicked turnstile box at ({int(cx)}, {int(cy)})")
-            except Exception as e:
-                print(f"[browser][hivetoon] box click err: {str(e)[:60]}")
+        _click_turnstile_widget(page, attempt=attempt, label="browser][hivetoon")
 
     print(f"[browser][hivetoon] clearance_passed={cleared}, fetching {len(target_urls)} images in-page...")
     browser_images = []
+    req_hdrs = {
+        "Referer": "https://hivetoons.org/",
+        "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+    }
     for idx, img_url in enumerate(target_urls, start=1):
         if img_url in captured:
             ctype, body = captured[img_url]
-            ext = MIME_EXT.get(ctype) or Path(urlparse(img_url).path).suffix.lower() or ".jpg"
-            if ext not in (".jpg", ".jpeg", ".png", ".webp", ".avif"):
-                ext = ".jpg"
+            ext = _detect_image_ext(body, ctype, img_url)
             browser_images.append((f"{idx:03d}{ext}", body))
             continue
 
@@ -1306,13 +1404,24 @@ def fetch_hivetoon_in_browser(page, target_urls, captured):
 
         if res and res.get("ok") and res.get("b64"):
             body = base64.b64decode(res["b64"])
-            if len(body) >= 3000 and not body[:20].lstrip().lower().startswith((b"<!doctype", b"<html")):
+            if _is_valid_image_bytes(body):
                 ctype = res.get("ctype") or ""
-                ext = MIME_EXT.get(ctype) or Path(urlparse(img_url).path).suffix.lower() or ".jpg"
-                if ext not in (".jpg", ".jpeg", ".png", ".webp", ".avif"):
-                    ext = ".jpg"
+                ext = _detect_image_ext(body, ctype, img_url)
                 browser_images.append((f"{idx:03d}{ext}", body))
                 continue
+
+        # Fallback to Playwright context request with cleared cookies
+        try:
+            resp = page.context.request.get(img_url, headers=req_hdrs, timeout=25000)
+            if resp.status == 200:
+                body = resp.body()
+                if _is_valid_image_bytes(body):
+                    ctype = (resp.headers.get("content-type") or "").split(";")[0].strip().lower()
+                    ext = _detect_image_ext(body, ctype, img_url)
+                    browser_images.append((f"{idx:03d}{ext}", body))
+                    continue
+        except Exception:
+            pass
 
         if idx <= 2:
             print(f"[browser][hivetoon] in-page fetch {idx} failed: {res}")
@@ -1511,9 +1620,7 @@ def fetch_browser_on_page(page, url):
 
 
 def fetch_browser_data(url):
-    from camoufox.sync_api import Camoufox
-
-    with Camoufox(headless=True, geoip=True) as browser:
+    with _create_camoufox_context() as browser:
         page = browser.new_page()
         try:
             return fetch_browser_on_page(page, url)
@@ -1592,6 +1699,31 @@ def download_hivetoon_images(img_urls, referer, cookies=None):
             except Exception as e:
                 print(f"[hivetoon] probe {name} error: {str(e)[:60]}")
 
+        proxy_raw = os.environ.get("LUACOMIC_PROXY", "").strip()
+        proxy_dict = (
+            {"http": proxy_raw, "https": proxy_raw}
+            if proxy_raw.startswith(("http://", "https://", "socks")) and "?url=" not in proxy_raw
+            else None
+        )
+        if not chosen_mode and proxy_raw:
+            try:
+                p_hdrs = header_variants[1][1]
+                if proxy_dict:
+                    r = session.get(probe_url, headers=p_hdrs, proxies=proxy_dict, timeout=25)
+                else:
+                    sep = "&" if "?" in proxy_raw else "?"
+                    r = session.get(f"{proxy_raw}{sep}url={quote(probe_url, safe='')}", headers=p_hdrs, timeout=25)
+                ctype = (r.headers.get("content-type") or "").split(";")[0].strip().lower()
+                if r.status_code == 200 and _is_valid_image_bytes(r.content):
+                    chosen_mode = "proxy"
+                    chosen_headers = p_hdrs
+                    probe_result = (r.content, ctype)
+                    print("[hivetoon] LUACOMIC_PROXY mode worked.")
+                else:
+                    print(f"[hivetoon] proxy probe failed: status={r.status_code}")
+            except Exception as e:
+                print(f"[hivetoon] proxy probe error: {str(e)[:60]}")
+
         if not chosen_mode:
             try:
                 wsrv_probe = f"https://wsrv.nl/?url={quote(probe_url, safe='')}&q=95"
@@ -1615,25 +1747,26 @@ def download_hivetoon_images(img_urls, referer, cookies=None):
             ext = ".jpg"
             if idx == 1 and probe_result is not None:
                 content, ctype = probe_result
-                ext = MIME_EXT.get(ctype) or Path(urlparse(url).path).suffix.lower() or ".jpg"
-                if ext not in (".jpg", ".jpeg", ".png", ".webp", ".avif"):
-                    ext = ".jpg"
+                ext = _detect_image_ext(content, ctype, url)
             else:
                 for attempt in range(2):
                     try:
                         if chosen_mode == "direct":
                             r = session.get(url, headers=chosen_headers, timeout=25)
+                        elif chosen_mode == "proxy":
+                            if proxy_dict:
+                                r = session.get(url, headers=chosen_headers, proxies=proxy_dict, timeout=30)
+                            else:
+                                sep = "&" if "?" in proxy_raw else "?"
+                                r = session.get(f"{proxy_raw}{sep}url={quote(url, safe='')}", headers=chosen_headers, timeout=30)
                         else:
                             wsrv_url = f"https://wsrv.nl/?url={quote(url, safe='')}&q=95"
                             r = requests.get(wsrv_url, headers={"Accept": "image/*,*/*;q=0.8"}, timeout=30)
-                        if r.status_code == 200 and len(r.content) >= 3000:
+                        if r.status_code == 200 and _is_valid_image_bytes(r.content):
                             ctype = (r.headers.get("content-type") or "").split(";")[0].strip().lower()
-                            if ctype.startswith("image/") or not r.content[:20].lstrip().lower().startswith((b"<!doctype", b"<html")):
-                                content = r.content
-                                ext = MIME_EXT.get(ctype) or Path(urlparse(url).path).suffix.lower() or ".jpg"
-                                if ext not in (".jpg", ".jpeg", ".png", ".webp", ".avif"):
-                                    ext = ".jpg"
-                                break
+                            content = r.content
+                            ext = _detect_image_ext(content, ctype, url)
+                            break
                     except Exception:
                         pass
                     time.sleep(0.5)
@@ -1732,22 +1865,12 @@ def download_comix_images(img_urls, cookies=None):
 
 def fetch_comix_via_camoufox_api(url):
     """Extracts Comix site key in Camoufox, fetches exact API page list, and downloads images without Referer."""
-    from camoufox.sync_api import Camoufox
-
     comix_mod = getattr(_sites_pkg, "comix", None)
     fn = getattr(comix_mod, "fetch_images_with_browser", None) if comix_mod else None
     if not callable(fn):
         return [], 0
 
-    use_headed = bool(os.environ.get("DISPLAY"))
-    camo_kwargs = {"headless": (False if use_headed else True), "geoip": True}
-    if use_headed:
-        camo_kwargs["humanize"] = True
-    try:
-        ctx_mgr = Camoufox(**camo_kwargs)
-    except TypeError:
-        camo_kwargs.pop("humanize", None)
-        ctx_mgr = Camoufox(**camo_kwargs)
+    ctx_mgr = _create_camoufox_context()
 
     img_urls = []
     cookies = {}
@@ -2454,8 +2577,7 @@ def run_batch(use_browser, is_stitch, target_width, target_height):
     failed_chs = []
     locked_chs = []
     if todo:
-        from camoufox.sync_api import Camoufox
-        with Camoufox(headless=True, geoip=True) as browser:
+        with _create_camoufox_context() as browser:
             page = browser.new_page()
             try:
                 for ch_num, ch_url, item_key in todo:
@@ -3203,8 +3325,7 @@ def smart_clear_cloudflare(page, label="page", max_attempts=8):
             return cf_seen, True
 
         cf_seen = True
-        cookie_names = [c["name"] for c in page.context.cookies()]
-        has_cf_cookie = "cf_clearance" in cookie_names
+        has_cf_cookie = _has_host_cf_clearance(page)
         print(
             f"[smart-cf][{label}] attempt {attempt}/{max_attempts}: "
             f"title={title[:45]} turnstile={has_turnstile} cf_clearance={has_cf_cookie}"
@@ -3212,62 +3333,7 @@ def smart_clear_cloudflare(page, label="page", max_attempts=8):
 
         # Wait a bit for auto-JS challenge on attempt 1 before trying clicks
         page.wait_for_timeout(3500 if attempt == 1 else 4500)
-
-        clicked = False
-        for frame in page.frames:
-            f_url = (frame.url or "").lower()
-            if "challenges.cloudflare.com" in f_url or "turnstile" in f_url:
-                try:
-                    el = frame.frame_element()
-                    box = el.bounding_box()
-                    if box and box["width"] > 10 and box["height"] > 10:
-                        cx = box["x"] + min(30.0, box["width"] * 0.2)
-                        cy = box["y"] + box["height"] / 2.0
-                        page.mouse.move(cx - 28, cy - 12, steps=8)
-                        page.mouse.move(cx, cy, steps=12)
-                        page.wait_for_timeout(280)
-                        page.mouse.click(cx, cy)
-                        clicked = True
-                        print(f"[smart-cf][{label}] clicked Turnstile frame at ({int(cx)}, {int(cy)})")
-                        break
-                except Exception as e:
-                    print(f"[smart-cf][{label}] frame click err: {str(e)[:60]}")
-
-        if not clicked:
-            try:
-                box = page.evaluate(
-                    """() => {
-                        const sels = [
-                            'iframe[src*="challenges.cloudflare.com"]',
-                            'iframe[src*="turnstile"]',
-                            '.cf-turnstile',
-                            '#turnstile-wrapper',
-                            '#challenge-stage',
-                            'input[name="cf-turnstile-response"]',
-                        ];
-                        for (const s of sels) {
-                            const el = document.querySelector(s);
-                            if (el) {
-                                const target = el.tagName === 'INPUT' && el.parentElement ? el.parentElement : el;
-                                const r = target.getBoundingClientRect();
-                                if (r.width > 10 && r.height > 10) {
-                                    return { x: r.x, y: r.y, width: r.width, height: r.height };
-                                }
-                            }
-                        }
-                        return null;
-                    }"""
-                )
-                if box:
-                    cx = box["x"] + min(30.0, box["width"] * 0.2)
-                    cy = box["y"] + box["height"] / 2.0
-                    page.mouse.move(cx - 22, cy - 10, steps=8)
-                    page.mouse.move(cx, cy, steps=12)
-                    page.wait_for_timeout(280)
-                    page.mouse.click(cx, cy)
-                    print(f"[smart-cf][{label}] clicked Turnstile box at ({int(cx)}, {int(cy)})")
-            except Exception as e:
-                print(f"[smart-cf][{label}] box click err: {str(e)[:60]}")
+        _click_turnstile_widget(page, attempt=attempt, label=f"smart-cf][{label}")
 
     # Final check after loop
     try:
@@ -3870,8 +3936,6 @@ def _smart_fetch_in_page(page, img_url):
 
 def smart_run_browser(url):
     """Stage 2 of Smart Downloader: Camoufox (+Xvfb headed) + Universal CF Solver + AI Navigation + Sniffer + Gemini."""
-    from camoufox.sync_api import Camoufox
-
     t0 = time.time()
     use_headed = bool(os.environ.get("DISPLAY"))
     report = {
@@ -3886,15 +3950,7 @@ def smart_run_browser(url):
         "debug": "",
     }
 
-    camo_kwargs = {"headless": (False if use_headed else True), "geoip": True}
-    if use_headed:
-        camo_kwargs["humanize"] = True
-
-    try:
-        ctx_mgr = Camoufox(**camo_kwargs)
-    except TypeError:
-        camo_kwargs.pop("humanize", None)
-        ctx_mgr = Camoufox(**camo_kwargs)
+    ctx_mgr = _create_camoufox_context()
 
     with ctx_mgr as browser:
         page = browser.new_page()
