@@ -840,6 +840,39 @@ function normalizeDigits(str) {
     .replace(/[٠-٩]/g, function (d) { return String(d.charCodeAt(0) - 1632); });
 }
 
+function normalizeSearchText(str) {
+  return normalizeDigits(str)
+    .toLowerCase()
+    .replace(/[\u064B-\u065F\u0670\u0640]/g, '')
+    .replace(/[يیىئ]/g, 'ی')
+    .replace(/[كک]/g, 'ک')
+    .replace(/[ةۀ]/g, 'ه')
+    .replace(/[أإآ]/g, 'ا')
+    .replace(/ؤ/g, 'و')
+    .replace(/[\u200c\u200f\u200e]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function matchesSeriesQuery(key, item, rawQuery, includeUrl) {
+  const qNorm = normalizeSearchText(rawQuery);
+  if (!qNorm) return false;
+  const qCompact = qNorm.replace(/\s+/g, '');
+  const fields = [
+    item && item.title,
+    item && item.title_fa,
+    key,
+  ];
+  if (includeUrl) fields.push(item && item.url);
+  for (let i = 0; i < fields.length; i++) {
+    const fNorm = normalizeSearchText(fields[i]);
+    if (!fNorm) continue;
+    if (fNorm.includes(qNorm)) return true;
+    if (qCompact.length >= 2 && fNorm.replace(/\s+/g, '').includes(qCompact)) return true;
+  }
+  return false;
+}
+
 function buildChapterUrl(baseUrl, chNum) {
   const baseStr = String(baseUrl || '');
   const cleanNum = String(chNum).trim();
@@ -1762,6 +1795,7 @@ function buildEditDetailView(key, item, page, foldersMap, filterId) {
   const hash = cacheKeyHash(key);
   const fId = filterId || 'all';
   const title = escapeHtml((item && item.title) || key);
+  const titleFa = escapeHtml((item && item.title_fa) || 'تعیین نشده');
   const url = escapeHtml((item && item.url) || '-');
   const lastCh = escapeHtml((item && item.last_chapter) || '-');
   const posterTxt = item && item.poster_file_id ? '✅ دارد' : '⬜ ندارد';
@@ -1777,6 +1811,7 @@ function buildEditDetailView(key, item, page, foldersMap, filterId) {
   const text =
     '✏️ <b>ویرایش کار</b>\n\n' +
     '📚 <b>اسم فعلی:</b> ' + title + '\n' +
+    '🇮🇷 <b>اسم فارسی:</b> ' + titleFa + '\n' +
     '🔗 <b>لینک فعلی:</b> <code>' + url + '</code>\n' +
     '📁 <b>پوشه:</b> ' + folderTxt + '\n' +
     priceBlock + '\n' +
@@ -1787,12 +1822,13 @@ function buildEditDetailView(key, item, page, foldersMap, filterId) {
     inline_keyboard: [
       [
         { text: '📝 تغییر اسم', callback_data: 'ed:title:' + hash + ':' + page + ':' + fId },
-        { text: '🔗 تغییر لینک', callback_data: 'ed:url:' + hash + ':' + page + ':' + fId },
+        { text: '🇮🇷 اسم فارسی', callback_data: 'ed:farsi:' + hash + ':' + page + ':' + fId },
       ],
       [
+        { text: '🔗 تغییر لینک', callback_data: 'ed:url:' + hash + ':' + page + ':' + fId },
         { text: '📁 تغییر پوشه', callback_data: 'ed:fld:' + hash + ':' + page + ':' + fId },
-        { text: '💰 تنظیم Price', callback_data: 'ed:pr:' + hash + ':' + page + ':' + fId },
       ],
+      [{ text: '💰 تنظیم Price', callback_data: 'ed:pr:' + hash + ':' + page + ':' + fId }],
       [{ text: '🔙 بازگشت به لیست', callback_data: 'ed:v:' + fId + ':' + page }],
     ],
   };
@@ -2288,7 +2324,7 @@ function buildSearchWorkPage(seriesMap, page) {
 
   const lines = [
     '🔍 <b>جستجو در کارها (' + sorted.length + ' مورد)</b>',
-    'صفحه ' + curPage + ' از ' + totalPages + ' • برای کپی اسم روی آن بزنید و بفرستید (لغو: /cancel):',
+    'صفحه ' + curPage + ' از ' + totalPages + ' • بخشی از اسم فارسی یا انگلیسی کار را بفرستید یا برای کپی روی اسم بزنید (لغو: /cancel):',
     '',
   ];
 
@@ -2297,7 +2333,8 @@ function buildSearchWorkPage(seriesMap, page) {
     const item = pair[1] || {};
     const num = start + i + 1;
     const title = escapeHtml(item.title || key);
-    lines.push('<b>' + num + '.</b> <code>' + title + '</code>');
+    const faPart = item.title_fa ? ('\n└ <code>' + escapeHtml(item.title_fa) + '</code>') : '';
+    lines.push('<b>' + num + '.</b> <code>' + title + '</code>' + faPart);
   });
 
   const keyboard = [];
@@ -3412,7 +3449,7 @@ async function handleCallback(cb, env) {
     await sendMessage(
       env,
       chatId,
-      '🔍 <b>جستجوی سریع برای ویرایش</b>\n\nبخشی از اسم کار مورد نظرت رو بنویس و بفرست (مثلاً <code>grand</code> یا <code>chained</code>):\n(لغو: /cancel)',
+      '🔍 <b>جستجوی سریع برای ویرایش</b>\n\nبخشی از اسم فارسی یا انگلیسی کار مورد نظرت رو بنویس و بفرست:\n(لغو: /cancel)',
       EDIT_CANCEL_MARKUP,
       'HTML'
     );
@@ -3434,7 +3471,7 @@ async function handleCallback(cb, env) {
     return;
   }
 
-  if (data.startsWith('ed:pick:') || data.startsWith('ed:title:') || data.startsWith('ed:url:')) {
+  if (data.startsWith('ed:pick:') || data.startsWith('ed:title:') || data.startsWith('ed:farsi:') || data.startsWith('ed:url:')) {
     if (!isAdmin) {
       await answerCallback(env, cb.id, 'Not allowed.', true);
       return;
@@ -3472,9 +3509,10 @@ async function handleCallback(cb, env) {
     const downloads = await loadDownloads(env);
     const now = Math.floor(Date.now() / 1000);
     const drafts = (downloads._edit_draft && typeof downloads._edit_draft === 'object') ? downloads._edit_draft : {};
+    const draftField = action === 'farsi' ? 'title_fa' : action;
     drafts[chatId] = {
       key: key,
-      field: action,
+      field: draftField,
       page: page,
       filter_id: filterId,
       updated_at: now,
@@ -3483,10 +3521,22 @@ async function handleCallback(cb, env) {
     clearChatDrafts(downloads, chatId, '_edit_draft');
     await saveDownloads(env, downloads);
 
-    await answerCallback(env, cb.id, action === 'title' ? 'اسم جدید رو بفرست' : 'لینک جدید رو بفرست');
-    const promptMsg = action === 'title'
-      ? ('📝 <b>ویرایش اسم کار</b>\n\nاسم فعلی: ' + escapeHtml(item.title || key) + '\n\nاسم جدید را بفرست (پوستر و آخرین چپتر حفظ می‌شود):\n(لغو: /cancel)')
-      : ('🔗 <b>ویرایش لینک کار</b>\n\nکار: ' + escapeHtml(item.title || key) + '\nلینک فعلی: <code>' + escapeHtml(item.url || '-') + '</code>\n\nلینک جدید را بفرست (باید با http شروع شود؛ پوستر و آخرین چپتر حفظ می‌شود):\n(لغو: /cancel)');
+    const toastTxt = action === 'title'
+      ? 'اسم جدید رو بفرست'
+      : (action === 'farsi' ? 'اسم فارسی رو بفرست' : 'لینک جدید رو بفرست');
+    await answerCallback(env, cb.id, toastTxt);
+    let promptMsg;
+    if (action === 'title') {
+      promptMsg = '📝 <b>ویرایش اسم کار</b>\n\nاسم فعلی: ' + escapeHtml(item.title || key) + '\n\nاسم جدید را بفرست (پوستر و آخرین چپتر حفظ می‌شود):\n(لغو: /cancel)';
+    } else if (action === 'farsi') {
+      promptMsg =
+        '🇮🇷 <b>تنظیم اسم فارسی کار</b>\n\n' +
+        '📚 <b>کار:</b> ' + escapeHtml(item.title || key) + '\n' +
+        '🇮🇷 <b>اسم فارسی فعلی:</b> ' + escapeHtml(item.title_fa || 'تعیین نشده') + '\n\n' +
+        'اسم فارسی جدید را بفرست (برای پاک کردن، فقط <code>-</code> بفرست • لغو: /cancel):';
+    } else {
+      promptMsg = '🔗 <b>ویرایش لینک کار</b>\n\nکار: ' + escapeHtml(item.title || key) + '\nلینک فعلی: <code>' + escapeHtml(item.url || '-') + '</code>\n\nلینک جدید را بفرست (باید با http شروع شود؛ پوستر و آخرین چپتر حفظ می‌شود):\n(لغو: /cancel)';
+    }
     await sendMessage(env, chatId, promptMsg, EDIT_CANCEL_MARKUP, 'HTML');
     return;
   }
@@ -5971,17 +6021,14 @@ async function processUpdate(update, env) {
         const sMap = st.series || {};
 
         if (pendingEdit.field === 'search') {
-          const q = text.trim().toLowerCase();
-          if (!q) {
+          if (!normalizeSearchText(text)) {
             await sendMessage(env, chatId, '❌ عبارت جستجو نمی‌تواند خالی باشد. دوباره بفرست یا /cancel بزن.');
             return;
           }
           const matches = [];
           for (const [k, it] of Object.entries(sMap)) {
             if (!it || typeof it !== 'object') continue;
-            const titleStr = String(it.title || '').toLowerCase();
-            const urlStr = String(it.url || '').toLowerCase();
-            if (titleStr.includes(q) || k.toLowerCase().includes(q) || urlStr.includes(q)) {
+            if (matchesSeriesQuery(k, it, text, true)) {
               matches.push({ key: k, item: it });
             }
           }
@@ -6015,12 +6062,13 @@ async function processUpdate(update, env) {
           shown.forEach(function (m, idx) {
             const num = idx + 1;
             const t = escapeHtml((m.item && m.item.title) || m.key);
+            const faSuffix = (m.item && m.item.title_fa) ? (' — ' + escapeHtml(m.item.title_fa)) : '';
             const pTag = hasAnyPrice(m.item) ? ' 💰' : '';
             if (botUsername) {
               const deepLink = 'https://t.me/' + botUsername + '?start=' + makeEditStartPayload(m.key);
-              resLines.push('<b>' + num + '. <a href="' + deepLink + '">' + t + '</a></b>' + pTag);
+              resLines.push('<b>' + num + '. <a href="' + deepLink + '">' + t + '</a></b>' + faSuffix + pTag);
             } else {
-              resLines.push('<b>' + num + '. ' + t + '</b>' + pTag);
+              resLines.push('<b>' + num + '. ' + t + '</b>' + faSuffix + pTag);
               fbRow.push({ text: '✏️ #' + num, callback_data: 'ed:pick:' + cacheKeyHash(m.key) + ':1:all' });
               if (fbRow.length === 2) {
                 kb.push(fbRow);
@@ -6070,6 +6118,36 @@ async function processUpdate(update, env) {
             env,
             chatId,
             '✅ اسم کار از «' + escapeHtml(oldTitle) + '» به «' + escapeHtml(newTitle) + '» تغییر کرد.\n\n' + detailView.text,
+            detailView.markup,
+            'HTML'
+          );
+          return;
+        }
+
+        if (pendingEdit.field === 'title_fa') {
+          const newFa = text.trim().replace(/\s+/g, ' ').slice(0, 140);
+          if (!newFa) {
+            await sendMessage(env, chatId, '❌ اسم فارسی نمی‌تواند خالی باشد. دوباره بفرست یا /cancel بزن.');
+            return;
+          }
+          const isClear = (newFa === '-' || newFa === 'حذف' || newFa === 'پاک');
+          if (isClear) {
+            delete item.title_fa;
+          } else {
+            item.title_fa = newFa;
+          }
+          await saveState(env, st);
+          delete downloads._edit_draft[chatId];
+          await saveDownloads(env, downloads);
+
+          const detailView = buildEditDetailView(pendingEdit.key, item, editPage, st.folders, editFilter);
+          const banner = isClear
+            ? '🗑 اسم فارسی این کار پاک شد.'
+            : ('✅ اسم فارسی روی «' + escapeHtml(newFa) + '» ذخیره شد.');
+          await sendMessage(
+            env,
+            chatId,
+            banner + '\n\n' + detailView.text,
             detailView.markup,
             'HTML'
           );
@@ -6221,29 +6299,30 @@ async function processUpdate(update, env) {
 
     const pendingWork = downloads._worksearch && downloads._worksearch[chatId];
     if (pendingWork && (now - (pendingWork.updated_at || 0)) < 600) {
-      const q = text.toLowerCase();
       const state = await loadState(env);
       const seriesMap = state.series || {};
       const matches = [];
       for (const [k, item] of Object.entries(seriesMap)) {
         if (!item || typeof item !== 'object') continue;
-        const titleStr = String(item.title || '').toLowerCase();
-        if (titleStr.includes(q) || k.toLowerCase().includes(q)) {
+        if (matchesSeriesQuery(k, item, text, false)) {
           matches.push({ key: k, item: item });
         }
       }
 
       if (matches.length === 0) {
-        await sendMessage(env, chatId, '❌ کاری با عبارت «' + text + '» پیدا نشد.\nیه کلمه دیگه بفرست یا /cancel بزن.');
+        await sendMessage(env, chatId, '❌ کاری با عبارت «' + text + '» پیدا نشد.\nیه کلمه فارسی یا انگلیسی دیگه بفرست یا /cancel بزن.');
         return;
       }
 
       delete downloads._worksearch[chatId];
       await saveDownloads(env, downloads);
 
+      const isFaQuery = /[\u0600-\u06FF]/.test(text);
       const shown = matches.slice(0, 15);
       const kb = shown.map(function (m) {
-        const t = String(m.item.title || m.key);
+        const t = (isFaQuery && m.item.title_fa)
+          ? String(m.item.title_fa)
+          : String(m.item.title || m.key);
         const c = String(m.item.last_chapter || '-');
         const shortT = t.length > 26 ? t.slice(0, 25) + '…' : t;
         const shortC = c.length > 16 ? c.slice(0, 15) + '…' : c;
@@ -6432,6 +6511,7 @@ async function processUpdate(update, env) {
     if (poster) seriesMap[key].poster_file_id = poster;
     if (old.folder_id) seriesMap[key].folder_id = old.folder_id;
     if (old.prices && typeof old.prices === 'object' && !Array.isArray(old.prices)) seriesMap[key].prices = old.prices;
+    if (old.title_fa) seriesMap[key].title_fa = old.title_fa;
     state.series = seriesMap;
     await saveState(env, state);
     const statusLabel = resolved.existedSameUrl
