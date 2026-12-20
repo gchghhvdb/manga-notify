@@ -5,6 +5,7 @@ from . import (
     asterscans,
     asura,
     comicdays,
+    comicwalker,
     comix,
     generic,
     gomuraw,
@@ -34,6 +35,7 @@ ADAPTERS = (
     gomuraw,
     comix,
     comicdays,
+    comicwalker,
     naver,
     rss_feeds,
 )
