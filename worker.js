@@ -43,6 +43,7 @@ const DOWNLOAD_SITES = [
   'luacomic',
   'comix.li',
   'comix.to',
+  'mangafire',
 ];
 
 let cachedBotUsername = null;
@@ -880,7 +881,7 @@ function buildChapterUrl(baseUrl, chNum) {
     return null;
   }
   const low = baseStr.toLowerCase();
-  if (low.includes('rawkuma')) {
+  if (low.includes('rawkuma') || low.includes('mangafire')) {
     return null;
   }
   if (low.includes('naver.com') && /([?&]no=)(\d+)/i.test(baseStr)) {
