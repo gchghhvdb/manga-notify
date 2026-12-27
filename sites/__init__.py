@@ -12,6 +12,7 @@ from . import (
     hivetoons,
     kingofshojo,
     luacomic,
+    mangafire,
     naver,
     omega,
     rawkuma,
@@ -36,6 +37,7 @@ ADAPTERS = (
     comix,
     comicdays,
     comicwalker,
+    mangafire,
     naver,
     rss_feeds,
 )
