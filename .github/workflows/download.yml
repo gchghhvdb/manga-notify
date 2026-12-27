@@ -68,7 +68,7 @@ jobs:
           python-version: "3.12"
 
       - name: Install fast libraries
-        run: pip install requests curl_cffi beautifulsoup4 Pillow pymupdf
+        run: pip install requests curl_cffi beautifulsoup4 Pillow pymupdf cryptography
 
       - name: Download chapter (fast)
         id: fast
@@ -125,7 +125,7 @@ jobs:
               sleep $((i * 5))
             done
           fi
-          if [ "$SMART_MODE" = "true" ] || echo "$CHAPTER_URL" | grep -qiE "comix\.(li|ws|st|to)|hivetoon|hivecomic"; then
+          if [ "$SMART_MODE" = "true" ] || echo "$CHAPTER_URL" | grep -qiE "comix\.(li|ws|st|to)|hivetoon|hivecomic|mangafire"; then
             if ! command -v xvfb-run >/dev/null 2>&1 || ! command -v ffmpeg >/dev/null 2>&1; then
               sudo apt-get update && sudo apt-get install -y xvfb ffmpeg
             fi
@@ -134,7 +134,7 @@ jobs:
       - name: Download chapter (browser fallback)
         if: steps.fast.outputs.need_browser == 'true'
         run: |
-          if { [ "$SMART_MODE" = "true" ] || echo "$CHAPTER_URL" | grep -qiE "comix\.(li|ws|st|to)|hivetoon|hivecomic"; } && command -v xvfb-run >/dev/null 2>&1; then
+          if { [ "$SMART_MODE" = "true" ] || echo "$CHAPTER_URL" | grep -qiE "comix\.(li|ws|st|to)|hivetoon|hivecomic|mangafire"; } && command -v xvfb-run >/dev/null 2>&1; then
             xvfb-run --auto-servernum --server-args="-screen 0 1366x768x24" python download.py --browser
           else
             python download.py --browser
