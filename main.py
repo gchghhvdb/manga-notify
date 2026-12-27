@@ -281,6 +281,7 @@ DOWNLOAD_SITES = (
     "luacomic",
     "comix.li",
     "comix.to",
+    "mangafire",
 )
 
 
@@ -1095,12 +1096,17 @@ def m_madara(series):
 
 
 def m_browser(series, page):
+    adapter = get_adapter(series["url"])
+    browser_api_fn = getattr(adapter, "fetch_latest_with_browser", None)
+    if callable(browser_api_fn):
+        res = browser_api_fn(series, page)
+        if res:
+            return res
+
     title = ""
     free_only = series.get("free_only", True)
     series_title = series.get("title", "")
     page.goto(series["url"], wait_until="domcontentloaded", timeout=60000)
-
-    adapter = get_adapter(series["url"])
     step_waits_ms = getattr(adapter, "BROWSER_WAITS_MS", (4500, 5000, 5000, 5000, 5000, 5000))
     cf_reload_step = getattr(adapter, "BROWSER_CHALLENGE_RELOAD_STEP", 4)
     empty_reload_step = getattr(adapter, "BROWSER_EMPTY_RELOAD_STEP", 3)
@@ -1162,6 +1168,8 @@ def try_cheap(series):
         order = [x for x in order if x[0] != "rss"] + [("rss", m_rss)]
 
     adapter = get_adapter(series.get("url", ""))
+    if getattr(adapter, "REQUIRES_BROWSER_API", False):
+        return None, None, []
     if adapter not in (naver_site, rss_site) and callable(getattr(adapter, "fetch_latest", None)):
         order = [("api", m_site_api)] + [x for x in order if x[0] != "api"]
 
@@ -1320,7 +1328,7 @@ def check_manga(state):
         handled_keys = set()
         try:
             from camoufox.sync_api import Camoufox
-            with Camoufox(headless=True, geoip=True) as browser:
+            with Camoufox(headless=(not bool(os.environ.get("DISPLAY"))), geoip=True) as browser:
                 page = browser.new_page()
                 try:
                     for key, series, errors in pending:
