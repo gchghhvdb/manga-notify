@@ -244,6 +244,14 @@ def is_comix_ai_url(url):
         return False
 
 
+def is_mangafire_url(url):
+    try:
+        host = urlparse(str(url or "")).netloc.lower()
+        return "mangafire." in host or host == "mangafire.to"
+    except Exception:
+        return False
+
+
 def set_github_output(name, value):
     out_path = os.environ.get("GITHUB_OUTPUT")
     if out_path:
@@ -1890,6 +1898,60 @@ def fetch_comix_via_camoufox_api(url):
     images = download_comix_images(img_urls, cookies=cookies)
     print(f"[comix-mihon] downloaded {len(images)}/{len(img_urls)} pages via Mihon API + no-Referer/altHosts.")
     return images, len(img_urls)
+
+
+def fetch_mangafire_via_v2_api(url):
+    """Fetches exact MangaFire v2 page URLs via Mihon VRF + AES-GCM API in Camoufox, then downloads all pages."""
+    mf_mod = getattr(_sites_pkg, "mangafire", None)
+    fn = getattr(mf_mod, "fetch_images_with_browser", None) if mf_mod else None
+    if not callable(fn):
+        return [], 0
+
+    ctx_mgr = _create_camoufox_context()
+    with ctx_mgr as browser:
+        page = browser.new_page()
+        try:
+            img_urls, cookies = fn(url, page, clear_cf_fn=smart_clear_cloudflare, timeout=30)
+            if len(img_urls) < 2:
+                return [], 0
+
+            images = download_all_images(img_urls, "https://mangafire.to/", cookies=cookies)
+            have_idxs = {_page_index_from_name(fname, -1) for fname, _ in images}
+
+            if len(have_idxs) < len(img_urls):
+                req_hdrs = {
+                    "Referer": "https://mangafire.to/",
+                    "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+                }
+                extra = []
+                for idx, img_u in enumerate(img_urls, start=1):
+                    if idx in have_idxs:
+                        continue
+                    try:
+                        resp = page.context.request.get(img_u, headers=req_hdrs, timeout=30000)
+                        if resp.status == 200:
+                            body = resp.body()
+                            if _is_valid_image_bytes(body):
+                                ctype = (resp.headers.get("content-type") or "").split(";")[0].strip().lower()
+                                ext = _detect_image_ext(body, ctype, img_u)
+                                extra.append((f"{idx:03d}{ext}", body))
+                                continue
+                    except Exception:
+                        pass
+                    body, ctype = _smart_fetch_in_page(page, img_u)
+                    if body:
+                        ext = _detect_image_ext(body, ctype, img_u)
+                        extra.append((f"{idx:03d}{ext}", body))
+                if extra:
+                    images = merge_indexed_images(images, extra)
+
+            print(f"[mangafire-v2] downloaded {len(images)}/{len(img_urls)} pages via Mihon API v2.")
+            return images, len(img_urls)
+        finally:
+            try:
+                page.close()
+            except Exception:
+                pass
 
 
 def _build_image_header_variants(referer):
@@ -5005,6 +5067,17 @@ def main():
                     smart_images, _ = ai_vision_inspect_images(CHAPTER_URL, smart_images)
                 browser_images = merge_indexed_images(smart_images)
                 expected_count = int(smart_report.get("selected_count") or len(browser_images))
+        elif use_browser and is_mangafire_url(CHAPTER_URL):
+            print("[mangafire-v2] trying Mihon VRF + AES-GCM API v2 downloader...")
+            try:
+                mf_images, mf_expected = fetch_mangafire_via_v2_api(CHAPTER_URL)
+                if mf_images and is_download_complete(len(mf_images), mf_expected):
+                    browser_images = merge_indexed_images(mf_images)
+                    expected_count = mf_expected
+            except Exception as e:
+                print(f"[mangafire-v2] API v2 flow failed ({e}); falling back to browser renderer...")
+            if len(browser_images) < 2:
+                html, img_urls, cookies, browser_images = fetch_browser_data(CHAPTER_URL)
         elif use_browser:
             html, img_urls, cookies, browser_images = fetch_browser_data(CHAPTER_URL)
         else:
