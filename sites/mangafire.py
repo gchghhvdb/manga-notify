@@ -1,11 +1,13 @@
 """Site adapter for MangaFire (mangafire.to) — Mihon API v2 implementation.
 
-Implements the exact MangaFire v2 protocol:
-  - Daily VRF key extraction (`prefix`, `HMAC`, `AES-GCM`) via `SubtleCrypto.prototype.importKey`
-    init-script hook + direct in-page `import(polyfill-*.js)` inside Camoufox (no fragile fake routes).
-  - Time-synced HMAC-SHA256 `?vrf=` signing (10-minute base36 server periods).
-  - Transparent AES-GCM (12-byte IV) + raw deflate response decryption (`x-enc: 1`).
-  - Automatic `key_retired` re-keying and OpenCV shape-captcha WAF solver (`/@waf/solver`).
+Implements the exact MangaFire v2 protocol with 100% Camoufox/Firefox Xray safety:
+  - Runs all JS (`SubtleCrypto.prototype.importKey`, `import(polyfill-*.js)`, `fetch()` +
+    `arrayBuffer()` base64 encoding, and OpenCV WAF solver) strictly in the Page Main World
+    on clean zero-CSP same-origin routed documents (`/__mf_bridge__` and `/@waf/solver`).
+  - Communicates between Playwright's isolated sandbox and Main World ONLY via DOM attributes
+    and element `textContent` (`MutationObserver` bridge), completely avoiding Firefox Xray
+    TypedArray errors and hidden `window` expandos.
+  - Time-synced HMAC-SHA256 `?vrf=` signing + AES-GCM (12-byte IV) + raw deflate decryption.
   - Chapter monitoring (`/api/v2/titles/{hid}/chapters`, free-only) and
     direct page list fetching (`/api/v2/chapters/{id}` / `/api/v2/volumes/{id}`).
 """
@@ -44,160 +46,88 @@ _BASE36_ALPHABET = "0123456789abcdefghijklmnopqrstuvwxyz"
 
 # In-process cache per origin: {"keys": dict, "time_offset": float}
 _VRF_CACHE = {}
-
-# Init script injected BEFORE page navigation so MangaFire's own JS populates VRF keys automatically
-_INIT_HOOK_JS = r"""
-(() => {
-  if (window.__mfHookInstalled) return;
-  window.__mfHookInstalled = true;
-  window.__mfKeys = { prefix: "", sign: "", data: "" };
-
-  function recordKey(key, algorithm) {
-    try {
-      const algName = (typeof algorithm === "string") ? algorithm : (algorithm && algorithm.name);
-      if (!key || !algName) return;
-      let bytes = null;
-      if (key instanceof ArrayBuffer) bytes = new Uint8Array(key);
-      else if (ArrayBuffer.isView(key)) bytes = new Uint8Array(key.buffer, key.byteOffset, key.byteLength);
-      if (!bytes || bytes.length < 8) return;
-      const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
-      const up = String(algName).toUpperCase();
-      if (up === "HMAC") window.__mfKeys.sign = hex;
-      else if (up === "AES-GCM") window.__mfKeys.data = hex;
-    } catch (_) {}
-  }
-
-  function recordVrf(rawUrl) {
-    try {
-      if (!rawUrl || String(rawUrl).indexOf("vrf=") === -1) return;
-      const u = new URL(String(rawUrl), location.origin);
-      const vrf = u.searchParams.get("vrf") || "";
-      const pfx = vrf.split(".")[0] || "";
-      if (pfx) window.__mfKeys.prefix = pfx;
-    } catch (_) {}
-  }
-
-  try {
-    if (typeof SubtleCrypto !== "undefined" && SubtleCrypto.prototype && SubtleCrypto.prototype.importKey) {
-      const origImportKey = SubtleCrypto.prototype.importKey;
-      const wrapped = function (format, key, algorithm) {
-        recordKey(key, algorithm);
-        return origImportKey.apply(this, arguments);
-      };
-      try {
-        SubtleCrypto.prototype.importKey = wrapped;
-      } catch (_) {
-        Object.defineProperty(SubtleCrypto.prototype, "importKey", {
-          value: wrapped,
-          configurable: true,
-          writable: true,
-        });
-      }
-    }
-  } catch (_) {}
-
-  try {
-    if (typeof window.fetch === "function") {
-      const origFetch = window.fetch;
-      window.fetch = function (input, init) {
-        recordVrf((typeof input === "string") ? input : (input && input.url));
-        return origFetch.apply(this, arguments);
-      };
-    }
-  } catch (_) {}
-
-  try {
-    if (typeof XMLHttpRequest !== "undefined" && XMLHttpRequest.prototype && XMLHttpRequest.prototype.open) {
-      const origOpen = XMLHttpRequest.prototype.open;
-      XMLHttpRequest.prototype.open = function (method, url) {
-        recordVrf(url);
-        return origOpen.apply(this, arguments);
-      };
-    }
-  } catch (_) {}
-})();
-"""
+_REQ_SEQ = 0
 
 # Mihon OpenCV shape-captcha solver HTML (zlib + base64)
 _SOLVER_HTML_ZLIB_B64 = (
-    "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"
+    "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"
-    "8Yb+VZbOopx72IaGX5FEgX4QtXsQ58sRXvpS4jwEv5gF99wDNhhfgkriFCZyeQlY6FOAyqQjDNPxQijWGMgseNly0pHgHWsWkZ1g"
-    "xe8AVCbKXdU/We9TMGTx76VL+6txsZROG6bHfhj8vhFfAkV7YcceUiz9MAue5ZbgZPI1DwtQ7Sy20kQzwRA5g/2hEjVzxmfpk9Xu"
-    "89IztpyjsThQ/DK+SZWNDxiwfcsRSFCiUqRnYnosQZHdZP8ZJioGwiSyZWyLYh0+xTayLRfPxF7m0/RZ7WUPh2gQ9cktPCZXHuSr"
-    "ZNzsroMdxc4jOtLO53CBxi14DqKCTXgxnnqdnb8+B5OdcmiHoqAc6j/kaeJ1NyHliWfRZAVLm8MkwV0U9oTVej1hElHH5MGMF9M0"
-    "PGCdq8ub247OglEarg7Y/9xcfvPzAjvBkBJLrWvKjCdI54H4139Io8Tr9DrGx2i6Tqa+YsNE41U6m2PnVP2xBOJAHpVYgll8rUbL"
-    "WpNFh36bUplglGbFxeSj+OyQhl2kQmoG0ypKd985HYmDqM7aT5kawiGNiY5UI4TI835ripJIWnosQrt1h28u//RjD4hazEbq10sl"
-    "TLVO2C+YisP9E/t1CbW82zQFnUxWKjSBfPYxms9Bnli44GBsWAxQ+WI85nnOhPI46wPrVjeQxM+CalVwOawWoVycDz7eGwj721xs"
-    "tyedZHM7usN1qa6bJCN8bKT3FJWOLnvFNbU9NT9choFquFGDXXl351MQxYb4GZGFIzCq1uHoS60Wt/nXeg0Rx7V+SrPLOU/OngxR"
-    "p1pAdt/3nd+4K1ZzjrHWk6hCdSBu5LAsWHiXjNYrcL+Y8kQ0JXdKujpk8I6yAV4tCSHjGT9VrBo/HcIOjvHAhnloA1622hMu+fUY"
-    "rE/VNECwa5FAWicboaRCD/FEUAcm8Taa8XQBmSn2K/e7Dv5UhtD4FE2Db55knGclP7bGqCDi6RqUbVXtksHpQ1uM1Yhy3YdbzndR"
-    "SmHoO14+QXSGRUhWnqgy+hO44/0mU/wDQPHSk3a22xVy4DX8SE8tV33ojnwfw6bUPvpbr2hKqO7uZhP5hffr8lWdn9MU0oOkdjGH"
-    "7QPRThGOThP5URaF99zUEvHWlHxSS6a84c9TzBLzHNR9raLYQ7xfsXon6X/5dbMMp1uKSP2p+qMd+Yn8IwxcTo52xB+8K76p///p"
-    "e65R"
+    "8Yb+dZbOopx72IaGX5FEgX4QtXsQ56sRXvpS4jwEv5wF99wDNhhfgkriFCZyeQlY6FOAyqQjDNPxQijWGMgseNly0pHgHWsWkZ1g"
+    "xe8QVCbKXdU/We9TMGTx76VL+6txsZROG6bHfhj8vhFfAkX7YcceUiz9MAue5ZbgZPI1DwtQ7Sy20kQzwRA5g/2hEjVzxmfpk9Xu"
+    "89IztpyjsThU/DK+SZWNDxmwfcsRSFCiUqTnYnosQZHdZP8ZJioGwiSyZWyLYh0+xTayLRfPxF7m0/RZ7WUPh2gQ9cktPCZXHuSr"
+    "ZNzsroMdxc4jOtLO53CBxi14DqKCTXgxnnqd3b88B5PdcmiHoqAc6j/kaeJ1NyHliWfRZAVLm8Mkwbco7Amr9XrCJKKOyYMZL6Zp"
+    "eMg611e3dx2dBaM0XB2y/7m9+urnBXaCISWWWteUGU+QzkPxr/+QRonX6XWMj9F0nUx9xYaJxqt0NsfOqfpjCcSBPCqxBLP4Wo2W"
+    "tSaLDv02pTLBKM2Ky8kH8dkhDbtIhdQMplWU7r5zNhIHUZ21nzI1hEMaEx2pRgiR5/3WFCWRtPRYhHbrG765/NOPPSBqMRupXy+V"
+    "MNU6Yb9gKg73T+3XJdTy7tIUdDJZqdAE8tnHaD4HeWLhgoOxYTFA5YvxmOc5E8rjrA+sW91AEj8LqlXB5bBahHJxPvh4byDsb3Ox"
+    "3Z50ks3t6A7XpbpukozwsZHeU1Q6uuwV19T21PxwGQaq4UYNduXdnY9BFBviZ0QWjsCoWoejL7Va3OZf6zVEHNf6Mc2u5jw5fzJE"
+    "nWoB2XvXd37jrljNOcZaT6IK1YG4kcOyYOFdMlqvwP1iyhPRlNwp6eqQwTvKBni1JISMZ/xUsWr8dAQ7OMYDG+ahDXjZak+45Ndj"
+    "sD5V0wDBrkUCaZ1shJIKPcQTQR2YxLtoxtMFZKbYr9zvOvhTGULjUzQNvnmScZ6V/Ngao4KIpxtQtlW1Swanj2wxViPKdR9tOd9F"
+    "KYWh73j5BNEZFiFZeaLK6E/gjvebTPEPAcVLT9rZblfIgdfwIz21XPWhO/J9DJtS++hvA0WzNhH9qwq3ygsVcPlA4VkBDnu0AI3r"
+    "4OuLO7PJjlhEtiPfLuj0aq/3M+vsdRiEAH07sv2+OUKwhTADoLWOIJ1a0NC4URaF99xUUvHSlnxSK4a84c9TTFLzHKzNWj21h3i/"
+    "YvFQ7sbLr5slWN1SQusv5R/vyi/0H2PcdHq8K/7gXfFJ//8HsAPSPQ=="
 )
 
 
@@ -338,6 +268,109 @@ def _decrypt_api_body(raw_bytes, x_enc, keys):
     return json.loads(raw_bytes.decode("utf-8"))
 
 
+def _bridge_page_html(script_url=""):
+    """Zero-CSP same-origin page running 100% in Main World with DOM-only IPC (Xray-safe)."""
+    safe_script = json.dumps(str(script_url or ""))
+    return (
+        '<!DOCTYPE html>\n'
+        '<html><head><meta charset="utf-8"><title>MF Bridge</title></head><body>\n'
+        '<div id="mf-req"></div>\n'
+        '<pre id="mf-keys-out"></pre>\n'
+        '<pre id="mf-resp-out"></pre>\n'
+        '<script type="module">\n'
+        'const reqEl = document.getElementById("mf-req");\n'
+        'const keysOut = document.getElementById("mf-keys-out");\n'
+        'const respOut = document.getElementById("mf-resp-out");\n'
+        '\n'
+        '// 1. Main-World fetch bridge driven by DOM attribute mutations (0 Xray crossings)\n'
+        'let lastReqId = "";\n'
+        'async function handleFetchRequest() {\n'
+        '  const reqId = reqEl.getAttribute("data-req-id") || "";\n'
+        '  const url = reqEl.getAttribute("data-url") || "";\n'
+        '  if (!reqId || reqId === lastReqId || !url) return;\n'
+        '  lastReqId = reqId;\n'
+        '  let payload;\n'
+        '  try {\n'
+        '    const r = await fetch(url, {\n'
+        '      method: "GET",\n'
+        '      credentials: "include",\n'
+        '      headers: { "Accept": "application/json" },\n'
+        '    });\n'
+        '    const xEnc = r.headers.get("x-enc") || "";\n'
+        '    const dateHdr = r.headers.get("date") || "";\n'
+        '    const buf = await r.arrayBuffer();\n'
+        '    const bytes = new Uint8Array(buf);\n'
+        '    let bin = "";\n'
+        '    const chunk = 0x4000;\n'
+        '    for (let i = 0; i < bytes.length; i += chunk) {\n'
+        '      bin += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));\n'
+        '    }\n'
+        '    payload = { ok: true, status: r.status, xEnc, dateHdr, b64: btoa(bin) };\n'
+        '  } catch (e) {\n'
+        '    payload = { ok: false, status: 0, error: String(e) };\n'
+        '  }\n'
+        '  respOut.textContent = JSON.stringify(payload);\n'
+        '  respOut.setAttribute("data-resp-id", reqId);\n'
+        '}\n'
+        'new MutationObserver(() => { handleFetchRequest(); }).observe(reqEl, {\n'
+        '  attributes: true,\n'
+        '  attributeFilter: ["data-req-id"],\n'
+        '});\n'
+        'document.documentElement.setAttribute("data-mf-bridge-ready", "1");\n'
+        '\n'
+        '// 2. Extract daily VRF keys if polyfill script URL was provided\n'
+        f'const scriptUrl = {safe_script};\n'
+        'if (scriptUrl) {\n'
+        '  const keys = {};\n'
+        '  const origImportKey = SubtleCrypto.prototype.importKey;\n'
+        '  SubtleCrypto.prototype.importKey = function (format, key, algorithm) {\n'
+        '    try {\n'
+        '      const algName = (typeof algorithm === "string") ? algorithm : (algorithm && algorithm.name);\n'
+        '      if (key && algName) {\n'
+        '        let bytes = null;\n'
+        '        if (key instanceof ArrayBuffer) bytes = new Uint8Array(key);\n'
+        '        else if (ArrayBuffer.isView(key)) bytes = new Uint8Array(key.buffer, key.byteOffset, key.byteLength);\n'
+        '        if (bytes) {\n'
+        '          keys[algName] = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");\n'
+        '        }\n'
+        '      }\n'
+        '    } catch (_) {}\n'
+        '    return origImportKey.apply(this, arguments);\n'
+        '  };\n'
+        '  try {\n'
+        '    const site = await import(scriptUrl);\n'
+        '    const sign = Object.values(site).find((v) => typeof v === "function" && v.length === 2);\n'
+        '    if (!sign) {\n'
+        '      keysOut.textContent = JSON.stringify({ error: "sign_fn_not_found" });\n'
+        '    } else {\n'
+        '      const res = await sign({ url: location.origin + "/api/v2/me" }, (config) => config.url);\n'
+        '      const signedUrl = (typeof res === "string") ? res : (res && res.url);\n'
+        '      if (!signedUrl) {\n'
+        '        keysOut.textContent = JSON.stringify({ error: "no_signed_url" });\n'
+        '      } else {\n'
+        '        const vrf = new URL(signedUrl, location.origin).searchParams.get("vrf") || "";\n'
+        '        const prefix = vrf.split(".")[0] || "";\n'
+        '        keysOut.textContent = JSON.stringify({\n'
+        '          prefix,\n'
+        '          sign: keys["HMAC"] || "",\n'
+        '          data: keys["AES-GCM"] || "",\n'
+        '        });\n'
+        '      }\n'
+        '    }\n'
+        '  } catch (e) {\n'
+        '    keysOut.textContent = JSON.stringify({ error: String(e) });\n'
+        '  } finally {\n'
+        '    SubtleCrypto.prototype.importKey = origImportKey;\n'
+        '    document.documentElement.setAttribute("data-mf-keys-done", "1");\n'
+        '  }\n'
+        '} else {\n'
+        '  document.documentElement.setAttribute("data-mf-keys-done", "1");\n'
+        '}\n'
+        '</script>\n'
+        '</body></html>'
+    )
+
+
 def _find_polyfill_url(html_text, origin):
     if not html_text:
         return ""
@@ -371,16 +404,6 @@ def _wait_cf_basic(page, max_steps=6):
         page.wait_for_timeout(3000)
 
 
-def _ensure_init_hook(page):
-    if getattr(page, "_mf_init_hooked", False):
-        return
-    try:
-        page.add_init_script(_INIT_HOOK_JS)
-        setattr(page, "_mf_init_hooked", True)
-    except Exception:
-        pass
-
-
 def _unregister_service_workers(page):
     try:
         page.evaluate(
@@ -396,141 +419,52 @@ def _unregister_service_workers(page):
         pass
 
 
-def _read_page_keys(page, captured_prefix=""):
-    data = {"prefix": captured_prefix or "", "sign": "", "data": ""}
+def _open_bridge_page(page, origin, script_url=""):
+    """Loads our zero-CSP Main-World bridge page at {origin}/__mf_bridge__."""
+    bridge_url = f"{origin}/__mf_bridge__"
+    route_pattern = "**/__mf_bridge__*"
+    html_body = _bridge_page_html(script_url)
+
+    def _fulfill(route):
+        route.fulfill(status=200, content_type="text/html; charset=utf-8", body=html_body)
+
+    page.route(route_pattern, _fulfill)
     try:
-        win_keys = page.evaluate("() => window.__mfKeys || null")
-        if isinstance(win_keys, dict):
-            if win_keys.get("prefix"):
-                data["prefix"] = str(win_keys["prefix"]).strip()
-            if win_keys.get("sign"):
-                data["sign"] = str(win_keys["sign"]).strip()
-            if win_keys.get("data"):
-                data["data"] = str(win_keys["data"]).strip()
-    except Exception:
-        pass
-    return data
+        page.goto(bridge_url, wait_until="domcontentloaded", timeout=45000)
+        for _ in range(30):
+            ready = page.evaluate("() => document.documentElement.getAttribute('data-mf-bridge-ready') === '1'")
+            if ready:
+                break
+            page.wait_for_timeout(150)
+    finally:
+        try:
+            page.unroute(route_pattern)
+        except Exception:
+            pass
 
 
-def _keys_complete(k):
-    return isinstance(k, dict) and bool(k.get("prefix")) and bool(k.get("sign")) and bool(k.get("data"))
-
-
-def _import_keys_in_live_page(page, script_url):
-    """Runs Mihon's polyfill dynamic import directly on the live mangafire.to page (no fake route)."""
-    try:
-        res = page.evaluate(
-            """async (scriptUrl) => {
-                const out = {
-                    prefix: (window.__mfKeys && window.__mfKeys.prefix) || "",
-                    sign: (window.__mfKeys && window.__mfKeys.sign) || "",
-                    data: (window.__mfKeys && window.__mfKeys.data) || "",
-                    error: "",
-                };
-
-                function installFallbackHook() {
-                    if (window.__mfHookInstalled) return;
-                    window.__mfHookInstalled = true;
-                    window.__mfKeys = window.__mfKeys || { prefix: "", sign: "", data: "" };
-                    if (typeof SubtleCrypto !== "undefined" && SubtleCrypto.prototype && SubtleCrypto.prototype.importKey) {
-                        const orig = SubtleCrypto.prototype.importKey;
-                        SubtleCrypto.prototype.importKey = function (format, key, algorithm) {
-                            try {
-                                const algName = (typeof algorithm === "string") ? algorithm : (algorithm && algorithm.name);
-                                let bytes = null;
-                                if (key instanceof ArrayBuffer) bytes = new Uint8Array(key);
-                                else if (ArrayBuffer.isView(key)) bytes = new Uint8Array(key.buffer, key.byteOffset, key.byteLength);
-                                if (bytes && algName) {
-                                    const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
-                                    const up = String(algName).toUpperCase();
-                                    if (up === "HMAC") window.__mfKeys.sign = hex;
-                                    else if (up === "AES-GCM") window.__mfKeys.data = hex;
-                                }
-                            } catch (_) {}
-                            return orig.apply(this, arguments);
-                        };
-                    }
-                }
-
-                async function runImport(u) {
-                    const site = await import(u);
-                    const vals = Object.values(site || {});
-                    const sign = vals.find((v) => typeof v === "function" && v.length === 2);
-                    if (!sign) {
-                        out.error = "sign_fn_not_found(keys=" + Object.keys(site || {}).slice(0, 8).join(",") + ")";
-                        return;
-                    }
-                    const r = await sign({ url: location.origin + "/api/v2/me" }, (cfg) => cfg.url);
-                    const signedUrl = (typeof r === "string") ? r : (r && r.url);
-                    if (signedUrl) {
-                        const vrf = new URL(signedUrl, location.origin).searchParams.get("vrf") || "";
-                        const pfx = vrf.split(".")[0] || "";
-                        if (pfx) out.prefix = pfx;
-                    }
-                    if (window.__mfKeys) {
-                        if (window.__mfKeys.prefix && !out.prefix) out.prefix = window.__mfKeys.prefix;
-                        if (window.__mfKeys.sign) out.sign = window.__mfKeys.sign;
-                        if (window.__mfKeys.data) out.data = window.__mfKeys.data;
-                    }
-                }
-
-                installFallbackHook();
-                try {
-                    const task = (async () => {
-                        await runImport(scriptUrl);
-                        if (!out.sign || !out.data || !out.prefix) {
-                            const sep = scriptUrl.includes("?") ? "&" : "?";
-                            await runImport(scriptUrl + sep + "_mfk=" + Date.now());
-                        }
-                        return out;
-                    })();
-                    const timeoutP = new Promise((resolve) => setTimeout(() => {
-                        out.error = out.error || "import_timeout_15s";
-                        resolve(out);
-                    }, 15000));
-                    return await Promise.race([task, timeoutP]);
-                } catch (e) {
-                    out.error = String(e);
-                    return out;
-                }
-            }""",
-            script_url,
-        )
-        return res if isinstance(res, dict) else {"error": "eval_none"}
-    except Exception as e:
-        return {"error": str(e)[:120]}
-
-
-def _extract_vrf_keys_in_browser(page, origin, target_url=None, clear_cf_fn=None, force_refresh=False):
+def _extract_vrf_keys_in_browser(page, origin, clear_cf_fn=None, force_refresh=False):
     cached = _VRF_CACHE.get(origin)
     if cached and not force_refresh:
         return cached["keys"], cached["time_offset"]
 
-    _ensure_init_hook(page)
-
-    observed = {"polyfill": "", "prefix": ""}
+    observed = {"polyfill": ""}
 
     def _on_request(req):
         try:
             u = getattr(req, "url", "") or ""
             if not observed["polyfill"] and "polyfill-" in u and ".js" in u:
                 observed["polyfill"] = u
-            if not observed["prefix"] and "vrf=" in u:
-                vrf = (parse_qs(urlparse(u).query or "").get("vrf") or [""])[0]
-                if "." in vrf:
-                    observed["prefix"] = vrf.split(".", 1)[0]
         except Exception:
             pass
 
     page.on("request", _on_request)
     date_hdr = ""
-    nav_url = _normalize_url(target_url) if target_url else f"{origin}/"
-    if not nav_url.startswith(origin):
-        nav_url = f"{origin}/"
+    home_url = f"{origin}/"
 
     try:
         try:
-            resp = page.goto(nav_url, wait_until="domcontentloaded", timeout=60000)
+            resp = page.goto(home_url, wait_until="domcontentloaded", timeout=60000)
             if resp is not None:
                 hdrs = getattr(resp, "headers", None) or {}
                 date_hdr = hdrs.get("date") or hdrs.get("Date") or ""
@@ -547,22 +481,10 @@ def _extract_vrf_keys_in_browser(page, origin, target_url=None, clear_cf_fn=None
         else:
             _wait_cf_basic(page)
 
-        time_offset = _parse_server_time_offset(date_hdr)
+        page.wait_for_timeout(1200)
+        _unregister_service_workers(page)
 
-        # Layer 1: Check if MangaFire's own page load already triggered SubtleCrypto + vrf
-        keys_data = {"prefix": "", "sign": "", "data": ""}
-        for _ in range(10):
-            keys_data = _read_page_keys(page, observed["prefix"])
-            if _keys_complete(keys_data):
-                _VRF_CACHE[origin] = {"keys": keys_data, "time_offset": time_offset}
-                print(f"[mangafire-v2] captured VRF keys passively (prefix={keys_data['prefix']}).")
-                return keys_data, time_offset
-            page.wait_for_timeout(400)
-
-        # Layer 2: Locate polyfill-*.js and invoke Mihon's sign() directly on the live page
-        script_url = observed["polyfill"]
-        if not script_url:
-            script_url = _find_polyfill_url(page.content() or "", origin)
+        script_url = observed["polyfill"] or _find_polyfill_url(page.content() or "", origin)
         if not script_url:
             try:
                 script_url = page.evaluate(
@@ -571,51 +493,46 @@ def _extract_vrf_keys_in_browser(page, origin, target_url=None, clear_cf_fn=None
                             const u = el.src || el.href || '';
                             if (u.includes('polyfill-') && u.includes('.js')) return u;
                         }
-                        try {
-                            for (const ent of performance.getEntriesByType('resource')) {
-                                const u = ent.name || '';
-                                if (u.includes('polyfill-') && u.includes('.js')) return u;
-                            }
-                        } catch (_) {}
                         return '';
                     }"""
                 ) or ""
             except Exception:
                 script_url = ""
-
-        if not script_url:
-            # Retry once on origin homepage if target_url was a subpage without the tag
-            if nav_url != f"{origin}/":
-                try:
-                    page.goto(f"{origin}/", wait_until="domcontentloaded", timeout=45000)
-                    page.wait_for_timeout(1500)
-                    script_url = observed["polyfill"] or _find_polyfill_url(page.content() or "", origin)
-                except Exception:
-                    pass
-
-        if not script_url:
-            raise RuntimeError("MangaFire polyfill script URL not found")
-
-        eval_res = _import_keys_in_live_page(page, script_url)
-        for k in ("prefix", "sign", "data"):
-            if eval_res.get(k):
-                keys_data[k] = str(eval_res[k]).strip()
-        if observed["prefix"] and not keys_data.get("prefix"):
-            keys_data["prefix"] = observed["prefix"]
-
-        if _keys_complete(keys_data):
-            _VRF_CACHE[origin] = {"keys": keys_data, "time_offset": time_offset}
-            print(f"[mangafire-v2] extracted VRF keys in-page (prefix={keys_data['prefix']}).")
-            return keys_data, time_offset
-
-        have_parts = [k for k in ("prefix", "sign", "data") if keys_data.get(k)]
-        err_msg = eval_res.get("error") or f"missing_keys(have={','.join(have_parts) or 'none'})"
-        raise RuntimeError(f"MangaFire VRF key extraction failed: {err_msg}")
     finally:
         try:
             page.remove_listener("request", _on_request)
         except Exception:
             pass
+
+    if not script_url:
+        raise RuntimeError("MangaFire polyfill script URL not found on homepage")
+
+    time_offset = _parse_server_time_offset(date_hdr)
+    _open_bridge_page(page, origin, script_url=script_url)
+
+    keys_raw = ""
+    for _ in range(60):
+        done = page.evaluate("() => document.documentElement.getAttribute('data-mf-keys-done') === '1'")
+        if done:
+            keys_raw = page.evaluate("() => (document.getElementById('mf-keys-out') || {}).textContent || ''")
+            break
+        page.wait_for_timeout(300)
+
+    keys_data = None
+    if keys_raw:
+        try:
+            keys_data = json.loads(keys_raw)
+        except Exception as je:
+            raise RuntimeError(f"MangaFire VRF keys JSON error: {je}")
+
+    if not isinstance(keys_data, dict) or not keys_data.get("prefix") or not keys_data.get("sign") or not keys_data.get("data"):
+        err = keys_data.get("error") if isinstance(keys_data, dict) else "timeout"
+        print(f"[mangafire-v2] VRF key extraction failed: {err} (script={script_url})")
+        raise RuntimeError(f"MangaFire VRF key extraction failed: {err}")
+
+    _VRF_CACHE[origin] = {"keys": keys_data, "time_offset": time_offset}
+    print(f"[mangafire-v2] extracted VRF keys (prefix={keys_data['prefix']}).")
+    return keys_data, time_offset
 
 
 def _solve_waf_captcha_in_browser(page, origin):
@@ -635,12 +552,12 @@ def _solve_waf_captcha_in_browser(page, origin):
         page.goto(solver_url, wait_until="domcontentloaded", timeout=60000)
         for _ in range(120):
             try:
-                done = page.evaluate("() => Boolean(window.__mfSolverDone)")
+                done = page.evaluate("() => document.documentElement.getAttribute('data-mf-solver-done') === '1'")
             except Exception:
                 done = False
             if done:
                 try:
-                    solved = bool(page.evaluate("() => Boolean(window.__mfSolverResult)"))
+                    solved = bool(page.evaluate("() => document.documentElement.getAttribute('data-mf-solver-result') === '1'"))
                 except Exception:
                     solved = False
                 break
@@ -665,43 +582,49 @@ def _solve_waf_captcha_in_browser(page, origin):
 
 
 def _browser_fetch_raw(page, signed_url, origin):
-    """Fetches a signed /api/v2/ endpoint using the browser page's native fetch (exact headers & cookies)."""
-    cur = getattr(page, "url", "") or ""
-    if not cur.startswith(origin):
+    """Fetches a signed /api/v2/ endpoint via our Main-World DOM bridge (Xray-safe) with context fallback."""
+    global _REQ_SEQ
+
+    try:
+        has_bridge = bool(page.evaluate("() => document.documentElement.getAttribute('data-mf-bridge-ready') === '1'"))
+    except Exception:
+        has_bridge = False
+
+    if not has_bridge:
+        _open_bridge_page(page, origin, script_url="")
         try:
-            page.goto(f"{origin}/", wait_until="domcontentloaded", timeout=45000)
-            page.wait_for_timeout(800)
+            has_bridge = bool(page.evaluate("() => document.documentElement.getAttribute('data-mf-bridge-ready') === '1'"))
         except Exception:
-            pass
+            has_bridge = False
 
-    res = page.evaluate(
-        """async (u) => {
-            try {
-                const r = await fetch(u, {
-                    method: 'GET',
-                    credentials: 'include',
-                    headers: { 'Accept': 'application/json' },
-                });
-                const xEnc = r.headers.get('x-enc') || '';
-                const dateHdr = r.headers.get('date') || '';
-                const buf = await r.arrayBuffer();
-                const bytes = new Uint8Array(buf);
-                let bin = '';
-                const chunk = 0x4000;
-                for (let i = 0; i < bytes.length; i += chunk) {
-                    bin += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
-                }
-                return { ok: true, status: r.status, xEnc, dateHdr, b64: btoa(bin) };
-            } catch (e) {
-                return { ok: false, status: 0, error: String(e) };
-            }
-        }""",
-        signed_url,
-    )
+    if has_bridge:
+        _REQ_SEQ += 1
+        req_id = f"r{_REQ_SEQ}_{int(time.time() * 1000)}"
+        page.evaluate(
+            """([rid, u]) => {
+                const el = document.getElementById('mf-req');
+                if (!el) return;
+                el.setAttribute('data-url', u);
+                el.setAttribute('data-req-id', rid);
+            }""",
+            [req_id, signed_url],
+        )
+        raw_json = ""
+        for _ in range(120):
+            got_id = page.evaluate("() => (document.getElementById('mf-resp-out') || {}).getAttribute ? document.getElementById('mf-resp-out').getAttribute('data-resp-id') : ''")
+            if got_id == req_id:
+                raw_json = page.evaluate("() => (document.getElementById('mf-resp-out') || {}).textContent || ''")
+                break
+            page.wait_for_timeout(250)
 
-    if isinstance(res, dict) and res.get("ok"):
-        raw_bytes = base64.b64decode(res.get("b64") or "")
-        return int(res.get("status") or 0), raw_bytes, res.get("xEnc") or "", res.get("dateHdr") or ""
+        if raw_json:
+            try:
+                res = json.loads(raw_json)
+                if isinstance(res, dict) and res.get("ok"):
+                    raw_bytes = base64.b64decode(res.get("b64") or "")
+                    return int(res.get("status") or 0), raw_bytes, res.get("xEnc") or "", res.get("dateHdr") or ""
+            except Exception:
+                pass
 
     # Fallback to Playwright context request
     resp = page.context.request.get(
@@ -718,11 +641,9 @@ def _browser_fetch_raw(page, signed_url, origin):
     )
 
 
-def _api_get_json(page, origin, api_path_with_query, target_url=None, clear_cf_fn=None):
+def _api_get_json(page, origin, api_path_with_query, clear_cf_fn=None):
     """Performs a signed MangaFire API v2 GET with auto key-refresh, WAF solving, and AES-GCM decryption."""
-    keys, time_offset = _extract_vrf_keys_in_browser(
-        page, origin, target_url=target_url, clear_cf_fn=clear_cf_fn, force_refresh=False
-    )
+    keys, time_offset = _extract_vrf_keys_in_browser(page, origin, clear_cf_fn=clear_cf_fn, force_refresh=False)
     base_api_url = f"{origin}{api_path_with_query}"
 
     retried_key = False
@@ -744,9 +665,7 @@ def _api_get_json(page, origin, api_path_with_query, target_url=None, clear_cf_f
         if status == 403 and '"key_retired"' in body_preview and not retried_key:
             retried_key = True
             print("[mangafire-v2] key_retired received; refreshing VRF keys...")
-            keys, time_offset = _extract_vrf_keys_in_browser(
-                page, origin, target_url=target_url, clear_cf_fn=clear_cf_fn, force_refresh=True
-            )
+            keys, time_offset = _extract_vrf_keys_in_browser(page, origin, clear_cf_fn=clear_cf_fn, force_refresh=True)
             continue
 
         if status == 403 and '"captcha_required"' in body_preview and not retried_waf:
@@ -755,6 +674,7 @@ def _api_get_json(page, origin, api_path_with_query, target_url=None, clear_cf_f
                 continue
             raise RuntimeError("MangaFire WAF shape-captcha could not be solved")
 
+        print(f"[mangafire-v2] API HTTP {status}: {body_preview[:180]}")
         raise RuntimeError(f"MangaFire API HTTP {status}: {body_preview[:140]}")
 
     raise RuntimeError("MangaFire API retries exhausted")
@@ -796,9 +716,7 @@ def fetch_latest_with_browser(series, page, clear_cf_fn=None):
     # Resolve canonical /title/{hid}-{slug} path if a legacy /manga/... URL was saved
     if not manga_path:
         try:
-            details = _api_get_json(
-                page, origin, f"/api/v2/titles/{hid}", target_url=url, clear_cf_fn=clear_cf_fn
-            )
+            details = _api_get_json(page, origin, f"/api/v2/titles/{hid}", clear_cf_fn=clear_cf_fn)
             d_url = ((details or {}).get("data") or {}).get("url") or ""
             if isinstance(d_url, str) and d_url.startswith("/"):
                 manga_path = d_url.rstrip("/")
@@ -811,7 +729,6 @@ def fetch_latest_with_browser(series, page, clear_cf_fn=None):
         page,
         origin,
         f"/api/v2/titles/{hid}/chapters?language={lang}&order=desc&page=1&limit=200&with_total=1",
-        target_url=url,
         clear_cf_fn=clear_cf_fn,
     )
     items = (resp or {}).get("data")
@@ -873,7 +790,6 @@ def fetch_images_with_browser(url, page, clear_cf_fn=None, timeout=30):
                     page,
                     origin,
                     f"/api/v2/titles/{hid}/chapters?language={lang}&order=desc&page={page_no}&limit=200&with_total=1",
-                    target_url=url,
                     clear_cf_fn=clear_cf_fn,
                 )
                 items = (resp or {}).get("data") or []
@@ -893,7 +809,7 @@ def fetch_images_with_browser(url, page, clear_cf_fn=None, timeout=30):
         return [], {}
 
     endpoint = f"/api/v2/volumes/{chapter_id}" if is_volume else f"/api/v2/chapters/{chapter_id}"
-    resp = _api_get_json(page, origin, endpoint, target_url=url, clear_cf_fn=clear_cf_fn)
+    resp = _api_get_json(page, origin, endpoint, clear_cf_fn=clear_cf_fn)
     pages_items = ((((resp or {}).get("data") or {}).get("pages") or {}).get("items")) or []
     img_urls = []
     for p_obj in pages_items:
