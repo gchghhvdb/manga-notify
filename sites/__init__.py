@@ -20,6 +20,7 @@ from . import (
     templetoons,
     thunderscans,
     vortex,
+    webtoons,
 )
 
 ADAPTERS = (
@@ -39,6 +40,7 @@ ADAPTERS = (
     comicwalker,
     mangafire,
     naver,
+    webtoons,
     rss_feeds,
 )
 
