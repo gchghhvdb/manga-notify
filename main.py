@@ -282,6 +282,7 @@ DOWNLOAD_SITES = (
     "comix.li",
     "comix.to",
     "mangafire",
+    "webtoons.com",
 )
 
 
