@@ -283,6 +283,8 @@ DOWNLOAD_SITES = (
     "comix.to",
     "mangafire",
     "webtoons.com",
+    "mgeko",
+    "mangageko",
 )
 
 
