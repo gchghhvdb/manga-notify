@@ -45,6 +45,8 @@ const DOWNLOAD_SITES = [
   'comix.to',
   'mangafire',
   'webtoons.com',
+  'mgeko',
+  'mangageko',
 ];
 
 let cachedBotUsername = null;
@@ -907,6 +909,19 @@ function buildChapterUrl(baseUrl, chNum) {
       return p1 + cleanNum;
     });
     return out;
+  }
+  if (low.includes('mgeko') || low.includes('mangageko')) {
+    const mgekoNum = cleanNum.replace(/\./g, '-');
+    const reM = /(?<![a-z0-9])(chapter|ch|ep)([-_/])(\d+(?:[.-]\d+)?)/gi;
+    let lastM = null;
+    let mm;
+    while ((mm = reM.exec(baseStr)) !== null) {
+      lastM = mm;
+    }
+    if (lastM) {
+      return baseStr.slice(0, lastM.index) + lastM[1] + lastM[2] + mgekoNum + baseStr.slice(lastM.index + lastM[0].length);
+    }
+    return null;
   }
   const re1 = /(?<![a-z0-9])(chapter|ch|ep)([-_/])(\d+(?:[.-]\d+)?)/gi;
   let lastMatch = null;
