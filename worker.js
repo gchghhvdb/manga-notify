@@ -44,6 +44,7 @@ const DOWNLOAD_SITES = [
   'comix.li',
   'comix.to',
   'mangafire',
+  'webtoons.com',
 ];
 
 let cachedBotUsername = null;
@@ -829,6 +830,12 @@ function normalizeCacheKey(url) {
       const no = u.searchParams.get('no') || '';
       if (tid || no) return base + '?titleId=' + tid + '&no=' + no;
     }
+    if (u.host.toLowerCase().includes('webtoons.com')) {
+      const tid = u.searchParams.get('title_no') || u.searchParams.get('titleNo') || '';
+      const eno = u.searchParams.get('episode_no') || u.searchParams.get('episodeNo') || '';
+      if (tid && eno) return 'webtoons.com/viewer?title_no=' + tid + '&episode_no=' + eno;
+      if (tid) return 'webtoons.com/list?title_no=' + tid;
+    }
     return base;
   } catch (e) {
     return url.trim();
@@ -888,6 +895,18 @@ function buildChapterUrl(baseUrl, chNum) {
     return baseStr.replace(/([?&]no=)(\d+)/i, function (_, p1) {
       return p1 + cleanNum;
     });
+  }
+  if (low.includes('webtoons.com')) {
+    if (!/([?&]episode_no=)(\d+)/i.test(baseStr)) {
+      return null;
+    }
+    let out = baseStr.replace(/([?&]episode_no=)(\d+)/i, function (_, p1) {
+      return p1 + cleanNum;
+    });
+    out = out.replace(/(\/(?:episode|ep)-)(\d+)(?=\/|$)/i, function (_, p1) {
+      return p1 + cleanNum;
+    });
+    return out;
   }
   const re1 = /(?<![a-z0-9])(chapter|ch|ep)([-_/])(\d+(?:[.-]\d+)?)/gi;
   let lastMatch = null;
