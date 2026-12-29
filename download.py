@@ -100,7 +100,7 @@ _BAD_FILENAME_RE = re.compile(
     r"(?:(?<![a-z0-9])(?:logo|avatar|icon|favicon|discord|patreon|ko-?fi|paypal|"
     r"banner|thumb|thumbnail|spinner|loading|loader|placeholder|badge|"
     r"emoji|widget|blank|pixel|spacer)(?![a-z0-9])"
-    r"|^(?:logo|icon|favicon|banner|avatar|thumb|spinner|loading|blank|pixel|discord|patreon))",
+    r"|^(?:logo|icon|favicon|banner|avatar|thumb|spinner|loading|blank|pixel|discord|patreon)|credits-mgeko)",
     re.I,
 )
 
@@ -183,6 +183,7 @@ def is_paywall_page(html_text, url="", found_images=0):
 IMG_EXT_RE = re.compile(r"\.(?:webp|jpe?g|png|avif)(?:\?|$)", re.I)
 
 READER_SELECTORS = [
+    "#chapter-reader",
     "#readerarea",
     ".reading-content",
     "#toonLayer",
