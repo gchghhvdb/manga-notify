@@ -225,6 +225,8 @@ def is_valid_image_url(url):
         IMG_EXT_RE.search(url)
         or "/uploads/series/" in url
         or "image-comic.pstatic.net" in url
+        or "webtoon-phinf.pstatic.net" in url
+        or "swebtoon-phinf.pstatic.net" in url
     )
 
 
@@ -273,6 +275,14 @@ def normalize_cache_key(url):
         no = (qs.get("no") or [""])[0]
         if tid or no:
             return f"{base}?titleId={tid}&no={no}"
+    if "webtoons.com" in netloc and p.query:
+        qs = parse_qs(p.query)
+        tid = (qs.get("title_no") or qs.get("titleNo") or [""])[0]
+        eno = (qs.get("episode_no") or qs.get("episodeNo") or [""])[0]
+        if tid and eno:
+            return f"webtoons.com/viewer?title_no={tid}&episode_no={eno}"
+        if tid:
+            return f"webtoons.com/list?title_no={tid}"
     return base
 
 
@@ -579,6 +589,12 @@ def guess_title_from_url(url):
         qs = parse_qs(p.query)
         no = (qs.get("no") or [""])[0]
         return "Webtoon", (f"Chapter {no}" if no else "Chapter")
+    if "webtoons.com" in p.netloc.lower():
+        qs = parse_qs(p.query)
+        eno = (qs.get("episode_no") or qs.get("episodeNo") or [""])[0]
+        segs = [seg for seg in p.path.split("/") if seg]
+        s_name = segs[2].replace("-", " ").title() if len(segs) >= 3 else "Webtoon"
+        return s_name, (f"Chapter {eno}" if eno else "Chapter")
 
     parts = [seg for seg in p.path.split("/") if seg]
     series_part = ""
@@ -929,15 +945,20 @@ def extract_dom_images(html, base_url):
 def fetch_html_fast(url):
     parsed = urlparse(url)
     is_naver = "naver.com" in parsed.netloc.lower()
+    is_webtoons = "webtoons.com" in parsed.netloc.lower()
     origin = f"{parsed.scheme}://{parsed.netloc}/" if parsed.scheme and parsed.netloc else ""
     for attempt, fp in enumerate(("chrome124", "chrome131", "safari17_0")):
         headers = dict(PAGE_HEADERS)
+        req_cookies = None
         if is_naver:
             headers["Referer"] = "https://m.comic.naver.com/"
+        elif is_webtoons:
+            headers["Referer"] = "https://www.webtoons.com/"
+            req_cookies = {"ageGatePass": "true", "needGDPR": "false", "locale": "en"}
         elif attempt > 0 and origin:
             headers["Referer"] = origin
         try:
-            r = creq.get(url, headers=headers, impersonate=fp, timeout=30)
+            r = creq.get(url, headers=headers, cookies=req_cookies, impersonate=fp, timeout=30)
         except Exception as e:
             print(f"[fast:{fp}] error: {e}")
             continue
@@ -1960,10 +1981,14 @@ def _build_image_header_variants(referer):
         "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
         "Accept-Language": "en-US,en;q=0.9",
     }
-    is_naver = "naver.com" in parsed_ref.netloc.lower()
+    host_low = parsed_ref.netloc.lower()
+    is_naver = "naver.com" in host_low
+    is_webtoons = "webtoons.com" in host_low
     origin = f"{parsed_ref.scheme}://{parsed_ref.netloc}" if parsed_ref.scheme and parsed_ref.netloc else ""
     variants = []
-    if referer and origin and not is_naver:
+    if is_webtoons:
+        variants.append({"Referer": "https://www.webtoons.com/", **base_accept})
+    if referer and origin and not is_naver and not is_webtoons:
         variants.append({"Referer": referer, "Origin": origin, **base_accept})
     if referer:
         variants.append({"Referer": referer, **base_accept})
@@ -1996,7 +2021,7 @@ def download_all_images(img_urls, referer, cookies=None, indices=None, allow_pro
 
     variants = _build_image_header_variants(referer)
     best_variant = 0
-    is_naver = "naver.com" in urlparse(referer or "").netloc.lower()
+    is_naver = any(d in urlparse(referer or "").netloc.lower() for d in ("naver.com", "webtoons.com"))
     downloaded = []
     failed = []
     try:
