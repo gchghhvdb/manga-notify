@@ -1,4 +1,4 @@
-"""Site adapter for MangaFire (mangafire.to) — Mihon API v2 implementation.
+"""Site adapter for MangaFire (mangafire.to) -- Mihon API v2 implementation.
 
 Implements the exact MangaFire v2 protocol with 100% Camoufox/Firefox Xray safety:
   - Runs all JS (`SubtleCrypto.prototype.importKey`, `import(polyfill-*.js)`, `fetch()` +
@@ -443,69 +443,136 @@ def _open_bridge_page(page, origin, script_url=""):
             pass
 
 
+def _fetch_polyfill_via_http(origin):
+    """Fast HTTP attempt (matching Mihon VrfSigner.readKeys) before relying solely on browser HTML."""
+    try:
+        from curl_cffi import requests as creq
+    except Exception:
+        return "", ""
+    headers = {
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+    }
+    for path in ("/", "/home"):
+        target = f"{origin}{path}"
+        for fp in ("chrome124", "chrome131"):
+            try:
+                r = creq.get(target, headers=headers, impersonate=fp, timeout=20, allow_redirects=True)
+                if r.status_code == 200 and r.text:
+                    found = _find_polyfill_url(r.text, origin)
+                    if found:
+                        date_hdr = r.headers.get("date") or r.headers.get("Date") or ""
+                        print(f"[mangafire-v2] found polyfill via HTTP ({fp} {path})")
+                        return found, date_hdr
+            except Exception:
+                continue
+    return "", ""
+
+
 def _extract_vrf_keys_in_browser(page, origin, clear_cf_fn=None, force_refresh=False):
     cached = _VRF_CACHE.get(origin)
     if cached and not force_refresh:
         return cached["keys"], cached["time_offset"]
 
-    observed = {"polyfill": ""}
-
-    def _on_request(req):
-        try:
-            u = getattr(req, "url", "") or ""
-            if not observed["polyfill"] and "polyfill-" in u and ".js" in u:
-                observed["polyfill"] = u
-        except Exception:
-            pass
-
-    page.on("request", _on_request)
-    date_hdr = ""
-    home_url = f"{origin}/"
-
-    try:
-        try:
-            resp = page.goto(home_url, wait_until="domcontentloaded", timeout=60000)
-            if resp is not None:
-                hdrs = getattr(resp, "headers", None) or {}
-                date_hdr = hdrs.get("date") or hdrs.get("Date") or ""
-        except Exception as e:
-            if "NS_BINDING_ABORTED" not in str(e):
-                raise
-            page.wait_for_timeout(3000)
-
-        if callable(clear_cf_fn):
-            try:
-                clear_cf_fn(page, label="mangafire-home", max_attempts=7)
-            except Exception:
-                _wait_cf_basic(page)
-        else:
-            _wait_cf_basic(page)
-
-        page.wait_for_timeout(1200)
-        _unregister_service_workers(page)
-
-        script_url = observed["polyfill"] or _find_polyfill_url(page.content() or "", origin)
-        if not script_url:
-            try:
-                script_url = page.evaluate(
-                    """() => {
-                        for (const el of document.querySelectorAll('script[src], link[href]')) {
-                            const u = el.src || el.href || '';
-                            if (u.includes('polyfill-') && u.includes('.js')) return u;
-                        }
-                        return '';
-                    }"""
-                ) or ""
-            except Exception:
-                script_url = ""
-    finally:
-        try:
-            page.remove_listener("request", _on_request)
-        except Exception:
-            pass
+    script_url, date_hdr = _fetch_polyfill_via_http(origin)
+    last_status = 0
+    last_title = ""
+    last_url = f"{origin}/"
+    seen_scripts = []
 
     if not script_url:
-        raise RuntimeError("MangaFire polyfill script URL not found on homepage")
+        observed = {"polyfill": ""}
+
+        def _on_request(req):
+            try:
+                u = getattr(req, "url", "") or ""
+                if not observed["polyfill"] and "polyfill-" in u and ".js" in u:
+                    observed["polyfill"] = u
+            except Exception:
+                pass
+
+        page.on("request", _on_request)
+        try:
+            for path in ("/", "/home"):
+                home_url = f"{origin}{path}"
+                try:
+                    resp = page.goto(home_url, wait_until="domcontentloaded", timeout=60000)
+                    if resp is not None:
+                        last_status = int(getattr(resp, "status", 0) or 0)
+                        hdrs = getattr(resp, "headers", None) or {}
+                        if not date_hdr:
+                            date_hdr = hdrs.get("date") or hdrs.get("Date") or ""
+                except Exception as e:
+                    if "NS_BINDING_ABORTED" not in str(e):
+                        raise
+                    page.wait_for_timeout(3000)
+
+                if callable(clear_cf_fn):
+                    try:
+                        clear_cf_fn(page, label="mangafire-home", max_attempts=7)
+                    except Exception:
+                        _wait_cf_basic(page)
+                else:
+                    _wait_cf_basic(page)
+
+                page.wait_for_timeout(1200)
+                _unregister_service_workers(page)
+
+                last_url = str(getattr(page, "url", "") or home_url)
+                try:
+                    last_title = (page.title() or "").strip()
+                except Exception:
+                    last_title = ""
+
+                script_url = observed["polyfill"] or _find_polyfill_url(page.content() or "", origin)
+                if not script_url:
+                    try:
+                        dom_info = page.evaluate(
+                            """() => {
+                                const urls = [];
+                                for (const el of document.querySelectorAll('script[src], link[href]')) {
+                                    const u = el.src || el.href || '';
+                                    if (u.includes('.js')) urls.push(u);
+                                }
+                                return urls.slice(0, 12);
+                            }"""
+                        ) or []
+                        for u in dom_info:
+                            if u not in seen_scripts:
+                                seen_scripts.append(u)
+                            if "polyfill-" in u and ".js" in u:
+                                script_url = u
+                                break
+                    except Exception:
+                        pass
+
+                if script_url:
+                    break
+
+                title_low = last_title.lower()
+                if last_status in (403, 503) or any(
+                    tok in title_low for tok in ("attention required", "just a moment", "cloudflare", "access denied")
+                ):
+                    break
+        finally:
+            try:
+                page.remove_listener("request", _on_request)
+            except Exception:
+                pass
+
+    if not script_url:
+        print(
+            f"[mangafire-v2] polyfill not found: status={last_status} "
+            f"title={last_title[:60]!r} url={last_url[:80]} scripts={seen_scripts[:6]}"
+        )
+        title_low = last_title.lower()
+        if last_status in (403, 503) or any(
+            tok in title_low for tok in ("attention required", "just a moment", "cloudflare", "access denied")
+        ):
+            raise RuntimeError(f"blocked HTTP {last_status}, title: {last_title[:40]}")
+        raise RuntimeError(
+            f"polyfill not found (HTTP {last_status}, title: {last_title[:35]})"
+        )
 
     time_offset = _parse_server_time_offset(date_hdr)
     _open_bridge_page(page, origin, script_url=script_url)
